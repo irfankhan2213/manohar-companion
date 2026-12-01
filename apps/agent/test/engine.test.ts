@@ -515,4 +515,55 @@ describe('Sync Engine', () => {
     expect(engine.resolveSalesLedger('Manohar Traders')).toBe('Sales');
     expect(engine.resolvePurchaseLedger('Manohar Traders')).toBe('PURCHASE');
   });
+
+  it('preserves lastAlterId on SYNC_NOW while RESET_ALTER_ID resets it to 0', async () => {
+    const store = new StateStore(testStatePath);
+    store.update({
+      companyId: 'c1',
+      companyName: 'Manohar Traders',
+      lastAlterId: 4521,
+      status: 'online',
+    });
+
+    const client = new TallyClient({ mock: true });
+    let commandToReturn = 'SYNC_NOW';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/agent/sync')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            pendingOutboxCount: 0,
+            commands: commandToReturn ? [{ id: 'cmd-1', type: commandToReturn }] : [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/api/sync/pull')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    };
+
+    try {
+      const engine = new SyncEngine({
+        client,
+        store,
+        cloudUrl: 'https://test-cloud.example.com',
+        companyId: 'c1',
+      });
+
+      await (engine as any).handleCloudCommands([{ id: 'cmd-1', type: 'SYNC_NOW' }]);
+      expect(store.get().lastAlterId).toBe(4521);
+
+      await (engine as any).handleCloudCommands([{ id: 'cmd-2', type: 'RESET_ALTER_ID' }]);
+      expect(store.get().lastAlterId).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+      const bakPath = `${testStatePath}.bak`;
+      if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+    }
+  });
 });

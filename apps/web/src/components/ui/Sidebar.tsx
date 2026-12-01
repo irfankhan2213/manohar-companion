@@ -75,7 +75,7 @@ export const Sidebar: React.FC = () => {
   ];
 
   return (
-    <aside className="hidden md:flex flex-col w-60 border-r border-separator bg-surface h-screen sticky top-0 shrink-0 select-none">
+    <aside className="hidden md:flex print:hidden no-print flex-col w-60 border-r border-separator bg-surface h-screen sticky top-0 shrink-0 select-none">
       <div className="h-16 px-5 flex items-center border-b border-separator/40 gap-3">
         <div className="w-8 h-8 rounded-lg bg-accent text-white flex items-center justify-center font-bold text-headline shadow-sm">
           M

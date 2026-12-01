@@ -25,6 +25,12 @@ echo ===================================================================== >> "%
 set CRASH_COUNT=0
 
 :LOOP
+:: Rotate agent.log if it grows larger than 5 MB
+if exist "%~dp0agent.log" (
+    for %%F in ("%~dp0agent.log") do if %%~zF gtr 5242880 (
+        move /y "%~dp0agent.log" "%~dp0agent.log.old" >nul 2>&1
+    )
+)
 set "START_TIME=%time: =0%"
 echo [%date% %time%] Launching Tally Sync Agent daemon...
 echo [%date% %time%] Launching Tally Sync Agent daemon... >> "%~dp0agent.log"

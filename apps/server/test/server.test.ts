@@ -1190,4 +1190,50 @@ describe('Manohar Backend API & Sync Server', () => {
     const outboxRow = db.prepare('SELECT status FROM outbox_items WHERE id = ?').get(pulledVoucher.outboxId) as any;
     expect(outboxRow?.status).toBe('synced');
   });
+
+  it('POST /api/stock/bulk-adjust updates balances transactionally and reports pendingOutboxCount', async () => {
+    const stockRes = await request(app)
+      .get('/api/stock?companyId=c1')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(stockRes.status).toBe(200);
+    const entries = Array.isArray(stockRes.body) ? stockRes.body : [];
+    expect(entries.length).toBeGreaterThanOrEqual(2);
+
+    const e1 = entries[0];
+    const e2 = entries[1];
+    const g1 = e1.balances?.[0]?.godownId;
+    const g2 = e2.balances?.[0]?.godownId;
+    expect(g1).toBeDefined();
+    expect(g2).toBeDefined();
+
+    const bulkRes = await request(app)
+      .post('/api/stock/bulk-adjust')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        reason: 'Year-end physical count',
+        updates: [
+          { itemId: e1.item.id, godownId: g1, newQty: 77 },
+          { itemId: e2.item.id, godownId: g2, newQty: 33 },
+        ],
+      });
+
+    expect(bulkRes.status).toBe(200);
+    expect(bulkRes.body.updatedCount).toBe(2);
+
+    const afterRes = await request(app)
+      .get('/api/stock?companyId=c1')
+      .set('Authorization', `Bearer ${authToken}`);
+    const afterE1 = afterRes.body.find((e: any) => e.item.id === e1.item.id);
+    const afterE2 = afterRes.body.find((e: any) => e.item.id === e2.item.id);
+    expect(afterE1.balances.find((b: any) => b.godownId === g1)?.qty).toBe(77);
+    expect(afterE2.balances.find((b: any) => b.godownId === g2)?.qty).toBe(33);
+
+    const heartbeatRes = await request(app)
+      .post('/api/agent/sync')
+      .set('x-agent-key', 'dev-agent-secret-key')
+      .send({ companyId: 'c1', tallyStatus: 'online' });
+    expect(heartbeatRes.status).toBe(200);
+    expect(typeof heartbeatRes.body.pendingOutboxCount).toBe('number');
+    expect(heartbeatRes.body.pendingOutboxCount).toBeGreaterThanOrEqual(2);
+  });
 });

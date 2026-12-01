@@ -40,7 +40,7 @@ export const LargeTitleScreen: React.FC<LargeTitleScreenProps> = ({
   return (
     <div className={clsx('flex flex-col w-full min-h-screen bg-bg', className)}>
       {/* Top Floating App Bar */}
-      <header className="sticky top-0 z-40 w-full ios-nav-blur pt-safe">
+      <header className="sticky top-0 z-40 w-full ios-nav-blur pt-safe no-print print:hidden">
         <div className="h-14 px-3 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
             {showBack && (

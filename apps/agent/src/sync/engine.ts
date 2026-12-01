@@ -64,7 +64,11 @@ export class SyncEngine {
   private agentSecretKey?: string;
   private pollIntervalMs: number;
   private pollTimer: NodeJS.Timeout | null = null;
+  private outboxTimer: NodeJS.Timeout | null = null;
+  private outboxPollIntervalMs: number = 5000;
   private isRunning: boolean = false;
+  private activeSyncPromise: Promise<any> | null = null;
+  private outboxSyncPromise: Promise<number> | null = null;
   private syncCount: number = 0;
   private pendingAlterIdReset: boolean = false;
   private knownCreditors: Set<string> = new Set();
@@ -371,10 +375,14 @@ export class SyncEngine {
 
       const queryTarget = targetCompany;
 
-      // 2. CRITICAL RACE FIX: Pull queued mobile outbox items (masters, stock adjustments, challans & vouchers) FIRST
-      // and write them to Tally BEFORE reading Tally's closing stock & ledger balances!
+      // 2. CRITICAL RACE FIX: Pull ALL queued mobile outbox items (masters, stock adjustments, challans & vouchers)
+      // across the entire tenant FIRST and route each to its open Tally company BEFORE reading closing stock & ledger balances!
       if (this.cloudUrl) {
-        await this.pullOutboxFromCloud(primaryCompanyId, targetCompany, openCompanyNames);
+        const effectiveOpenCompanies =
+          openCompanyNames.length > 0
+            ? openCompanyNames
+            : (targetCompany ? [targetCompany] : undefined);
+        await this.pullOutboxFromCloud('all', undefined, effectiveOpenCompanies);
       }
 
       // 3-6. Parallel Tally snapshot fetch for primary company
@@ -568,6 +576,9 @@ export class SyncEngine {
         if (Array.isArray(syncRes?.commands) && syncRes.commands.length > 0) {
           this.handleCloudCommands(syncRes.commands);
         }
+        if (typeof syncRes?.pendingOutboxCount === 'number' && syncRes.pendingOutboxCount > 0 && this.isRunning) {
+          void this.triggerFastOutboxSync();
+        }
         this.store.update({
           cloudStatus: 'connected',
           lastCloudSyncAt: new Date().toISOString(),
@@ -577,11 +588,54 @@ export class SyncEngine {
   }
 
   /**
-   * Handle remote commands delivered from SaaS cloud (e.g. RESET_ALTER_ID, FORCE_OTA_UPDATE, RESTART_AGENT, PAUSE_SYNC, RESUME_SYNC, SET_CONFIG, EXEC_TALLY_XML).
+   * Immediately pulls queued challans/masters/stock adjustments from cloud without waiting
+   * for the full 30s Tally snapshot or resetting AlterID.
+   */
+  public async triggerFastOutboxSync(): Promise<number> {
+    if (!this.cloudUrl) return 0;
+    if (this.outboxSyncPromise) return this.outboxSyncPromise;
+    if (this.activeSyncPromise) {
+      // A full sync (which runs pullOutboxFromCloud at Step 2) is already active
+      try { await this.activeSyncPromise; } catch {}
+      return 0;
+    }
+
+    this.outboxSyncPromise = (async () => {
+      try {
+        const openList = await this.client.getOpenCompanies().catch(() => [] as TallyCompanyInfo[]);
+        const openNames = openList.map((c) => c.name).filter(Boolean);
+        if (openNames.length === 0) {
+          const fallbackInfo = await this.client.getCompanyInfo().catch(() => null);
+          if (fallbackInfo?.name) openNames.push(fallbackInfo.name);
+        }
+        if (openNames.length === 0) {
+          const cached = this.store.get().openTallyCompanies || (this.store.get().companyName ? [this.store.get().companyName!] : []);
+          openNames.push(...cached);
+        }
+        if (openNames.length > 0) {
+          this.store.update({ openTallyCompanies: openNames });
+        }
+        return await this.pullOutboxFromCloud('all', undefined, openNames);
+      } catch {
+        return 0;
+      } finally {
+        this.outboxSyncPromise = null;
+      }
+    })();
+
+    return this.outboxSyncPromise;
+  }
+
+  /**
+   * Handle remote commands delivered from SaaS cloud (e.g. RESET_ALTER_ID, SYNC_NOW, FORCE_OTA_UPDATE, RESTART_AGENT, SET_CONFIG, EXEC_TALLY_XML).
    */
   public handleCloudCommands(commands: Array<{ type: string; companyId?: string; [key: string]: any }>): void {
     for (const cmd of commands) {
-      if (cmd.type === 'RESET_ALTER_ID' || cmd.type === 'SYNC_NOW') {
+      if (cmd.type === 'SYNC_NOW') {
+        const targetDesc = cmd.companyId ? `company ${cmd.companyId}` : 'all companies';
+        console.log(`[SyncEngine] [REMOTE COMMAND] Received SYNC_NOW for ${targetDesc}. Running immediate outbox sync...`);
+        void this.triggerFastOutboxSync();
+      } else if (cmd.type === 'RESET_ALTER_ID') {
         const targetDesc = cmd.companyId ? `company ${cmd.companyId}` : 'all companies';
         console.log(`[SyncEngine] [REMOTE COMMAND] Received ${cmd.type} for ${targetDesc}. Resetting lastAlterId to 0.`);
         this.pendingAlterIdReset = true;
@@ -973,6 +1027,7 @@ export class SyncEngine {
             guid: `manohar-ch-${item.id}`,
             items: (item.lines || []).map((l: any) => ({
               itemName: l.itemName || l.description || l.itemId,
+              itemDescription: l.itemDescription,
               godownName: item.godownName || l.godownName || 'Main Location',
               qty: l.qty || 1,
               unit: l.unit || 'pcs',
@@ -1020,7 +1075,12 @@ export class SyncEngine {
           });
         }
 
-        const status = result.success && result.errors === 0 ? 'synced' : 'failed';
+        const errMsgLower = String(result.message || '').toLowerCase();
+        const isAlreadyImportedDuplicate =
+          errMsgLower.includes('duplicate guid') ||
+          errMsgLower.includes('already exists') ||
+          errMsgLower.includes('remoteid already exists');
+        const status = (result.success && result.errors === 0) || isAlreadyImportedDuplicate ? 'synced' : 'failed';
         await fetch(`${this.cloudUrl}/api/sync/ack`, {
           method: 'POST',
           headers: {
@@ -1182,10 +1242,17 @@ export class SyncEngine {
     this.isRunning = true;
 
     const poll = async () => {
+      if (this.outboxSyncPromise) {
+        try { await this.outboxSyncPromise; } catch {}
+      }
       try {
-        await this.runSyncOnce();
+        const p = this.runSyncOnce();
+        this.activeSyncPromise = p;
+        await p;
       } catch (err: any) {
         console.log(`[${new Date().toLocaleTimeString()}] [SyncEngine] Retrying in ${Math.round(this.pollIntervalMs / 1000)}s...`);
+      } finally {
+        this.activeSyncPromise = null;
       }
 
       if (this.isRunning) {
@@ -1193,8 +1260,46 @@ export class SyncEngine {
       }
     };
 
-    // Run first sync immediately
+    // Fast lightweight outbox/heartbeat loop (every 5s) so newly queued challans sync immediately
+    const fastOutboxPoll = async () => {
+      if (!this.isRunning) return;
+      if (!this.activeSyncPromise && !this.outboxSyncPromise && this.cloudUrl) {
+        try {
+          const state = this.store.get();
+          const key = this.agentSecretKey || state.agentSecretKey || 'dev-agent-secret-key';
+          const res = await fetch(`${this.cloudUrl}/api/agent/sync`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-agent-key': key,
+            },
+            body: JSON.stringify({
+              companyId: this.companyId || state.companyId,
+              companyName: state.companyName,
+              tallyStatus: state.status || 'online',
+              tallyPort: this.client.getActivePort(),
+              openTallyCompanies: state.openTallyCompanies || (state.companyName ? [state.companyName] : []),
+            }),
+          });
+          if (res.ok) {
+            const syncRes: any = await res.json().catch(() => ({}));
+            if (Array.isArray(syncRes?.commands) && syncRes.commands.length > 0) {
+              this.handleCloudCommands(syncRes.commands);
+            }
+            if (typeof syncRes?.pendingOutboxCount === 'number' && syncRes.pendingOutboxCount > 0) {
+              await this.triggerFastOutboxSync();
+            }
+          }
+        } catch {}
+      }
+      if (this.isRunning) {
+        this.outboxTimer = setTimeout(fastOutboxPoll, this.outboxPollIntervalMs);
+      }
+    };
+
+    // Run first sync immediately, and start fast outbox watcher
     poll();
+    this.outboxTimer = setTimeout(fastOutboxPoll, this.outboxPollIntervalMs);
   }
 
   public stopPolling(): void {
@@ -1202,6 +1307,10 @@ export class SyncEngine {
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.outboxTimer) {
+      clearTimeout(this.outboxTimer);
+      this.outboxTimer = null;
     }
   }
 

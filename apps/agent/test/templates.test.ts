@@ -360,5 +360,39 @@ describe('Tally XML Templates', () => {
       expect(xml).not.toContain('<UNIT ACTION="Create"');
       expect(xml).not.toContain('<STOCKITEM ACTION="Alter"');
     });
+
+    it('embeds BASICUSERDESCRIPTION.LIST in Delivery Challan XML and STANDARDPRICELIST.LIST in Stock Item XML', () => {
+      const stockXml = buildStockItemMasterXml({
+        companyName: 'Manohar Traders',
+        action: 'Create',
+        name: 'Hook 99',
+        description: 'Japanese carbide tip',
+        unit: 'pcs',
+        rateRupees: 1250,
+      });
+      expect(stockXml).toContain('<DESCRIPTION>Japanese carbide tip</DESCRIPTION>');
+      expect(stockXml).toContain('<STANDARDPRICELIST.LIST>');
+      expect(stockXml).toContain('<RATE>1250.00/pcs</RATE>');
+
+      const dcXml = buildDeliveryChallanVoucherXml({
+        companyName: 'Manohar Traders',
+        date: '20261122',
+        voucherNumber: 'DC/999',
+        partyName: 'Asha Garments',
+        narration: 'With item description',
+        voucherType: 'delivery',
+        items: [
+          {
+            itemName: 'Hook 99',
+            itemDescription: 'Batch B24',
+            qty: 3,
+            unit: 'pcs',
+            rateRupees: 1250,
+          },
+        ],
+      });
+      expect(dcXml).toContain('<BASICUSERDESCRIPTION.LIST TYPE="String">');
+      expect(dcXml).toContain('<BASICUSERDESCRIPTION>Batch B24</BASICUSERDESCRIPTION>');
+    });
   });
 });

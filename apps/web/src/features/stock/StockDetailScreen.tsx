@@ -18,6 +18,7 @@ import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
 import { Button } from '../../components/ui/Button.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { StatusText } from '../../components/ui/StatusText.js';
+import { NumericInput } from '../../components/ui/NumericInput.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { StockItemEditorSheet } from './StockItemEditorSheet.js';
 
@@ -31,7 +32,9 @@ export const StockDetailScreen: React.FC = () => {
   const [adjustSheetOpen, setAdjustSheetOpen] = useState(false);
   const [editSheetOpen, setEditSheetOpen] = useState(false);
   const [selectedGodownId, setSelectedGodownId] = useState<string>('g1');
+  const [adjustMode, setAdjustMode] = useState<'delta' | 'exact'>('exact');
   const [deltaQty, setDeltaQty] = useState<number>(1);
+  const [exactQty, setExactQty] = useState<number>(0);
   const [reason, setReason] = useState<string>('Count correction');
   const [note, setNote] = useState<string>('');
 
@@ -81,16 +84,19 @@ export const StockDetailScreen: React.FC = () => {
 
   const canAdjust = can(currentUser || currentRole, 'stock.adjust');
 
+  const currentGodownQty = stockData?.balances?.find((b) => b.godownId === selectedGodownId)?.qty ?? 0;
+  const effectiveDeltaQty = adjustMode === 'exact' ? Number((exactQty - currentGodownQty).toFixed(4)) : deltaQty;
+
   const adjustMutation = useMutation({
     mutationFn: () =>
-      api.stock.adjust(itemId, selectedGodownId, deltaQty, note ? `${reason}: ${note}` : reason),
+      api.stock.adjust(itemId, selectedGodownId, effectiveDeltaQty, note ? `${reason}: ${note}` : reason),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['stock-item', itemId] });
       queryClient.invalidateQueries({ queryKey: ['stock-items'] });
       queryClient.invalidateQueries({ queryKey: ['outbox'] });
       setAdjustSheetOpen(false);
       showToast({
-        message: `Stock adjustment of ${deltaQty > 0 ? `+${deltaQty}` : deltaQty} queued for Tally`,
+        message: `Stock adjustment of ${effectiveDeltaQty > 0 ? `+${effectiveDeltaQty}` : effectiveDeltaQty} queued for Tally`,
         variant: 'success',
       });
     },
@@ -158,7 +164,11 @@ export const StockDetailScreen: React.FC = () => {
               <span>Edit Details</span>
             </Button>
             <Button
-              onClick={() => setAdjustSheetOpen(true)}
+              onClick={() => {
+                setExactQty(balances.find((b) => b.godownId === selectedGodownId)?.qty ?? 0);
+                setDeltaQty(1);
+                setAdjustSheetOpen(true);
+              }}
               className="flex items-center justify-center gap-1.5"
             >
               <span>Adjust Stock</span>
@@ -374,35 +384,85 @@ export const StockDetailScreen: React.FC = () => {
             </select>
           </div>
 
-          {/* Stepper Quantity Delta */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-footnote font-semibold uppercase tracking-wider text-label-2">
-              Quantity Adjustment ({item.unit})
-            </label>
-            <div className="flex items-center justify-between p-3 bg-fill/30 border border-separator/40 rounded-xl">
+          {/* Stepper & Direct Quantity Input */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <label className="text-footnote font-semibold uppercase tracking-wider text-label-2">
+                {adjustMode === 'exact' ? `New Quantity (${item.unit})` : `Adjustment +/- (${item.unit})`}
+              </label>
+              <div className="flex items-center gap-1 bg-fill/60 p-0.5 rounded-lg text-caption">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdjustMode('exact');
+                    setExactQty(currentGodownQty);
+                  }}
+                  className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    adjustMode === 'exact' ? 'bg-surface text-label shadow-xs' : 'text-label-2'
+                  }`}
+                >
+                  Set Qty
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdjustMode('delta')}
+                  className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    adjustMode === 'delta' ? 'bg-surface text-label shadow-xs' : 'text-label-2'
+                  }`}
+                >
+                  +/- Delta
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 p-3 bg-fill/30 border border-separator/40 rounded-xl">
               <button
                 type="button"
-                onClick={() => setDeltaQty((q) => q - 1)}
-                className="w-10 h-10 rounded-xl bg-surface border border-separator/50 flex items-center justify-center text-label active:scale-95 transition-all shadow-sm"
+                aria-label="Decrease quantity"
+                onClick={() =>
+                  adjustMode === 'exact'
+                    ? setExactQty((q) => Math.max(0, q - 1))
+                    : setDeltaQty((q) => q - 1)
+                }
+                className="w-10 h-10 rounded-xl bg-surface border border-separator/50 flex items-center justify-center text-label active:scale-95 transition-all shadow-sm shrink-0"
               >
                 <Minus className="w-5 h-5 stroke-[2.2]" />
               </button>
 
-              <div className="flex items-center gap-1">
-                <span className="text-title font-bold text-label tabular-nums">
-                  {deltaQty > 0 ? `+${deltaQty}` : deltaQty}
-                </span>
+              <div className="flex items-center gap-2 flex-1 justify-center">
+                <NumericInput
+                  aria-label="Stock quantity input"
+                  value={adjustMode === 'exact' ? exactQty : deltaQty}
+                  onValueChange={(val) =>
+                    adjustMode === 'exact' ? setExactQty(val) : setDeltaQty(val)
+                  }
+                  min={adjustMode === 'exact' ? 0 : undefined}
+                  emptyValue={adjustMode === 'exact' ? 0 : 0}
+                  className="w-28 h-10 px-3 bg-surface border border-separator/60 rounded-xl text-title font-bold text-center text-label tabular-nums outline-none focus:border-accent"
+                />
                 <span className="text-subhead text-label-2">{item.unit}</span>
               </div>
 
               <button
                 type="button"
-                onClick={() => setDeltaQty((q) => q + 1)}
-                className="w-10 h-10 rounded-xl bg-surface border border-separator/50 flex items-center justify-center text-label active:scale-95 transition-all shadow-sm"
+                aria-label="Increase quantity"
+                onClick={() =>
+                  adjustMode === 'exact'
+                    ? setExactQty((q) => q + 1)
+                    : setDeltaQty((q) => q + 1)
+                }
+                className="w-10 h-10 rounded-xl bg-surface border border-separator/50 flex items-center justify-center text-label active:scale-95 transition-all shadow-sm shrink-0"
               >
                 <Plus className="w-5 h-5 stroke-[2.2]" />
               </button>
             </div>
+            {adjustMode === 'exact' && (
+              <span className="text-caption text-label-2 px-1">
+                Current: {currentGodownQty} {item.unit} · Change:{' '}
+                <strong className={effectiveDeltaQty >= 0 ? 'text-ok' : 'text-danger'}>
+                  {effectiveDeltaQty > 0 ? `+${effectiveDeltaQty}` : effectiveDeltaQty} {item.unit}
+                </strong>
+              </span>
+            )}
           </div>
 
           {/* Reason Selector */}
@@ -439,7 +499,7 @@ export const StockDetailScreen: React.FC = () => {
           <Button
             fullWidth
             onClick={() => adjustMutation.mutate()}
-            disabled={adjustMutation.isPending || deltaQty === 0}
+            disabled={adjustMutation.isPending || effectiveDeltaQty === 0}
             className="h-[50px] mt-2"
           >
             {adjustMutation.isPending ? (

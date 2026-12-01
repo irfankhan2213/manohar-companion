@@ -115,6 +115,10 @@ export interface ApiClient {
       delete: (id: Id) => Promise<{ success: boolean }>;
     };
     adjust: (itemId: Id, godownId: Id, deltaQty: number, reason: string) => Promise<void>;
+    bulkAdjust?: (
+      updates: Array<{ itemId: Id; godownId?: Id; newQty: number; reason?: string }>,
+      reason?: string
+    ) => Promise<{ success: boolean; updatedCount: number }>;
   };
   challans: {
     list: (

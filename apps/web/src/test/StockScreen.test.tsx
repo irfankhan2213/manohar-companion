@@ -56,7 +56,7 @@ describe('StockScreen Component', () => {
     });
   });
 
-  it('renders New Item button and allows opening create sheet with custom values', async () => {
+  it('renders New Item button and allows opening streamlined create sheet with item description', async () => {
     renderComponent();
 
     await waitFor(() => {
@@ -65,6 +65,33 @@ describe('StockScreen Component', () => {
 
     fireEvent.click(screen.getByText('New Item'));
 
-    expect(screen.getByText(/Create a new stock master for Tally & Cloud/i)).toBeInTheDocument();
+    expect(screen.getByText('New Stock Item')).toBeInTheDocument();
+    expect(screen.getByLabelText('Item Description')).toBeInTheDocument();
+  });
+
+  it('supports inline Bulk Qty editing and clearing default values via NumericInput', async () => {
+    renderComponent();
+
+    await waitFor(() => {
+      expect(screen.getByText('Servo Motor 550W (Direct Drive)')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Bulk Qty/i }));
+
+    const motorQtyInput = screen.getByLabelText('Quantity for Servo Motor 550W (Direct Drive)');
+    // Backspace/clear should preserve empty string cleanly during focus
+    fireEvent.focus(motorQtyInput);
+    fireEvent.change(motorQtyInput, { target: { value: '' } });
+    expect((motorQtyInput as HTMLInputElement).value).toBe('');
+
+    fireEvent.change(motorQtyInput, { target: { value: '88' } });
+    fireEvent.blur(motorQtyInput);
+    expect(motorQtyInput).toHaveValue(88);
+
+    fireEvent.click(screen.getByRole('button', { name: /Save \(1\)/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/88 pcs/i)).toBeInTheDocument();
+    });
   });
 });

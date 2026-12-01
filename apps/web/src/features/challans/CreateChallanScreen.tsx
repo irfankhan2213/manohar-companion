@@ -26,7 +26,9 @@ import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
 import { SegmentedControl } from '../../components/ui/SegmentedControl.js';
 import { Button } from '../../components/ui/Button.js';
+import { NumericInput } from '../../components/ui/NumericInput.js';
 import { useToast } from '../../components/ui/Toast.js';
+import { StockItemEditorSheet } from '../stock/StockItemEditorSheet.js';
 
 export const CreateChallanScreen: React.FC = () => {
   const { id: editChallanId } = useParams<{ id?: string }>();
@@ -50,6 +52,7 @@ export const CreateChallanScreen: React.FC = () => {
   const [lines, setLines] = useState<ChallanLine[]>([]);
   const [itemSearchQuery, setItemSearchQuery] = useState('');
   const [isItemDropdownOpen, setIsItemDropdownOpen] = useState(false);
+  const [createItemSheetOpen, setCreateItemSheetOpen] = useState(false);
 
   // Step 3: Transport & Review & Round-Off
   const [vehicleNo, setVehicleNo] = useState('');
@@ -134,7 +137,8 @@ export const CreateChallanScreen: React.FC = () => {
         (item.partNo?.toLowerCase().includes(q) ?? false) ||
         (item.alias?.toLowerCase().includes(q) ?? false) ||
         (item.group?.toLowerCase().includes(q) ?? false) ||
-        (item.hsnCode?.toLowerCase().includes(q) ?? false)
+        (item.hsnCode?.toLowerCase().includes(q) ?? false) ||
+        (item.description?.toLowerCase().includes(q) ?? false)
     );
   }, [stockItems, itemSearchQuery]);
 
@@ -149,7 +153,7 @@ export const CreateChallanScreen: React.FC = () => {
     const newLine: ChallanLine = {
       itemId: item.id,
       description: item.name,
-      itemDescription: '',
+      itemDescription: item.description || '',
       qty: 1,
       unit: item.unit || 'pcs',
       rate: defaultRate,
@@ -474,7 +478,7 @@ export const CreateChallanScreen: React.FC = () => {
                 <input
                   type="text"
                   aria-label="Search stock item"
-                  placeholder="Search item by name, part #, alias, or HSN..."
+                  placeholder="Search item by name, part #, description, or HSN..."
                   value={itemSearchQuery}
                   onChange={(e) => {
                     setItemSearchQuery(e.target.value);
@@ -502,8 +506,26 @@ export const CreateChallanScreen: React.FC = () => {
               {isItemDropdownOpen && (
                 <div className="max-h-64 overflow-y-auto divide-y divide-separator/30 bg-surface rounded-xl border border-separator/50 shadow-md">
                   {filteredStockItems.length === 0 ? (
-                    <div className="p-4 text-center text-footnote text-label-2">
-                      No stock items found matching &quot;{itemSearchQuery}&quot;
+                    <div className="p-4 text-center flex flex-col items-center gap-2">
+                      <span className="text-footnote text-label-2">
+                        No stock items found matching &quot;{itemSearchQuery}&quot;
+                      </span>
+                      <Button
+                        type="button"
+                        variant="tinted"
+                        size="small"
+                        onClick={() => {
+                          setIsItemDropdownOpen(false);
+                          setCreateItemSheetOpen(true);
+                        }}
+                      >
+                        <Plus className="w-3.5 h-3.5 mr-1" />
+                        <span>
+                          {itemSearchQuery.trim()
+                            ? `Create "${itemSearchQuery.trim()}"`
+                            : '+ Create New Stock Item'}
+                        </span>
+                      </Button>
                     </div>
                   ) : (
                     filteredStockItems.map((item) => {
@@ -523,8 +545,13 @@ export const CreateChallanScreen: React.FC = () => {
                             <span className="text-subhead font-semibold text-label truncate">
                               {item.name}
                             </span>
-                            <span className="text-caption text-label-2">
-                              {item.group} {item.partNo ? `· Part: ${item.partNo}` : ''} · HSN {item.hsnCode || '8452'}
+                            {item.description && (
+                              <span className="text-caption text-label-2 truncate">
+                                {item.description}
+                              </span>
+                            )}
+                            <span className="text-caption text-label-3">
+                              {item.group} {item.partNo ? `· Part: ${item.partNo}` : ''} {item.hsnCode ? `· HSN ${item.hsnCode}` : ''}
                             </span>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
@@ -542,15 +569,26 @@ export const CreateChallanScreen: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-caption text-label-3">
-                  Click any item to auto-add as a line item
-                </span>
+              <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
                 <Button
+                  type="button"
+                  variant="plain"
+                  size="small"
+                  onClick={() => {
+                    setIsItemDropdownOpen(false);
+                    setCreateItemSheetOpen(true);
+                  }}
+                  className="text-caption font-semibold text-accent hover:underline flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>+ Create New Stock Item</span>
+                </Button>
+                <Button
+                  type="button"
                   variant="plain"
                   size="small"
                   onClick={handleAddBlankRow}
-                  className="text-caption font-semibold text-accent hover:underline flex items-center gap-1"
+                  className="text-caption font-semibold text-label-2 hover:underline flex items-center gap-1"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>+ Add Blank Row</span>
@@ -613,14 +651,12 @@ export const CreateChallanScreen: React.FC = () => {
                       <label className="text-[11px] font-semibold text-label-2 block mb-0.5">
                         Qty ({line.unit || 'pcs'})
                       </label>
-                      <input
-                        type="number"
-                        min="1"
+                      <NumericInput
+                        min={0.01}
+                        emptyValue={1}
                         aria-label="Quantity"
                         value={line.qty}
-                        onChange={(e) =>
-                          handleUpdateLine(idx, { qty: Math.max(1, parseInt(e.target.value) || 1) })
-                        }
+                        onValueChange={(val) => handleUpdateLine(idx, { qty: val })}
                         className="w-full h-9 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-semibold text-label focus:outline-none focus:ring-1 focus:ring-accent"
                       />
                     </div>
@@ -628,15 +664,12 @@ export const CreateChallanScreen: React.FC = () => {
                       <label className="text-[11px] font-semibold text-label-2 block mb-0.5">
                         Rate (₹)
                       </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="any"
+                      <NumericInput
+                        min={0}
+                        emptyValue={0}
                         aria-label="Rate"
                         value={paiseToRupees(line.rate)}
-                        onChange={(e) =>
-                          handleUpdateLine(idx, { rate: rupeesToPaise(parseFloat(e.target.value) || 0) })
-                        }
+                        onValueChange={(val) => handleUpdateLine(idx, { rate: rupeesToPaise(val) })}
                         className="w-full h-9 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-semibold text-label focus:outline-none focus:ring-1 focus:ring-accent"
                       />
                     </div>
@@ -675,7 +708,12 @@ export const CreateChallanScreen: React.FC = () => {
             </Button>
             <Button
               disabled={lines.length === 0}
-              onClick={() => setStep(3)}
+              onClick={() => {
+                setLines((prev) =>
+                  prev.map((l) => (l.qty > 0 ? l : { ...l, qty: 1, amount: l.rate }))
+                );
+                setStep(3);
+              }}
               className="flex-1 h-12"
             >
               Continue to Review
@@ -795,12 +833,12 @@ export const CreateChallanScreen: React.FC = () => {
                 {roundOffMode === 'manual' ? (
                   <div className="flex items-center gap-2">
                     <span className="text-footnote text-label-2">Adjust ₹:</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       step="0.01"
+                      emptyValue={0}
                       aria-label="Manual round-off adjustment"
                       value={manualRoundOffRupees}
-                      onChange={(e) => setManualRoundOffRupees(parseFloat(e.target.value) || 0)}
+                      onValueChange={(val) => setManualRoundOffRupees(val)}
                       className="w-24 h-8 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-mono text-right focus:outline-none focus:ring-1 focus:ring-accent"
                     />
                   </div>
@@ -858,6 +896,15 @@ export const CreateChallanScreen: React.FC = () => {
           </div>
         </div>
       )}
+
+      <StockItemEditorSheet
+        open={createItemSheetOpen}
+        onOpenChange={setCreateItemSheetOpen}
+        defaultName={itemSearchQuery.trim()}
+        onSuccess={(createdItem) => {
+          handleAutoAddStockItem(createdItem);
+        }}
+      />
     </LargeTitleScreen>
   );
 };

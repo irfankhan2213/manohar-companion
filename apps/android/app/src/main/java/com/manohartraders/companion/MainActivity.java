@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -15,9 +16,19 @@ import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
+import android.print.PrintJob;
+import android.print.PrintJobInfo;
 import android.print.PrintManager;
+import android.provider.MediaStore;
+import android.util.Base64;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -145,10 +156,17 @@ public class MainActivity extends Activity {
         // Native notification and print bridge for Android
         webView.addJavascriptInterface(new NotificationBridge(this), "AndroidBridge");
 
-        // Handle file downloads (PDFs, APKs, exports)
+        // Handle file downloads (PDFs, APKs, exports) including blob: URIs from jsPDF
         webView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
+                if (url != null && url.startsWith("blob:")) {
+                    String safeUrl = url.replace("'", "\\'");
+                    String safeMime = (mimetype != null ? mimetype : "application/pdf").replace("'", "\\'");
+                    String js = "(async function(){try{var r=await fetch('" + safeUrl + "');var b=await r.blob();var rd=new FileReader();rd.onloadend=function(){var d=String(rd.result||'').split(',')[1];if(d&&window.AndroidBridge&&window.AndroidBridge.saveBase64Pdf){window.AndroidBridge.saveBase64Pdf(d,'Document-'+Date.now()+'.pdf');}};rd.readAsDataURL(b);}catch(e){console.error(e);}})();";
+                    webView.evaluateJavascript(js, null);
+                    return;
+                }
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW);
                     intent.setData(Uri.parse(url));
@@ -239,7 +257,7 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 progressBar.setVisibility(View.GONE);
                 view.evaluateJavascript(
-                    "if (!window.__printPatched) { window.__printPatched = true; const _orig = window.print; window.print = function() { if (window.AndroidBridge && window.AndroidBridge.print) { window.AndroidBridge.print(); } else if (_orig) { _orig(); } }; }",
+                    "if (!window.__printPatched) { window.__printPatched = true; const _orig = window.print; window.print = function() { if (window.AndroidBridge && window.AndroidBridge.printWithTitle) { window.AndroidBridge.printWithTitle(document.title || ''); } else if (window.AndroidBridge && window.AndroidBridge.print) { window.AndroidBridge.print(); } else if (_orig) { _orig(); } }; }",
                     null
                 );
             }
@@ -431,20 +449,110 @@ public class MainActivity extends Activity {
             }
         }
 
+        private long lastPrintRequestMs = 0L;
+
         @JavascriptInterface
         public void print() {
+            printWithTitle("");
+        }
+
+        @JavascriptInterface
+        public void printWithTitle(final String customTitle) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (isFinishing() || isDestroyed() || webView == null) {
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastPrintRequestMs < 1200L) {
+                        return;
+                    }
+                    lastPrintRequestMs = now;
+                    try {
+                        PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                        if (printManager == null) {
+                            Toast.makeText(MainActivity.this, "Print service unavailable on this device. Use Save PDF instead.", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        String cleanTitle = customTitle != null ? customTitle.trim().replaceAll("[^a-zA-Z0-9._ -]", "") : "";
+                        String jobName = (!cleanTitle.isEmpty() ? cleanTitle : getString(R.string.app_name)) + " " + now;
+                        PrintDocumentAdapter printAdapter = webView.createPrintDocumentAdapter(jobName);
+                        PrintAttributes attrs = new PrintAttributes.Builder()
+                                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                                .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+                                .build();
+                        final PrintJob printJob = printManager.print(jobName, printAdapter, attrs);
+                        if (printJob != null) {
+                            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        if (!isFinishing() && !isDestroyed() && (printJob.isFailed() || printJob.isBlocked())) {
+                                            PrintJobInfo info = printJob.getInfo();
+                                            int state = info != null ? info.getState() : -1;
+                                            String msg = state == PrintJobInfo.STATE_BLOCKED
+                                                    ? "Printer is offline or blocked. Check printer connection or use Save PDF."
+                                                    : "Printer could not start the print job. Please try Save PDF.";
+                                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                                        }
+                                    } catch (Exception ignored) {}
+                                }
+                            }, 2500L);
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Print error: " + e.getMessage() + ". Please use Save PDF.", Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void saveBase64Pdf(final String base64Data, final String fileName) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
-                        String jobName = getString(R.string.app_name) + " " + System.currentTimeMillis();
-                        PrintDocumentAdapter printAdapter = webView.createPrintDocumentAdapter(jobName);
-                        if (printManager != null) {
-                            printManager.print(jobName, printAdapter, new PrintAttributes.Builder().build());
+                        if (base64Data == null || base64Data.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "PDF generation returned empty data.", Toast.LENGTH_SHORT).show();
+                            return;
                         }
+                        byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                        String safeName = (fileName != null && !fileName.trim().isEmpty())
+                                ? fileName.trim().replaceAll("[^a-zA-Z0-9._-]", "-")
+                                : ("Manohar-" + System.currentTimeMillis() + ".pdf");
+                        if (!safeName.toLowerCase().endsWith(".pdf")) {
+                            safeName = safeName + ".pdf";
+                        }
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ContentValues values = new ContentValues();
+                            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                            values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                            if (uri != null) {
+                                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                                    if (out != null) {
+                                        out.write(bytes);
+                                        out.flush();
+                                    }
+                                }
+                                Toast.makeText(MainActivity.this, "Saved PDF to Downloads: " + safeName, Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                        }
+
+                        File dir = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
+                        if (dir == null) dir = getFilesDir();
+                        File outFile = new File(dir, safeName);
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(bytes);
+                            fos.flush();
+                        }
+                        Toast.makeText(MainActivity.this, "Saved PDF: " + outFile.getAbsolutePath(), Toast.LENGTH_LONG).show();
                     } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Print error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Failed to save PDF: " + e.getMessage(), Toast.LENGTH_LONG).show();
                     }
                 }
             });

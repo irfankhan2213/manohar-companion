@@ -2137,6 +2137,14 @@ export function createApp(dbPath?: string): express.Express {
       ? (db.prepare('SELECT id as companyId, name as companyName, tallyName FROM companies WHERE tenantId = ?').all(resolvedTenantId) as any[])
       : [];
 
+    const pendingChallanRow = resolvedTenantId
+      ? (db.prepare("SELECT count(*) as cnt FROM challans WHERE status = 'queued' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)").get(resolvedTenantId) as any)
+      : (db.prepare("SELECT count(*) as cnt FROM challans WHERE status = 'queued'").get() as any);
+    const pendingOutboxRow = resolvedTenantId
+      ? (db.prepare("SELECT count(*) as cnt FROM outbox_items WHERE status = 'queued' AND kind IN ('stock_item', 'party', 'ledger', 'stock_journal', 'voucher') AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)").get(resolvedTenantId) as any)
+      : (db.prepare("SELECT count(*) as cnt FROM outbox_items WHERE status = 'queued' AND kind IN ('stock_item', 'party', 'ledger', 'stock_journal', 'voucher')").get() as any);
+    const pendingOutboxCount = (pendingChallanRow?.cnt || 0) + (pendingOutboxRow?.cnt || 0);
+
     res.json({
       success: true,
       syncedAt: now,
@@ -2144,6 +2152,7 @@ export function createApp(dbPath?: string): express.Express {
       ledgersCount,
       vouchersCount,
       stockCount,
+      pendingOutboxCount,
       commands: commandsToSend,
       tenantCompanies,
     });
@@ -3949,7 +3958,7 @@ export function createApp(dbPath?: string): express.Express {
     `).run(itemId, godownId, deltaQty, deltaQty);
 
     const compId = it.companyId || req.body.companyId || (user?.companyIds === 'all' ? 'all' : user?.companyIds?.[0]) || 'default';
-    const outboxId = `out-${Date.now()}`;
+    const outboxId = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const adjPayload = JSON.stringify({
       id: outboxId,
       outboxId,
@@ -3979,6 +3988,127 @@ export function createApp(dbPath?: string): express.Express {
     `).run(`act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, tenantId, compId, actorId, 'stock_adjusted', `${itemId} (${deltaQty > 0 ? '+' : ''}${deltaQty}${reason ? `: ${reason}` : ''})`, new Date().toISOString(), 'Desktop');
 
     res.json({ success: true });
+  });
+
+  // 6f. Bulk Stock Quantity Update
+  app.post('/api/stock/bulk-adjust', (req, res) => {
+    const user = getRequestUser(req);
+    if (!hasPermission(user, 'stock.adjust') && !hasPermission(user, 'tally.write.stock')) {
+      return res.status(403).json({ error: 'Forbidden: Missing stock.adjust permission' });
+    }
+    const { updates, reason } = req.body || {};
+    if (!Array.isArray(updates) || updates.length === 0) {
+      return res.status(400).json({ error: 'updates array is required' });
+    }
+
+    const reasonText = typeof reason === 'string' && reason.trim() ? reason.trim() : 'Bulk quantity update';
+    const tenantId = user?.tenantId || 'platform';
+    const actorId = user?.id || 'staff';
+    const touchedCompanies = new Set<string>();
+    const results: Array<{ itemId: string; godownId: string; prevQty: number; newQty: number; deltaQty: number }> = [];
+
+    try {
+      db.exec('BEGIN');
+      for (const u of updates) {
+        const itemId = String(u?.itemId || '').trim();
+        const newQtyNum = Number(u?.newQty);
+        if (!itemId || !Number.isFinite(newQtyNum) || newQtyNum < 0) {
+          throw new Error(`Invalid stock update entry for item "${itemId}"`);
+        }
+        const it = db.prepare('SELECT * FROM stock_items WHERE id = ?').get(itemId) as any;
+        if (!it) {
+          throw new Error(`Stock item "${itemId}" not found`);
+        }
+        if (it.companyId && !canAccessCompany(user, it.companyId)) {
+          const err: any = new Error('Forbidden: Cross-tenant modification denied');
+          err.statusCode = 403;
+          throw err;
+        }
+        const compId = it.companyId || 'c1';
+        let godownId = u?.godownId ? String(u.godownId) : '';
+        let godownRow = godownId
+          ? (db.prepare('SELECT id, companyId, name FROM godowns WHERE id = ?').get(godownId) as any)
+          : null;
+        if (!godownRow) {
+          godownRow = db.prepare('SELECT id, companyId, name FROM godowns WHERE companyId = ? LIMIT 1').get(compId) as any;
+          if (!godownRow) {
+            godownId = `g-${compId}-main`;
+            db.prepare('INSERT OR IGNORE INTO godowns (id, companyId, name) VALUES (?, ?, ?)').run(godownId, compId, 'Main Location');
+            godownRow = { id: godownId, companyId: compId, name: 'Main Location' };
+          } else {
+            godownId = godownRow.id;
+          }
+        } else if (godownRow.companyId && !canAccessCompany(user, godownRow.companyId)) {
+          const err: any = new Error('Forbidden: Target godown belongs to another organization');
+          err.statusCode = 403;
+          throw err;
+        }
+
+        const prevBal = db.prepare('SELECT qty FROM stock_balances WHERE itemId = ? AND godownId = ?').get(itemId, godownId) as any;
+        const prevQty = typeof prevBal?.qty === 'number' ? prevBal.qty : 0;
+        const deltaQty = Number((newQtyNum - prevQty).toFixed(4));
+
+        if (deltaQty === 0) continue;
+
+        db.prepare(`
+          INSERT INTO stock_balances (itemId, godownId, qty)
+          VALUES (?, ?, ?)
+          ON CONFLICT(itemId, godownId) DO UPDATE SET qty = excluded.qty
+        `).run(itemId, godownId, newQtyNum);
+
+        const outboxId = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const adjPayload = JSON.stringify({
+          id: outboxId,
+          outboxId,
+          kind: 'stock_journal',
+          refId: itemId,
+          itemName: it.name,
+          godownId,
+          godownName: godownRow.name || 'Main Location',
+          deltaQty,
+          unit: it.unit || 'pcs',
+          rate: it.rate || 0,
+          reason: typeof u?.reason === 'string' && u.reason.trim() ? u.reason.trim() : reasonText,
+          date: getTodayIST(),
+        });
+        db.prepare(`
+          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
+          VALUES (?, ?, 'stock_journal', ?, 'queued', 1, NULL, ?)
+        `).run(outboxId, compId, itemId, adjPayload);
+
+        touchedCompanies.add(compId);
+        results.push({ itemId, godownId, prevQty, newQty: newQtyNum, deltaQty });
+      }
+
+      if (results.length > 0) {
+        const firstCompId = Array.from(touchedCompanies)[0] || 'c1';
+        db.prepare(`
+          INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          tenantId,
+          firstCompId,
+          actorId,
+          'stock_bulk_adjusted',
+          `Bulk updated ${results.length} item${results.length === 1 ? '' : 's'} (${reasonText})`,
+          new Date().toISOString(),
+          'Desktop'
+        );
+      }
+
+      db.exec('COMMIT');
+    } catch (err: any) {
+      try { db.exec('ROLLBACK'); } catch {}
+      const code = err?.statusCode || 400;
+      return res.status(code).json({ error: err?.message || 'Bulk adjust failed' });
+    }
+
+    for (const cId of touchedCompanies) {
+      queueAgentCommand(user?.tenantId, { type: 'SYNC_NOW', companyId: cId });
+    }
+
+    res.json({ success: true, updatedCount: results.length, updates: results });
   });
 
   // 7. Godowns
@@ -4251,7 +4381,7 @@ export function createApp(dbPath?: string): express.Express {
       db.prepare(`
         INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
         VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-      `).run(`out-${Date.now()}`, companyId, id);
+      `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, companyId, id);
 
       // Queue immediate sync command for desktop agent (preserving any pending commands)
       queueAgentCommand(tenantId, { type: 'SYNC_NOW', companyId });
@@ -4312,7 +4442,7 @@ export function createApp(dbPath?: string): express.Express {
         db.prepare(`
           INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
           VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-        `).run(`out-${Date.now()}`, existing.companyId, req.params.id);
+        `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id);
       }
     } else if (prevWasDeducted && !nextIsDeducted) {
       // Reversing an active sales challan to cancelled or draft: restore stock balances and cancel outbox item
@@ -4551,7 +4681,7 @@ export function createApp(dbPath?: string): express.Express {
       db.prepare(`
         INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
         VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-      `).run(`out-${Date.now()}`, existing.companyId, req.params.id);
+      `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id);
     }
 
     // Queue immediate sync command for desktop agent (preserving any pending commands)
@@ -6129,6 +6259,15 @@ export function createApp(dbPath?: string): express.Express {
               !isDebit ? Math.abs(entry.amount) : 0
             );
           }
+        }
+
+        // Reconcile outbox items & challan status if any pushed Tally voucher carries a Mobile Challan reference (ch-...)
+        const matchedRefChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+        if (matchedRefChallanId) {
+          try {
+            db.prepare("UPDATE outbox_items SET status = 'synced', lastError = NULL WHERE refId = ? AND status = 'queued'").run(matchedRefChallanId);
+            db.prepare("UPDATE challans SET status = 'synced', failureReason = NULL WHERE id = ? AND status IN ('queued', 'failed')").run(matchedRefChallanId);
+          } catch {}
         }
 
         // Mirror Delivery Note and Receipt Note vouchers into challans table

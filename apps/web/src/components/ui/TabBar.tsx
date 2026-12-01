@@ -32,7 +32,7 @@ export const TabBar: React.FC = () => {
   ].filter(Boolean) as Array<{ to: string; label: string; icon: any; end?: boolean }>;
 
   return (
-    <nav className="fixed bottom-0 inset-x-0 z-40 md:hidden ios-tab-blur pb-safe">
+    <nav className="fixed bottom-0 inset-x-0 z-40 md:hidden print:hidden no-print ios-tab-blur pb-safe">
       <div className="h-[56px] max-w-md mx-auto px-2 flex items-center justify-around">
         {tabs.map((tab) => {
           const Icon = tab.icon;

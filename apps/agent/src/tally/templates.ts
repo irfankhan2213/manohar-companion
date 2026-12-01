@@ -34,6 +34,7 @@ export interface DeliveryChallanVoucherParams {
   guid?: string;
   items: Array<{
     itemName: string;
+    itemDescription?: string;
     godownName?: string;
     qty: number;
     unit: string;
@@ -475,6 +476,10 @@ export function buildStockItemMasterXml(params: StockItemMasterParams): string {
     typeof params.gstRate === 'number' && params.gstRate > 0
       ? `\n          <GSTAPPLICABLE>Applicable</GSTAPPLICABLE>`
       : '';
+  const standardPriceTag =
+    typeof params.rateRupees === 'number' && params.rateRupees > 0
+      ? `\n          <STANDARDPRICELIST.LIST>\n            <RATE>${params.rateRupees.toFixed(2)}/${escapeXml(unit)}</RATE>\n          </STANDARDPRICELIST.LIST>`
+      : '';
 
   return `<ENVELOPE>
   <HEADER>
@@ -501,7 +506,7 @@ export function buildStockItemMasterXml(params: StockItemMasterParams): string {
           <NAME.LIST TYPE="String">
             <NAME>${escapeXml(params.name.trim())}</NAME>${aliasLine}
           </NAME.LIST>${parentTag}
-          <BASEUNITS>${escapeXml(unit)}</BASEUNITS>${partNoTag}${descTag}${hsnTag}${gstApplicableTag}
+          <BASEUNITS>${escapeXml(unit)}</BASEUNITS>${partNoTag}${descTag}${hsnTag}${gstApplicableTag}${standardPriceTag}
         </STOCKITEM>
       </TALLYMESSAGE>
     </DATA>
@@ -682,8 +687,12 @@ export function buildDeliveryChallanVoucherXml(params: DeliveryChallanVoucherPar
       const amount = (item.qty * item.rateRupees).toFixed(2);
       const godown = escapeXml(item.godownName || 'Main Location');
       const itemAmount = isPurchase ? '-' + amount : amount;
+      const itemDescXml =
+        item.itemDescription && item.itemDescription.trim()
+          ? `\n          <BASICUSERDESCRIPTION.LIST TYPE="String">\n            <BASICUSERDESCRIPTION>${escapeXml(item.itemDescription.trim())}</BASICUSERDESCRIPTION>\n          </BASICUSERDESCRIPTION.LIST>`
+          : '';
       return `<ALLINVENTORYENTRIES.LIST>
-          <STOCKITEMNAME>${escapeXml(item.itemName)}</STOCKITEMNAME>
+          <STOCKITEMNAME>${escapeXml(item.itemName)}</STOCKITEMNAME>${itemDescXml}
           <ISDEEMEDPOSITIVE>${isPurchase ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
           <RATE>${item.rateRupees} / ${escapeXml(item.unit)}</RATE>
           <AMOUNT>${itemAmount}</AMOUNT>

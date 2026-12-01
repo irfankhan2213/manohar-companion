@@ -5,12 +5,15 @@ import { ArrowLeft, Printer, Download, Share2, Loader2 } from 'lucide-react';
 import { formatINR, formatRate, numberToIndianWords } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { Button } from '../../components/ui/Button.js';
+import { useToast } from '../../components/ui/Toast.js';
 import { triggerNativePrint, downloadElementAsPdf, shareElementAsPdf } from '../../utils/printUtils.js';
 
 export const ChallanPrintScreen: React.FC = () => {
   const { id = '' } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const printRef = React.useRef<HTMLDivElement>(null);
+  const { showToast } = useToast();
+  const [isGeneratingPdf, setIsGeneratingPdf] = React.useState(false);
 
   const { data: challan, isLoading } = useQuery({
     queryKey: ['challan', id],
@@ -83,12 +86,18 @@ export const ChallanPrintScreen: React.FC = () => {
       ? 'PURCHASE VOUCHER'
       : 'DELIVERY CHALLAN';
 
-  const [isGeneratingPdf, setIsGeneratingPdf] = React.useState(false);
   const safeFileName = `${challan.number.replace(/[^a-zA-Z0-9-_]/g, '-')}-${challan.date}`;
 
   // Print via Android Native PrintManager or browser window.print()
   const handlePrint = () => {
-    triggerNativePrint(safeFileName);
+    try {
+      triggerNativePrint(safeFileName);
+    } catch (err: any) {
+      showToast({
+        message: err?.message || 'Unable to start printer. Try Save PDF instead.',
+        variant: 'danger',
+      });
+    }
   };
 
   // Generate & download clean A4 PDF file directly to device
@@ -99,7 +108,8 @@ export const ChallanPrintScreen: React.FC = () => {
       await downloadElementAsPdf(printRef.current, safeFileName);
     } catch (err) {
       console.error('PDF export failed:', err);
-      triggerNativePrint(safeFileName);
+      showToast({ message: 'PDF export failed, opening system print...', variant: 'neutral' });
+      try { triggerNativePrint(safeFileName); } catch {}
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -116,17 +126,18 @@ export const ChallanPrintScreen: React.FC = () => {
         `Delivery Challan - ${challan.number}`,
         `Delivery Challan ${challan.number} from Manohar Traders`
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error('PDF share failed:', err);
+      showToast({ message: err?.message || 'Unable to share PDF', variant: 'danger' });
     } finally {
       setIsGeneratingPdf(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-bg print:bg-white flex flex-col items-center py-6 px-4 print:p-0">
+    <div className="min-h-screen bg-bg print:min-h-0 print:bg-white block print:block py-6 px-4 print:p-0">
       {/* Top Action Toolbar (Hidden in print) */}
-      <div className="w-full max-w-4xl flex items-center justify-between mb-4 no-print flex-wrap gap-2">
+      <div className="w-full max-w-4xl mx-auto flex items-center justify-between mb-4 no-print flex-wrap gap-2">
         <Button
           variant="tinted"
           size="small"
@@ -187,10 +198,10 @@ export const ChallanPrintScreen: React.FC = () => {
       <div
         ref={printRef}
         id="challan-print-sheet"
-        className="w-full max-w-4xl bg-white text-black p-8 rounded-2xl shadow-sm border border-separator/60 print:shadow-none print:border-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
+        className="w-full max-w-4xl mx-auto bg-white text-black p-8 rounded-2xl shadow-sm border border-separator/60 print:shadow-none print:border-none print:rounded-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
       >
         {/* Document Header */}
-        <div className="border border-black flex flex-col">
+        <div className="border border-black block print:block">
           {/* Company Banner */}
           <div className="p-4 border-b border-black text-center flex flex-col items-center">
             <span className="text-[11px] font-bold tracking-wider uppercase text-gray-600 mb-0.5">
@@ -284,6 +295,11 @@ export const ChallanPrintScreen: React.FC = () => {
                     <td className="py-2.5 px-2.5 border-r border-black text-center">{idx + 1}</td>
                     <td className="py-2.5 px-3 border-r border-black font-medium">
                       <div>{line.description}</div>
+                      {line.itemDescription && (
+                        <div className="text-[11px] text-gray-700 mt-0.5 whitespace-pre-wrap font-normal">
+                          {line.itemDescription}
+                        </div>
+                      )}
                       <div className="text-[10px] text-gray-500 font-mono">GST {getLineGstRate(line)}%</div>
                     </td>
                     <td className="py-2.5 px-2.5 border-r border-black text-center font-mono">

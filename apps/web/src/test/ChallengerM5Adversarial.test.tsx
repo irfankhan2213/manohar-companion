@@ -388,4 +388,57 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       });
     });
   });
+
+  describe('4. Clearable Quantity, Item Description & Inline Create Stock Item', () => {
+    it('lets user backspace Quantity cleanly and create new stock item inline with description', async () => {
+      renderScreen(
+        <Routes>
+          <Route path="/challans/new" element={<CreateChallanScreen />} />
+        </Routes>,
+        ['/challans/new']
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByText('Sample Garments Pvt Ltd'));
+      fireEvent.click(screen.getByText('Continue to Items'));
+
+      await waitFor(() => {
+        expect(screen.getByText('+ Create New Stock Item')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByText('+ Create New Stock Item'));
+
+      await waitFor(() => {
+        expect(screen.getByText('New Stock Item')).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByLabelText(/Item Name/i), {
+        target: { value: 'Titanium Needle #14' },
+      });
+      fireEvent.change(screen.getByLabelText('Item Description'), {
+        target: { value: 'DBx1 Round Point Pack of 10' },
+      });
+      fireEvent.change(screen.getByLabelText(/Selling Rate/i), {
+        target: { value: '120' },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Create Stock Item' }));
+
+      await waitFor(() => {
+        expect(screen.getByText('Lines Added (1)')).toBeInTheDocument();
+      });
+
+      expect(screen.getByDisplayValue('DBx1 Round Point Pack of 10')).toBeInTheDocument();
+
+      const qtyInput = screen.getByLabelText('Quantity');
+      fireEvent.focus(qtyInput);
+      fireEvent.change(qtyInput, { target: { value: '' } });
+      expect((qtyInput as HTMLInputElement).value).toBe('');
+      fireEvent.change(qtyInput, { target: { value: '25' } });
+      fireEvent.blur(qtyInput);
+      expect(qtyInput).toHaveValue(25);
+    });
+  });
 });

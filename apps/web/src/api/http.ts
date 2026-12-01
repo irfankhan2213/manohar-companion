@@ -195,6 +195,14 @@ export const httpApiClient: ApiClient = {
         method: 'POST',
         body: JSON.stringify({ itemId, godownId, deltaQty, reason }),
       }),
+    bulkAdjust: (
+      updates: Array<{ itemId: Id; godownId?: Id; newQty: number; reason?: string }>,
+      reason?: string
+    ) =>
+      fetchJSON<{ success: boolean; updatedCount: number }>('/stock/bulk-adjust', {
+        method: 'POST',
+        body: JSON.stringify({ updates, reason }),
+      }),
   },
   challans: {
     list: (

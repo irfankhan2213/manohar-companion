@@ -23,14 +23,13 @@ if not exist "%~dp0watchdog.bat" (
     exit /b 1
 )
 
-:: 2. Register Windows Scheduled Task (Runs on System Startup & User Logon with Highest Privileges)
-echo [1/3] Registering Windows Scheduled Task for Auto-Start on System Boot...
+:: 2. Register Windows Scheduled Task in interactive user session (ensures Tally localhost XML access works identically to desktop)
+echo [1/3] Registering Windows Scheduled Task for Auto-Start on User Logon...
 set "VBS_PATH=%~dp0run-silent.vbs"
 
-schtasks /create /tn "ManoharTallySyncAgent" /tr "wscript.exe \"%VBS_PATH%\"" /sc onstart /ru SYSTEM /rl highest /f >nul 2>&1
+schtasks /create /tn "ManoharTallySyncAgent" /tr "wscript.exe \"%VBS_PATH%\"" /sc onlogon /rl highest /f >nul 2>&1
 if %errorlevel% neq 0 (
-    echo [INFO] System-level task requires Administrator. Registering User Logon Task...
-    schtasks /create /tn "ManoharTallySyncAgent" /tr "wscript.exe \"%VBS_PATH%\"" /sc onlogon /rl highest /f >nul 2>&1
+    schtasks /create /tn "ManoharTallySyncAgent" /tr "wscript.exe \"%VBS_PATH%\"" /sc onlogon /f >nul 2>&1
 )
 
 if %errorlevel% equ 0 (

@@ -656,6 +656,36 @@ export const mockApiClient: ApiClient = {
         }
       }, 4000);
     },
+    bulkAdjust: async (updates, _reason) => {
+      let updatedCount = 0;
+      for (const u of updates) {
+        const targetItem = db.stock.find((s) => s.id === u.itemId);
+        if (!targetItem) continue;
+        const gId = u.godownId || db.godowns.find((g) => g.companyId === targetItem.companyId)?.id || 'g1';
+        const balanceIdx = db.balances.findIndex(
+          (b: StockBalance) => b.itemId === u.itemId && b.godownId === gId
+        );
+        const prevQty = balanceIdx >= 0 && db.balances[balanceIdx] ? db.balances[balanceIdx]!.qty : 0;
+        const deltaQty = u.newQty - prevQty;
+        if (deltaQty === 0) continue;
+        if (balanceIdx >= 0 && db.balances[balanceIdx]) {
+          db.balances[balanceIdx]!.qty = u.newQty;
+        } else {
+          db.balances.push({ itemId: u.itemId, godownId: gId, qty: u.newQty });
+        }
+        db.outbox.unshift({
+          id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          companyId: targetItem.companyId || 'c1',
+          kind: 'stock_journal',
+          refId: u.itemId,
+          status: 'queued',
+          attempts: 1,
+        });
+        updatedCount++;
+      }
+      saveDB();
+      return { success: true, updatedCount };
+    },
   },
   godowns: {
     list: async (companyId) =>

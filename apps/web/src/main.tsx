@@ -10,7 +10,9 @@ if (typeof window !== 'undefined') {
   const origPrint = window.print;
   window.print = function () {
     const androidBridge = (window as any).AndroidBridge;
-    if (androidBridge && typeof androidBridge.print === 'function') {
+    if (androidBridge && typeof androidBridge.printWithTitle === 'function') {
+      androidBridge.printWithTitle(document.title || '');
+    } else if (androidBridge && typeof androidBridge.print === 'function') {
       androidBridge.print();
     } else if (origPrint) {
       origPrint.call(window);

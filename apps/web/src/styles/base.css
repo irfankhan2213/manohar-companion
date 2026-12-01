@@ -78,7 +78,11 @@
     margin: 10mm;
   }
 
+  html,
   body {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
     background-color: #ffffff !important;
     color: #000000 !important;
     -webkit-print-color-adjust: exact !important;
@@ -87,6 +91,12 @@
 
   .no-print {
     display: none !important;
+  }
+
+  /* Prevent Chromium / Android PrintManager compositor issues with sticky/flex/overflow-hidden */
+  .ios-inset-group {
+    overflow: visible !important;
+    border-radius: 0 !important;
   }
 
   /* Force table headers and rows to avoid awkward breaks across pages */

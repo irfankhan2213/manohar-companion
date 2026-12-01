@@ -133,9 +133,9 @@ export const StatementPrintScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-bg print:bg-white flex flex-col items-center py-6 px-4 print:p-0">
+    <div className="min-h-screen bg-bg print:min-h-0 print:bg-white block print:block py-6 px-4 print:p-0">
       {/* Top Action Toolbar (Hidden in print) */}
-      <div className="w-full max-w-4xl flex flex-col gap-3 mb-4 no-print">
+      <div className="w-full max-w-4xl mx-auto flex flex-col gap-3 mb-4 no-print">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <Button
             variant="tinted"
@@ -261,10 +261,10 @@ export const StatementPrintScreen: React.FC = () => {
       {/* A4 Printable Canvas */}
       <div
         ref={printRef}
-        className="w-full max-w-4xl bg-white text-black p-8 rounded-2xl shadow-sm border border-separator/60 print:shadow-none print:border-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
+        className="w-full max-w-4xl mx-auto bg-white text-black p-8 rounded-2xl shadow-sm border border-separator/60 print:shadow-none print:border-none print:rounded-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
       >
         {/* Document Border Box */}
-        <div className="border border-black flex flex-col">
+        <div className="border border-black block print:block">
           {/* Header */}
           <div className="p-4 border-b border-black text-center flex flex-col items-center">
             <h1 className="text-2xl font-black uppercase tracking-tight">
