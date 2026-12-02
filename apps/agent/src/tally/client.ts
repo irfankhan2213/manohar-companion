@@ -232,7 +232,7 @@ export class TallyClient {
         const timer = setTimeout(() => controller.abort(), 800);
         const resp = await fetch(candidateUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'text/xml;charset=utf-8' },
+          headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
           body: probeXml,
           signal: controller.signal,
         });
@@ -247,11 +247,13 @@ export class TallyClient {
       return null;
     };
 
-    const results = await Promise.all(portsToProbe.map(probe));
-    const found = results.find(Boolean);
-    if (found) {
-      this.url = found;
-      return found;
+    // Probe sequentially so TallyPrime never receives concurrent XML probe requests
+    for (const port of portsToProbe) {
+      const found = await probe(port);
+      if (found) {
+        this.url = found;
+        return found;
+      }
     }
     return null;
   }
@@ -297,6 +299,7 @@ export class TallyClient {
           method: 'POST',
           headers: {
             'Content-Type': 'text/xml;charset=utf-8',
+            'Connection': 'close',
           },
           body: xmlPayload,
           signal: controller.signal,
@@ -322,7 +325,7 @@ export class TallyClient {
             try {
               const retryResp = await fetch(this.url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'text/xml;charset=utf-8' },
+                headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
                 body: xmlPayload,
                 signal: retryController.signal,
               });
@@ -349,6 +352,8 @@ export class TallyClient {
     try {
       return await runRequest();
     } finally {
+      // Brief pause so TallyPrime closes the previous socket and frees its TDL heap before the next XML call
+      await new Promise((r) => setTimeout(r, 75));
       release();
     }
   }

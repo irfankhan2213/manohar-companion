@@ -236,7 +236,7 @@ export function buildVouchersQuery(companyName?: string): string {
         <TDLMESSAGE>
           <COLLECTION NAME="CustomVouchersCollection" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ALLINVENTORYENTRIES.LIST, INVENTORYENTRIES.LIST, LEDGERENTRIES.LIST, ALLLEDGERENTRIES.LIST</FETCH>
+            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST</FETCH>
             <FILTER>IsChallanFilter</FILTER>
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="IsChallanFilter">$$IsDeliveryNote:$VoucherTypeName or $$IsReceiptNote:$VoucherTypeName or $VoucherTypeName contains "Delivery" or $VoucherTypeName contains "Receipt Note" or $VoucherTypeName contains "Challan"</SYSTEM>
@@ -306,7 +306,7 @@ export function buildVouchersIncrementalQuery(
         <TDLMESSAGE>
           <COLLECTION NAME="IncrementalVouchersCollection" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, INVENTORYENTRIES.LIST, LEDGERENTRIES.LIST, ALLLEDGERENTRIES.LIST</FETCH>
+            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST</FETCH>
             <FILTER>IsChallanFilter</FILTER>
             <FILTER>VoucherAlterFilter</FILTER>
           </COLLECTION>
@@ -326,11 +326,14 @@ export function buildAllVouchersQuery(
   toDate?: string,
   voucherType?: string
 ): string {
+  const fy = getCurrentIndianFYDates();
+  const effFromDate = fromDate || fy.fromDate;
+  const effToDate = toDate || fy.toDate;
   const companyTag = companyName
     ? `\n        <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>`
     : '';
-  const fromDateTag = fromDate ? `\n        <SVFROMDATE>${fromDate}</SVFROMDATE>` : '';
-  const toDateTag = toDate ? `\n        <SVTODATE>${toDate}</SVTODATE>` : '';
+  const fromDateTag = `\n        <SVFROMDATE TYPE="Date">${effFromDate}</SVFROMDATE>`;
+  const toDateTag = `\n        <SVTODATE TYPE="Date">${effToDate}</SVTODATE>`;
   const typeFilter = voucherType
     ? `\n          <SYSTEM TYPE="Formulae" NAME="VoucherTypeFilter">$$IsSysNameEqual:$VoucherTypeName:"${escapeXml(voucherType)}"</SYSTEM>`
     : '';
@@ -354,7 +357,7 @@ export function buildAllVouchersQuery(
         <TDLMESSAGE>
           <COLLECTION NAME="AllVouchersCollection" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, INVENTORYENTRIES.LIST, LEDGERENTRIES.LIST, ALLLEDGERENTRIES.LIST</FETCH>${filterTag}
+            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST</FETCH>${filterTag}
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="VoucherAlterFilter">$$Number:$AlterId &gt; ${minAlterId}</SYSTEM>${typeFilter}
         </TDLMESSAGE>
@@ -478,7 +481,7 @@ export function buildStockItemMasterXml(params: StockItemMasterParams): string {
       : '';
   const standardPriceTag =
     typeof params.rateRupees === 'number' && params.rateRupees > 0
-      ? `\n          <STANDARDPRICELIST.LIST>\n            <RATE>${params.rateRupees.toFixed(2)}/${escapeXml(unit)}</RATE>\n          </STANDARDPRICELIST.LIST>`
+      ? `\n          <STANDARDPRICELIST.LIST>\n            <DATE>${getCurrentIndianFYDates().fromDate}</DATE>\n            <RATE>${params.rateRupees.toFixed(2)}/${escapeXml(unit)}</RATE>\n          </STANDARDPRICELIST.LIST>`
       : '';
 
   return `<ENVELOPE>

@@ -9,6 +9,7 @@ import {
   buildDeliveryChallanVoucherXml,
   buildVoucherManifestQuery,
   buildVouchersIncrementalQuery,
+  buildAllVouchersQuery,
   buildUniversalVoucherXml,
   buildStockItemMasterXml,
   buildLedgerMasterXml,
@@ -372,6 +373,7 @@ describe('Tally XML Templates', () => {
       });
       expect(stockXml).toContain('<DESCRIPTION>Japanese carbide tip</DESCRIPTION>');
       expect(stockXml).toContain('<STANDARDPRICELIST.LIST>');
+      expect(stockXml).toContain('<DATE>');
       expect(stockXml).toContain('<RATE>1250.00/pcs</RATE>');
 
       const dcXml = buildDeliveryChallanVoucherXml({
@@ -393,6 +395,20 @@ describe('Tally XML Templates', () => {
       });
       expect(dcXml).toContain('<BASICUSERDESCRIPTION.LIST TYPE="String">');
       expect(dcXml).toContain('<BASICUSERDESCRIPTION>Batch B24</BASICUSERDESCRIPTION>');
+    });
+
+    it('keeps voucher FETCH clauses free of duplicate overlapping sub-collections and bounds AllVouchers by FY dates', () => {
+      const vchXml = buildVouchersQuery('1234 (M T M)');
+      const incXml = buildVouchersIncrementalQuery(100, '1234 (M T M)');
+      const allXml = buildAllVouchersQuery(0, '1234 (M T M)');
+      for (const xml of [vchXml, incXml, allXml]) {
+        expect(xml).toContain('ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST');
+        expect(xml).not.toContain('INVENTORYENTRIES.LIST, LEDGERENTRIES.LIST, ALLLEDGERENTRIES.LIST');
+      }
+      expect(vchXml).toContain('<SVFROMDATE TYPE="Date">');
+      expect(vchXml).toContain('<SVTODATE TYPE="Date">');
+      expect(allXml).toContain('<SVFROMDATE TYPE="Date">');
+      expect(allXml).toContain('<SVTODATE TYPE="Date">');
     });
   });
 });

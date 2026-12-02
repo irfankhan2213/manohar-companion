@@ -251,13 +251,22 @@ export class SyncEngine {
 
     let allVchRes: { vouchers: TallySyncVoucher[]; maxAlterId: number } = { vouchers: [], maxAlterId: 0 };
     try {
-      allVchRes = await this.client.getAllVouchers(lastAlterId, queryTarget);
+      // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
+      // go straight to voucher-type chunked exports so TallyPrime doesn't overflow its TDL heap.
+      allVchRes =
+        lastAlterId > 0
+          ? await this.client.getAllVouchers(lastAlterId, queryTarget)
+          : await this.client.getAllVouchersChunked(lastAlterId, queryTarget);
     } catch (allVchErr: any) {
-      console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
-      try {
-        allVchRes = await this.client.getAllVouchersChunked(lastAlterId, queryTarget);
-      } catch (chunkErr: any) {
-        console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
+      if (lastAlterId > 0) {
+        console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
+        try {
+          allVchRes = await this.client.getAllVouchersChunked(lastAlterId, queryTarget);
+        } catch (chunkErr: any) {
+          console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
+        }
+      } else {
+        console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${allVchErr?.message || allVchErr}`);
       }
     }
 
@@ -466,11 +475,15 @@ export class SyncEngine {
           if (this.cloudUrl && extra.companyId) {
             await this.pullOutboxFromCloud(extra.companyId, extraTarget);
           }
+          const verifiedInfo = await this.client.getCompanyInfo(extraTarget).catch(() => null);
           const matchedOpenComp = openCompanies.find(
             (oc) => oc?.name && normalizeTallyCompanyName(oc.name) === normalizeTallyCompanyName(extraTarget)
           );
-          const extraInfo = matchedOpenComp || (await this.client.getCompanyInfo(extraTarget));
-          if (extraInfo?.name && (normalizeTallyCompanyName(extraInfo.name) === normalizeTallyCompanyName(extraTarget) || matchedOpenComp)) {
+          const extraInfo =
+            verifiedInfo?.name && normalizeTallyCompanyName(verifiedInfo.name) === normalizeTallyCompanyName(extraTarget)
+              ? verifiedInfo
+              : null;
+          if (extraInfo?.name && matchedOpenComp) {
             const extraSnap = await this.fetchCompanySnapshot(
               extraTarget,
               extra.lastAlterId || 0,

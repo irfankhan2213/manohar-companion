@@ -81,10 +81,21 @@ export const CreateChallanScreen: React.FC = () => {
   });
 
   // Keep selectedCompanyId synced with header when a specific company is active (unless editing)
+  const prevHeaderCompanyRef = React.useRef<string>(currentCompanyId);
   React.useEffect(() => {
     if (!isEditMode && currentCompanyId && currentCompanyId !== 'all') {
-      setSelectedCompanyId(currentCompanyId);
+      if (prevHeaderCompanyRef.current !== currentCompanyId) {
+        setSelectedCompanyId(currentCompanyId);
+        setSelectedPartyId('');
+        setSelectedGodownId('');
+        setPartySearch('');
+        setItemSearchQuery('');
+        setLines([]);
+      } else {
+        setSelectedCompanyId((prev) => prev || currentCompanyId);
+      }
     }
+    prevHeaderCompanyRef.current = currentCompanyId;
   }, [currentCompanyId, isEditMode]);
 
   const challanCompanyId =
@@ -92,24 +103,30 @@ export const CreateChallanScreen: React.FC = () => {
     selectedCompanyId ||
     (currentCompanyId && currentCompanyId !== 'all'
       ? currentCompanyId
-      : companies[0]?.id || 'c1');
+      : companies[0]?.id || '');
 
   const selectedCompany = companies.find((c) => c.id === challanCompanyId);
+  const canQueryCompanyData = Boolean(
+    challanCompanyId && challanCompanyId !== 'all' && (!isEditMode || Boolean(existingChallan))
+  );
 
   // Fetch parties, stock items, and godowns scoped strictly to the selected challan company
   const { data: parties = [] } = useQuery({
     queryKey: ['parties', challanCompanyId],
     queryFn: () => api.parties.list(challanCompanyId),
+    enabled: canQueryCompanyData,
   });
 
   const { data: stockItems = [] } = useQuery({
     queryKey: ['stock-items', challanCompanyId],
     queryFn: () => api.stock.items.list(challanCompanyId),
+    enabled: canQueryCompanyData,
   });
 
   const { data: godowns = [] } = useQuery({
     queryKey: ['godowns', challanCompanyId],
     queryFn: () => api.godowns.list(challanCompanyId),
+    enabled: canQueryCompanyData,
   });
 
   // Prepopulate form if in edit mode
@@ -151,9 +168,8 @@ export const CreateChallanScreen: React.FC = () => {
 
   // Filter stock items for searchable typeahead combobox (strictly scoped to challanCompanyId)
   const scopedStockItems = React.useMemo(() => {
-    return stockItems.filter(
-      (item) => !item.companyId || !challanCompanyId || item.companyId === challanCompanyId
-    );
+    if (!challanCompanyId || challanCompanyId === 'all') return [];
+    return stockItems.filter((item) => item.companyId === challanCompanyId);
   }, [stockItems, challanCompanyId]);
 
   const filteredStockItems = React.useMemo(() => {
@@ -313,10 +329,15 @@ export const CreateChallanScreen: React.FC = () => {
     },
   });
 
-  const filteredParties = parties.filter((p) =>
-    p.name.toLowerCase().includes(partySearch.toLowerCase()) ||
-    p.city.toLowerCase().includes(partySearch.toLowerCase())
-  );
+  const filteredParties = React.useMemo(() => {
+    if (!challanCompanyId || challanCompanyId === 'all') return [];
+    const q = partySearch.toLowerCase();
+    return parties.filter(
+      (p) =>
+        p.companyId === challanCompanyId &&
+        (p.name.toLowerCase().includes(q) || p.city.toLowerCase().includes(q))
+    );
+  }, [parties, challanCompanyId, partySearch]);
 
   return (
     <LargeTitleScreen

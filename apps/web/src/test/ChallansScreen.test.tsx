@@ -3,8 +3,10 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, MemoryRouter, Routes, Route } from 'react-router-dom';
 import { ChallansScreen } from '../features/challans/ChallansScreen.js';
+import { CreateChallanScreen } from '../features/challans/CreateChallanScreen.js';
 import { ChallanPrintScreen } from '../features/print/ChallanPrintScreen.js';
 import { ToastProvider } from '../components/ui/Toast.js';
+import { useAppStore } from '../app/store.js';
 import { mockApiClient } from '../mock/db.js';
 import '../i18n/index.js';
 
@@ -113,5 +115,63 @@ describe('ChallansScreen Component', () => {
     await waitFor(() => {
       expect(screen.getByText('Grade-A Copper Winding')).toBeInTheDocument();
     });
+  });
+
+  it('shows only stock items belonging to the selected company in CreateChallanScreen', async () => {
+    const companies = await mockApiClient.companies.list();
+    expect(companies.length).toBeGreaterThanOrEqual(2);
+    const compA = companies[0]!.id;
+    const compB = companies[1]!.id;
+    const partiesA = await mockApiClient.parties.list(compA);
+    expect(partiesA.length).toBeGreaterThan(0);
+
+    await mockApiClient.stock.items.create({
+      companyId: compA,
+      name: 'Only-Company-A-Widget',
+      unit: 'pcs',
+      group: 'General',
+      rate: 10000,
+    });
+    await mockApiClient.stock.items.create({
+      companyId: compB,
+      name: 'Foreign-Company-B-Widget',
+      unit: 'pcs',
+      group: 'General',
+      rate: 20000,
+    });
+
+    const prevComp = useAppStore.getState().currentCompanyId;
+    useAppStore.getState().setCompanyId(compA);
+    const freshClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    try {
+      render(
+        <QueryClientProvider client={freshClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/challans/new']}>
+              <Routes>
+                <Route path="/challans/new" element={<CreateChallanScreen />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText(partiesA[0]!.name)).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByText(partiesA[0]!.name));
+      fireEvent.click(screen.getByRole('button', { name: 'Continue to Items' }));
+
+      const searchBox = await screen.findByLabelText('Search stock item');
+      fireEvent.focus(searchBox);
+
+      await waitFor(() => {
+        expect(screen.getByText('Only-Company-A-Widget')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('Foreign-Company-B-Widget')).not.toBeInTheDocument();
+    } finally {
+      useAppStore.getState().setCompanyId(prevComp);
+    }
   });
 });

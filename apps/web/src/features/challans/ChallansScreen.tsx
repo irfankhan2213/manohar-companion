@@ -94,11 +94,12 @@ export const ChallansScreen: React.FC = () => {
 
   const partyMap = new Map(parties.map((p) => [p.id, p]));
 
-  // Find popular machine items for quick filter chips
+  // Find popular machine items for quick filter chips (scoped to active company when selected)
   const machineItems = stockItems.filter(
     (item) =>
-      item.name.toUpperCase().includes('MACHINE') ||
-      item.group.toLowerCase().includes('machine')
+      (currentCompanyId === 'all' || item.companyId === currentCompanyId) &&
+      (item.name.toUpperCase().includes('MACHINE') ||
+        item.group.toLowerCase().includes('machine'))
   );
 
   const toggleItemFilter = (itemId: string) => {
