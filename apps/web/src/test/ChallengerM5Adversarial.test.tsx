@@ -498,5 +498,57 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       expect(screen.getByText('C2 Exclusive Pulley')).toBeInTheDocument();
       expect(screen.queryByText('Servo Motor 550W (Direct Drive)')).not.toBeInTheDocument();
     });
+
+    it('allows editing per-line GST % and manual custom GST ₹ amount during challan creation', async () => {
+      renderScreen(
+        <Routes>
+          <Route path="/challans/new" element={<CreateChallanScreen />} />
+        </Routes>,
+        ['/challans/new']
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByText('Sample Garments Pvt Ltd'));
+      fireEvent.click(screen.getByText('Continue to Items'));
+
+      await waitFor(() => {
+        expect(screen.getByText('+ Add Blank Row')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByText('+ Add Blank Row'));
+
+      const rateInput = screen.getByLabelText('Rate');
+      fireEvent.change(rateInput, { target: { value: '1000' } });
+
+      // Edit per-line GST % from 18 -> 5
+      const lineGstInput = screen.getByLabelText('Line GST rate');
+      fireEvent.focus(lineGstInput);
+      fireEvent.change(lineGstInput, { target: { value: '5' } });
+      fireEvent.blur(lineGstInput);
+      expect(lineGstInput).toHaveValue(5);
+
+      fireEvent.click(screen.getByText('Continue to Review'));
+
+      await waitFor(() => {
+        expect(screen.getByText('Calculated GST')).toBeInTheDocument();
+      });
+
+      // 5% of ₹1,000 = ₹50
+      expect(screen.getByText('₹50')).toBeInTheDocument();
+      expect(screen.getByText('₹1,050')).toBeInTheDocument();
+
+      // Now enter custom manual GST amount ₹250
+      fireEvent.click(screen.getByText('Enter Custom ₹'));
+      const manualGstInput = screen.getByLabelText('Manual GST amount');
+      fireEvent.focus(manualGstInput);
+      fireEvent.change(manualGstInput, { target: { value: '250' } });
+      fireEvent.blur(manualGstInput);
+
+      await waitFor(() => {
+        expect(screen.getByText('₹250')).toBeInTheDocument();
+        expect(screen.getByText('₹1,250')).toBeInTheDocument();
+      });
+    });
   });
 });

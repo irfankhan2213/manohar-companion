@@ -66,9 +66,9 @@ export const ChallanPrintScreen: React.FC = () => {
   );
   const uniqueRates = Array.from(new Set(challan.lines.map((l) => getLineGstRate(l))));
   const effectiveGstLabel =
-    uniqueRates.length === 1 ? `${uniqueRates[0]}%` : 'As per HSN';
+    uniqueRates.length === 1 ? `${Number(uniqueRates[0]!.toFixed(2))}%` : 'As per HSN';
   const halfGstLabel =
-    uniqueRates.length === 1 ? `${uniqueRates[0]! / 2}%` : '50%';
+    uniqueRates.length === 1 ? `${Number((uniqueRates[0]! / 2).toFixed(2))}%` : '50%';
 
   const companyStateCode = company?.gstin && company.gstin.length >= 2 ? company.gstin.slice(0, 2) : '03';
   const partyStateCode = party?.gstin && party.gstin.length >= 2 ? party.gstin.slice(0, 2) : companyStateCode;
