@@ -167,7 +167,7 @@ describe('R3: Purchase Challan Features & Edit Flow', () => {
     fireEvent.click(screen.getByText('+ Add Blank Row'));
 
     const rateInput = screen.getByLabelText('Rate');
-    fireEvent.change(rateInput, { target: { value: '100.50' } }); // ₹100.50 -> 10050 paise + 18% GST (1809 paise) = 11859 paise (₹118.59) -> round-off +41 paise to ₹119.00
+    fireEvent.change(rateInput, { target: { value: '100.50' } }); // ₹100.50 -> 10050 paise with ₹0 default GST -> round-off -50 paise to ₹100.00
 
     fireEvent.click(screen.getByText('Continue to Review'));
 
@@ -176,8 +176,8 @@ describe('R3: Purchase Challan Features & Edit Flow', () => {
     });
 
     // Check Auto nearest-rupee round-off calculation
-    const autoCalc = calculateRoundOff(10050, Math.round(10050 * 0.18));
-    expect(autoCalc.roundOffPaise).toBe(41);
+    const autoCalc = calculateRoundOff(10050, 0);
+    expect(autoCalc.roundOffPaise).toBe(50);
     expect(screen.getByText('Automatic nearest-rupee rounding')).toBeInTheDocument();
 
     // Toggle to Manual Round-Off

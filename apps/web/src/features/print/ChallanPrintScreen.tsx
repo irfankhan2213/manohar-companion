@@ -52,34 +52,17 @@ export const ChallanPrintScreen: React.FC = () => {
     );
   }
 
-  const getLineGstRate = (line: typeof challan.lines[0]) =>
-    line.gstRate ?? stockMap.get(line.itemId)?.gstRate ?? 18;
   const getLineHsn = (line: typeof challan.lines[0]) =>
     line.hsnCode || stockMap.get(line.itemId)?.hsnCode || '8452';
   const getLineAmount = (line: typeof challan.lines[0]) =>
     typeof line.amount === 'number' && line.amount > 0 ? line.amount : Math.round((line.qty || 1) * (line.rate || 0));
 
   const subtotalPaise = challan.lines.reduce((acc, l) => acc + getLineAmount(l), 0);
-  const totalGstPaise = challan.lines.reduce(
-    (acc, l) => acc + Math.round(getLineAmount(l) * (getLineGstRate(l) / 100)),
-    0
-  );
-  const uniqueRates = Array.from(new Set(challan.lines.map((l) => getLineGstRate(l))));
-  const effectiveGstLabel =
-    uniqueRates.length === 1 ? `${Number(uniqueRates[0]!.toFixed(2))}%` : 'As per HSN';
-  const halfGstLabel =
-    uniqueRates.length === 1 ? `${Number((uniqueRates[0]! / 2).toFixed(2))}%` : '50%';
+  const totalGstPaise = typeof (challan as any).gstAmount === 'number' ? (challan as any).gstAmount : 0;
+  const rawGrandTotalPaise = subtotalPaise + totalGstPaise;
 
-  const companyStateCode = company?.gstin && company.gstin.length >= 2 ? company.gstin.slice(0, 2) : '03';
-  const partyStateCode = party?.gstin && party.gstin.length >= 2 ? party.gstin.slice(0, 2) : companyStateCode;
-  const isInterstate = partyStateCode !== companyStateCode;
-  const igstPaise = isInterstate ? totalGstPaise : 0;
-  const cgstPaise = !isInterstate ? Math.round(totalGstPaise / 2) : 0;
-  const sgstPaise = !isInterstate ? totalGstPaise - cgstPaise : 0;
-  const rawGrandTotalPaise = subtotalPaise + (isInterstate ? igstPaise : cgstPaise + sgstPaise);
-
-  // Commercial nearest-rupee Round-Off (standard Tally and GST format)
-  const roundOffPaise = typeof (challan as any).roundOff === 'number' && (challan as any).roundOff !== 0
+  // Commercial nearest-rupee Round-Off
+  const roundOffPaise = typeof (challan as any).roundOff === 'number'
     ? (challan as any).roundOff
     : (Math.round(rawGrandTotalPaise / 100) * 100 - rawGrandTotalPaise);
   const grandTotalPaise = rawGrandTotalPaise + roundOffPaise;
@@ -325,7 +308,6 @@ export const ChallanPrintScreen: React.FC = () => {
                           {line.itemDescription}
                         </div>
                       )}
-                      <div className="text-[10px] text-gray-500 font-mono">GST {getLineGstRate(line)}%</div>
                     </td>
                     <td className="py-2.5 px-2.5 border-r border-black text-center font-mono">
                       {getLineHsn(line)}
@@ -382,33 +364,18 @@ export const ChallanPrintScreen: React.FC = () => {
             {/* Right: Financial Breakdown */}
             <div className="p-3 flex flex-col divide-y divide-gray-200">
               <div className="flex justify-between py-1">
-                <span className="text-gray-600">Taxable Value:</span>
+                <span className="text-gray-600">Subtotal:</span>
                 <span className="font-mono font-semibold">
                   {formatINR(subtotalPaise)}
                 </span>
               </div>
-              {isInterstate ? (
+              {totalGstPaise > 0 && (
                 <div className="flex justify-between py-1">
-                  <span className="text-gray-600">IGST ({effectiveGstLabel}):</span>
+                  <span className="text-gray-600">GST:</span>
                   <span className="font-mono font-semibold">
-                    {formatINR(igstPaise)}
+                    {formatINR(totalGstPaise)}
                   </span>
                 </div>
-              ) : (
-                <>
-                  <div className="flex justify-between py-1">
-                    <span className="text-gray-600">CGST ({halfGstLabel}):</span>
-                    <span className="font-mono font-semibold">
-                      {formatINR(cgstPaise)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span className="text-gray-600">SGST ({halfGstLabel}):</span>
-                    <span className="font-mono font-semibold">
-                      {formatINR(sgstPaise)}
-                    </span>
-                  </div>
-                </>
               )}
               {roundOffPaise !== 0 && (
                 <div className="flex justify-between py-1">

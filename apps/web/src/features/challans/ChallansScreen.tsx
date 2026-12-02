@@ -326,6 +326,7 @@ export const ChallansScreen: React.FC = () => {
             const party = partyMap.get(challan.partyId);
             const totalPaise =
               challan.lines.reduce((acc, line) => acc + line.amount, 0) +
+              (challan.gstAmount || 0) +
               (challan.roundOff || 0);
             const isQtyOnlyTallyChallan =
               challan.createdBy === 'tally_sync' &&

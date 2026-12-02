@@ -782,6 +782,7 @@ export const mockApiClient: ApiClient = {
       db.challans[idx] = {
         ...existing,
         ...updates,
+        gstAmount: typeof updates.gstAmount === 'number' ? updates.gstAmount : (existing.gstAmount ?? 0),
         roundOff: typeof updates.roundOff === 'number' ? updates.roundOff : (existing.roundOff ?? 0),
       };
       saveDB();
@@ -809,6 +810,7 @@ export const mockApiClient: ApiClient = {
         godownId: resolvedGodownId,
         id: newId,
         number: data.number || formattedNum,
+        gstAmount: typeof data.gstAmount === 'number' ? data.gstAmount : 0,
         roundOff: typeof data.roundOff === 'number' ? data.roundOff : 0,
       };
 

@@ -114,6 +114,9 @@ describe('ChallansScreen Component', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Grade-A Copper Winding')).toBeInTheDocument();
+      expect(screen.queryByText(/CGST \(/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/SGST \(/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/GST 18%/i)).not.toBeInTheDocument();
     });
   });
 

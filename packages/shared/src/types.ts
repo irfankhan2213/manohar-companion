@@ -177,6 +177,7 @@ export const ChallanSchema = z.object({
   partyId: z.string(),
   godownId: z.string().optional(),
   lines: z.array(ChallanLineSchema),
+  gstAmount: z.number().int().optional().default(0),
   roundOff: z.number().int().optional().default(0),
   vehicleNo: z.string().optional(),
   lrNo: z.string().optional(),

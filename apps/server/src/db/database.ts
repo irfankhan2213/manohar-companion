@@ -259,6 +259,7 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       partyId TEXT,
       godownId TEXT,
       lines TEXT,
+      gstAmount INTEGER DEFAULT 0,
       roundOff INTEGER DEFAULT 0,
       vehicleNo TEXT,
       lrNo TEXT,
@@ -543,6 +544,9 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
   } catch {}
   try {
     db.prepare('ALTER TABLE challans ADD COLUMN roundOff INTEGER DEFAULT 0').run();
+  } catch {}
+  try {
+    db.prepare('ALTER TABLE challans ADD COLUMN gstAmount INTEGER DEFAULT 0').run();
   } catch {}
 
   try {

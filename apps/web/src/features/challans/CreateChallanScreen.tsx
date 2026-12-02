@@ -64,7 +64,6 @@ export const CreateChallanScreen: React.FC = () => {
   const [narration, setNarration] = useState('');
   const [roundOffMode, setRoundOffMode] = useState<'auto' | 'manual'>('auto');
   const [manualRoundOffRupees, setManualRoundOffRupees] = useState<number>(0);
-  const [gstEditMode, setGstEditMode] = useState<'rates' | 'amount'>('rates');
   const [manualGstRupees, setManualGstRupees] = useState<number>(0);
 
   // Fetch companies
@@ -146,6 +145,11 @@ export const CreateChallanScreen: React.FC = () => {
       setLrNo(existingChallan.lrNo || '');
       setTransporter(existingChallan.transporter || '');
       setNarration(existingChallan.narration || '');
+      if (typeof existingChallan.gstAmount === 'number' && existingChallan.gstAmount > 0) {
+        setManualGstRupees(paiseToRupees(existingChallan.gstAmount));
+      } else {
+        setManualGstRupees(0);
+      }
       if (typeof existingChallan.roundOff === 'number' && existingChallan.roundOff !== 0) {
         setRoundOffMode('manual');
         setManualRoundOffRupees(paiseToRupees(existingChallan.roundOff));
@@ -160,11 +164,6 @@ export const CreateChallanScreen: React.FC = () => {
   }, [godowns, selectedGodownId]);
 
   const selectedParty = parties.find((p) => p.id === selectedPartyId);
-
-  const stockMap = React.useMemo(
-    () => new Map(stockItems.map((s) => [s.id, s])),
-    [stockItems]
-  );
 
   // Filter stock items for searchable typeahead combobox (strictly scoped to challanCompanyId)
   const scopedStockItems = React.useMemo(() => {
@@ -203,7 +202,7 @@ export const CreateChallanScreen: React.FC = () => {
       rate: defaultRate,
       amount: defaultRate * 1,
       hsnCode: item.hsnCode || '8452',
-      gstRate: item.gstRate ?? 18,
+      gstRate: 0,
     };
 
     setLines((prev) => [...prev, newLine]);
@@ -223,16 +222,13 @@ export const CreateChallanScreen: React.FC = () => {
       rate: 0,
       amount: 0,
       hsnCode: '8452',
-      gstRate: 18,
+      gstRate: 0,
     };
     setLines((prev) => [...prev, newLine]);
   };
 
   // Update specific line field
   const handleUpdateLine = (idx: number, updates: Partial<ChallanLine>) => {
-    if (updates.qty !== undefined || updates.rate !== undefined || updates.gstRate !== undefined) {
-      setGstEditMode('rates');
-    }
     setLines((prev) =>
       prev.map((l, i) => {
         if (i !== idx) return l;
@@ -248,18 +244,12 @@ export const CreateChallanScreen: React.FC = () => {
   };
 
   const handleRemoveLine = (idx: number) => {
-    setGstEditMode('rates');
     setLines((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  // Financial calculations including GST & Round-Off
+  // Financial calculations including simple manual GST addition & Round-Off
   const subtotalPaise = lines.reduce((acc, l) => acc + l.amount, 0);
-  const lineGstPaise = lines.reduce((acc, l) => {
-    const itemGstRate = l.gstRate ?? stockMap.get(l.itemId)?.gstRate ?? 18;
-    return acc + Math.round(l.amount * (itemGstRate / 100));
-  }, 0);
-  const gstPaise =
-    gstEditMode === 'amount' ? rupeesToPaise(manualGstRupees) : lineGstPaise;
+  const gstPaise = rupeesToPaise(manualGstRupees);
   const rawTotalPaise = subtotalPaise + gstPaise;
   const autoRoundOffResult = calculateRoundOff(subtotalPaise, gstPaise);
   const effectiveRoundOffPaise =
@@ -268,23 +258,9 @@ export const CreateChallanScreen: React.FC = () => {
       : rupeesToPaise(manualRoundOffRupees);
   const grandTotalPaise = rawTotalPaise + effectiveRoundOffPaise;
 
-  const applyGstSlabToAllLines = (pct: number) => {
-    setGstEditMode('rates');
-    setLines((prev) => prev.map((l) => ({ ...l, gstRate: pct })));
-  };
-
   const saveMutation = useMutation({
     mutationFn: async (status: 'draft' | 'queued') => {
       const targetCompanyId = challanCompanyId || selectedParty?.companyId || companies[0]?.id || 'c1';
-
-      // When user entered a manual total GST ₹ amount, convert to equivalent % across taxable lines so print/detail stay consistent
-      let finalLines = lines;
-      if (gstEditMode === 'amount' && subtotalPaise > 0) {
-        const effectiveRate = Number(((gstPaise / subtotalPaise) * 100).toFixed(4));
-        finalLines = lines.map((l) => ({ ...l, gstRate: effectiveRate }));
-      } else if (gstEditMode === 'amount') {
-        finalLines = lines.map((l) => ({ ...l, gstRate: 0 }));
-      }
 
       const payload = {
         companyId: targetCompanyId,
@@ -293,7 +269,8 @@ export const CreateChallanScreen: React.FC = () => {
         date,
         partyId: selectedPartyId,
         godownId: selectedGodownId,
-        lines: finalLines,
+        lines,
+        gstAmount: gstPaise,
         roundOff: effectiveRoundOffPaise,
         vehicleNo: vehicleNo.trim() ? vehicleNo.trim().toUpperCase() : undefined,
         lrNo: lrNo.trim() ? lrNo.trim() : undefined,
@@ -728,7 +705,7 @@ export const CreateChallanScreen: React.FC = () => {
                         placeholder="Item Description"
                       />
                       <span className="text-caption text-label-2">
-                        HSN: {line.hsnCode || '8452'} · GST: {line.gstRate ?? 18}%
+                        HSN: {line.hsnCode || '8452'}
                       </span>
                     </div>
                     <button
@@ -752,8 +729,8 @@ export const CreateChallanScreen: React.FC = () => {
                     className="w-full h-8 px-2.5 bg-fill/40 rounded-lg text-footnote text-label placeholder:text-label-3 focus:outline-none focus:ring-1 focus:ring-accent"
                   />
 
-                  {/* Inline Qty, Rate, GST % & Line Total */}
-                  <div className="grid grid-cols-4 gap-2 items-center pt-1">
+                  {/* Inline Qty, Rate & Line Total */}
+                  <div className="grid grid-cols-3 gap-2.5 items-center pt-1">
                     <div>
                       <label className="text-[11px] font-semibold text-label-2 block mb-0.5">
                         Qty ({line.unit || 'pcs'})
@@ -780,20 +757,6 @@ export const CreateChallanScreen: React.FC = () => {
                         className="w-full h-9 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-semibold text-label focus:outline-none focus:ring-1 focus:ring-accent"
                       />
                     </div>
-                    <div>
-                      <label className="text-[11px] font-semibold text-label-2 block mb-0.5">
-                        GST (%)
-                      </label>
-                      <NumericInput
-                        min={0}
-                        max={100}
-                        emptyValue={0}
-                        aria-label="Line GST rate"
-                        value={line.gstRate ?? stockMap.get(line.itemId)?.gstRate ?? 18}
-                        onValueChange={(val) => handleUpdateLine(idx, { gstRate: val })}
-                        className="w-full h-9 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-semibold text-label focus:outline-none focus:ring-1 focus:ring-accent"
-                      />
-                    </div>
                     <div className="text-right">
                       <label className="text-[11px] font-semibold text-label-2 block mb-0.5">
                         Line Total
@@ -804,38 +767,17 @@ export const CreateChallanScreen: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Quick GST Slab Chips & Editable HSN */}
-                  <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
-                    <div className="flex items-center gap-1 flex-wrap">
-                      {[0, 5, 12, 18, 28].map((pct) => {
-                        const activePct = line.gstRate ?? stockMap.get(line.itemId)?.gstRate ?? 18;
-                        return (
-                          <button
-                            key={pct}
-                            type="button"
-                            onClick={() => handleUpdateLine(idx, { gstRate: pct })}
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                              activePct === pct
-                                ? 'bg-accent text-white'
-                                : 'bg-fill/60 text-label-2 hover:bg-fill'
-                            }`}
-                          >
-                            {pct}%
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <span className="text-[11px] text-label-3">HSN</span>
-                      <input
-                        type="text"
-                        aria-label="HSN code"
-                        value={line.hsnCode || ''}
-                        onChange={(e) => handleUpdateLine(idx, { hsnCode: e.target.value })}
-                        placeholder="8452"
-                        className="w-16 h-7 px-1.5 bg-surface border border-separator/50 rounded-md text-[11px] font-mono text-label text-center focus:outline-none focus:ring-1 focus:ring-accent"
-                      />
-                    </div>
+                  {/* Editable HSN */}
+                  <div className="flex items-center justify-end gap-1 pt-0.5">
+                    <span className="text-[11px] text-label-3">HSN</span>
+                    <input
+                      type="text"
+                      aria-label="HSN code"
+                      value={line.hsnCode || ''}
+                      onChange={(e) => handleUpdateLine(idx, { hsnCode: e.target.value })}
+                      placeholder="8452"
+                      className="w-16 h-7 px-1.5 bg-surface border border-separator/50 rounded-md text-[11px] font-mono text-label text-center focus:outline-none focus:ring-1 focus:ring-accent"
+                    />
                   </div>
                 </div>
               ))
@@ -950,80 +892,27 @@ export const CreateChallanScreen: React.FC = () => {
               trailing={<span className="tabular-nums font-semibold text-label">{lines.length} lines</span>}
             />
             <Row
-              title="Taxable Subtotal"
+              title="Subtotal"
               trailing={<span className="tabular-nums font-mono font-semibold text-label">{formatINR(subtotalPaise)}</span>}
             />
-            {/* Editable GST Controls */}
-            <div className="p-3.5 border-b border-separator/30 flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex flex-col">
-                  <span className="text-subhead font-semibold text-label">Calculated GST</span>
-                  <span className="text-caption text-label-2">
-                    {gstEditMode === 'amount'
-                      ? 'Manual GST amount override'
-                      : 'Tap a GST % slab or enter custom ₹'}
-                  </span>
-                </div>
-                <span className="tabular-nums font-mono font-semibold text-label">
+            {/* Simple Manual GST Amount Addition */}
+            <div className="p-3.5 border-b border-separator/30 flex items-center justify-between gap-3">
+              <div className="flex flex-col">
+                <span className="text-subhead font-semibold text-label">GST (₹)</span>
+                <span className="text-caption text-label-2">Manual amount addition</span>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <NumericInput
+                  min={0}
+                  emptyValue={0}
+                  aria-label="GST amount"
+                  value={manualGstRupees}
+                  onValueChange={(val) => setManualGstRupees(val)}
+                  className="w-24 h-8 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-mono text-right focus:outline-none focus:ring-1 focus:ring-accent"
+                />
+                <span className="tabular-nums font-mono font-semibold text-label min-w-[72px] text-right">
                   {formatINR(gstPaise)}
                 </span>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                <div className="flex items-center gap-1 flex-wrap">
-                  {[0, 5, 12, 18, 28].map((pct) => {
-                    const allMatch =
-                      gstEditMode === 'rates' &&
-                      lines.length > 0 &&
-                      lines.every((l) => (l.gstRate ?? stockMap.get(l.itemId)?.gstRate ?? 18) === pct);
-                    return (
-                      <button
-                        key={pct}
-                        type="button"
-                        onClick={() => applyGstSlabToAllLines(pct)}
-                        className={`px-2 py-0.5 rounded-md text-caption font-semibold transition-colors ${
-                          allMatch
-                            ? 'bg-accent text-white'
-                            : 'bg-fill/60 text-label-2 hover:bg-fill'
-                        }`}
-                      >
-                        {pct}%
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {gstEditMode === 'amount' ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-caption text-label-2">GST ₹:</span>
-                    <NumericInput
-                      min={0}
-                      emptyValue={0}
-                      aria-label="Manual GST amount"
-                      value={manualGstRupees}
-                      onValueChange={(val) => setManualGstRupees(val)}
-                      className="w-24 h-8 px-2 bg-surface border border-separator/60 rounded-lg text-subhead font-mono text-right focus:outline-none focus:ring-1 focus:ring-accent"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setGstEditMode('rates')}
-                      className="text-caption font-semibold text-accent hover:underline ml-1"
-                    >
-                      Auto %
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManualGstRupees(paiseToRupees(lineGstPaise));
-                      setGstEditMode('amount');
-                    }}
-                    className="text-caption font-semibold text-accent hover:underline"
-                  >
-                    Enter Custom ₹
-                  </button>
-                )}
               </div>
             </div>
 

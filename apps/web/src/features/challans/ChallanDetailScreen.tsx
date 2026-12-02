@@ -292,8 +292,6 @@ export const ChallanDetailScreen: React.FC = () => {
 
   const lines = Array.isArray(challan.lines) ? challan.lines : [];
 
-  const getLineGstRate = (line: (typeof lines)[0]) =>
-    line?.gstRate ?? stockMap.get(line?.itemId)?.gstRate ?? 18;
   const getLineHsn = (line: (typeof lines)[0]) =>
     line?.hsnCode || stockMap.get(line?.itemId)?.hsnCode || '8452';
   const getLineAmount = (line: (typeof lines)[0]) =>
@@ -301,10 +299,7 @@ export const ChallanDetailScreen: React.FC = () => {
 
   const roundOffPaise = challan.roundOff ?? 0;
   const subtotalPaise = lines.reduce((acc, l) => acc + getLineAmount(l), 0);
-  const gstPaise = lines.reduce(
-    (acc, l) => acc + Math.round(getLineAmount(l) * (getLineGstRate(l) / 100)),
-    0
-  );
+  const gstPaise = typeof (challan as any).gstAmount === 'number' ? (challan as any).gstAmount : 0;
   const grandTotalPaise = subtotalPaise + gstPaise + roundOffPaise;
   const godownName = (Array.isArray(godowns) ? godowns : []).find((g) => g.id === challan.godownId)?.name ?? 'Main Godown (Ludhiana)';
 
@@ -585,7 +580,7 @@ export const ChallanDetailScreen: React.FC = () => {
                 </span>
               )}
               <span className="text-caption text-label-2 tabular-nums">
-                {line.qty} {line.unit} × {formatRate(line.rate)} · HSN {getLineHsn(line)} · GST {getLineGstRate(line)}%
+                {line.qty} {line.unit} × {formatRate(line.rate)} · HSN {getLineHsn(line)}
               </span>
             </div>
             <span className="text-subhead font-bold text-label tabular-nums">
@@ -595,13 +590,15 @@ export const ChallanDetailScreen: React.FC = () => {
         ))}
         <div className="p-3.5 bg-fill/30 flex flex-col gap-1 border-t border-separator/40 text-footnote">
           <div className="flex items-center justify-between text-label-2">
-            <span>Taxable Subtotal</span>
+            <span>Subtotal</span>
             <span className="font-mono font-semibold">{formatINR(subtotalPaise)}</span>
           </div>
-          <div className="flex items-center justify-between text-label-2">
-            <span>Calculated GST</span>
-            <span className="font-mono font-semibold">{formatINR(gstPaise)}</span>
-          </div>
+          {gstPaise > 0 && (
+            <div className="flex items-center justify-between text-label-2">
+              <span>GST</span>
+              <span className="font-mono font-semibold">{formatINR(gstPaise)}</span>
+            </div>
+          )}
           {roundOffPaise !== 0 && (
             <div className="flex items-center justify-between text-label-2">
               <span>Round Off</span>

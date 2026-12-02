@@ -4205,6 +4205,7 @@ export function createApp(dbPath?: string): express.Express {
     let challans: Challan[] = rows.map(r => ({
       ...r,
       lines: JSON.parse(r.lines || '[]'),
+      gstAmount: r.gstAmount ?? 0,
       roundOff: r.roundOff ?? 0,
     }));
 
@@ -4258,6 +4259,7 @@ export function createApp(dbPath?: string): express.Express {
     const challan: Challan = {
       ...r,
       lines: JSON.parse(r.lines || '[]'),
+      gstAmount: r.gstAmount ?? 0,
       roundOff: r.roundOff ?? 0,
     };
     res.json(challan);
@@ -4337,11 +4339,12 @@ export function createApp(dbPath?: string): express.Express {
       (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(companyId) as any)?.id ||
       `g-${companyId}-main`;
 
+    const gstAmount = typeof body.gstAmount === 'number' ? Math.round(body.gstAmount) : 0;
     const roundOff = typeof body.roundOff === 'number' ? Math.round(body.roundOff) : 0;
 
     const insert = db.prepare(`
-      INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, roundOff, vehicleNo, lrNo, transporter, narration, status, failureReason, createdBy)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, gstAmount, roundOff, vehicleNo, lrNo, transporter, narration, status, failureReason, createdBy)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     insert.run(
@@ -4353,6 +4356,7 @@ export function createApp(dbPath?: string): express.Express {
       body.partyId,
       resolvedGodownId,
       JSON.stringify(parsedLines),
+      gstAmount,
       roundOff,
       body.vehicleNo || null,
       body.lrNo || null,
@@ -4546,6 +4550,7 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
+    const gstAmount = typeof body.gstAmount === 'number' ? Math.round(body.gstAmount) : (body.gstAmount === null ? 0 : null);
     const roundOff = typeof body.roundOff === 'number' ? Math.round(body.roundOff) : (body.roundOff === null ? 0 : null);
 
     db.prepare(`
@@ -4556,6 +4561,7 @@ export function createApp(dbPath?: string): express.Express {
           partyId = COALESCE(?, partyId),
           godownId = COALESCE(?, godownId),
           lines = ?,
+          gstAmount = COALESCE(?, gstAmount),
           roundOff = COALESCE(?, roundOff),
           vehicleNo = COALESCE(?, vehicleNo),
           lrNo = COALESCE(?, lrNo),
@@ -4571,6 +4577,7 @@ export function createApp(dbPath?: string): express.Express {
       body.partyId ?? null,
       body.godownId ?? null,
       JSON.stringify(newLines),
+      gstAmount,
       roundOff,
       body.vehicleNo !== undefined ? (body.vehicleNo || null) : null,
       body.lrNo !== undefined ? (body.lrNo || null) : null,
@@ -4591,6 +4598,7 @@ export function createApp(dbPath?: string): express.Express {
     res.json({
       ...updatedChallan,
       lines: JSON.parse(updatedChallan.lines || '[]'),
+      gstAmount: updatedChallan.gstAmount ?? 0,
       roundOff: updatedChallan.roundOff ?? 0,
     });
   };

@@ -204,8 +204,8 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       fireEvent.click(screen.getByText('Sample Garments Pvt Ltd'));
       fireEvent.click(screen.getByText('Continue to Items'));
 
-      // Add blank row with ₹100.25 (10025 paise + 18% GST (1805 paise) = 11830 paise = ₹118.30)
-      // Auto round-off should be -30 paise to ₹118.00
+      // Add blank row with ₹100.25 (10025 paise + ₹0 GST = ₹100.25)
+      // Auto round-off should be -25 paise to ₹100.00
       await waitFor(() => {
         expect(screen.getByText('+ Add Blank Row')).toBeInTheDocument();
       });
@@ -222,8 +222,8 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
 
       // Default is Auto mode
       expect(screen.getByText('Automatic nearest-rupee rounding')).toBeInTheDocument();
-      expect(screen.getByText('-₹0.30')).toBeInTheDocument();
-      expect(screen.getByText('₹118')).toBeInTheDocument(); // Grand total rounded to whole ₹118
+      expect(screen.getByText('-₹0.25')).toBeInTheDocument();
+      expect(screen.getAllByText('₹100').length).toBeGreaterThanOrEqual(2); // Subtotal and auto-rounded total both display ₹100
 
       // Switch to Manual mode
       const manualTab = screen.getByRole('tab', { name: 'Manual' });
@@ -233,17 +233,17 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
         expect(screen.getByLabelText('Manual round-off adjustment')).toBeInTheDocument();
       });
 
-      // Initial manual value prefilled from auto result (-0.30)
+      // Initial manual value prefilled from auto result (-0.25)
       const manualInput = screen.getByLabelText('Manual round-off adjustment');
-      expect(manualInput).toHaveValue(-0.3);
+      expect(manualInput).toHaveValue(-0.25);
 
       // Change manual round off to large override: +5.00
       fireEvent.change(manualInput, { target: { value: '5.00' } });
 
       await waitFor(() => {
         expect(screen.getByText('+₹5.00')).toBeInTheDocument();
-        // Grand total becomes 118.30 + 5.00 = 123.30 -> displayed as ₹123
-        expect(screen.getByText('₹123')).toBeInTheDocument();
+        // Grand total becomes 100.25 + 5.00 = 105.25 -> displayed as ₹105
+        expect(screen.getByText('₹105')).toBeInTheDocument();
       });
 
       // Switch back to Auto mode
@@ -252,8 +252,8 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
 
       await waitFor(() => {
         expect(screen.getByText('Automatic nearest-rupee rounding')).toBeInTheDocument();
-        expect(screen.getByText('-₹0.30')).toBeInTheDocument();
-        expect(screen.getByText('₹118')).toBeInTheDocument();
+        expect(screen.getByText('-₹0.25')).toBeInTheDocument();
+        expect(screen.getAllByText('₹100').length).toBeGreaterThanOrEqual(2);
       });
     });
   });
@@ -499,7 +499,7 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       expect(screen.queryByText('Servo Motor 550W (Direct Drive)')).not.toBeInTheDocument();
     });
 
-    it('allows editing per-line GST % and manual custom GST ₹ amount during challan creation', async () => {
+    it('supports simple manual GST rupee addition without percentage options', async () => {
       renderScreen(
         <Routes>
           <Route path="/challans/new" element={<CreateChallanScreen />} />
@@ -521,29 +521,26 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       const rateInput = screen.getByLabelText('Rate');
       fireEvent.change(rateInput, { target: { value: '1000' } });
 
-      // Edit per-line GST % from 18 -> 5
-      const lineGstInput = screen.getByLabelText('Line GST rate');
-      fireEvent.focus(lineGstInput);
-      fireEvent.change(lineGstInput, { target: { value: '5' } });
-      fireEvent.blur(lineGstInput);
-      expect(lineGstInput).toHaveValue(5);
+      // Ensure percentage GST inputs and slabs are not shown
+      expect(screen.queryByLabelText('Line GST rate')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '18%' })).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByText('Continue to Review'));
 
       await waitFor(() => {
-        expect(screen.getByText('Calculated GST')).toBeInTheDocument();
+        expect(screen.getByText('GST (₹)')).toBeInTheDocument();
       });
 
-      // 5% of ₹1,000 = ₹50
-      expect(screen.getByText('₹50')).toBeInTheDocument();
-      expect(screen.getByText('₹1,050')).toBeInTheDocument();
+      // Default manual GST is ₹0 and total is ₹1,000
+      expect(screen.getByText('₹0')).toBeInTheDocument();
+      expect(screen.getAllByText('₹1,000').length).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByRole('button', { name: '18%' })).not.toBeInTheDocument();
 
-      // Now enter custom manual GST amount ₹250
-      fireEvent.click(screen.getByText('Enter Custom ₹'));
-      const manualGstInput = screen.getByLabelText('Manual GST amount');
-      fireEvent.focus(manualGstInput);
-      fireEvent.change(manualGstInput, { target: { value: '250' } });
-      fireEvent.blur(manualGstInput);
+      // Enter manual GST amount ₹250 -> grand total ₹1,250
+      const gstInput = screen.getByLabelText('GST amount');
+      fireEvent.focus(gstInput);
+      fireEvent.change(gstInput, { target: { value: '250' } });
+      fireEvent.blur(gstInput);
 
       await waitFor(() => {
         expect(screen.getByText('₹250')).toBeInTheDocument();
