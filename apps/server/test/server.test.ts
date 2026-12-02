@@ -1236,4 +1236,66 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(typeof heartbeatRes.body.pendingOutboxCount).toBe('number');
     expect(heartbeatRes.body.pendingOutboxCount).toBeGreaterThanOrEqual(2);
   });
+
+  it('POST /api/pdf-export and GET /api/pdf-export/:id serve downloadable PDFs with query-token auth', async () => {
+    const samplePdfB64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF', 'utf8').toString('base64');
+    const createRes = await request(app)
+      .post('/api/pdf-export')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ fileName: 'DC/99/test.pdf', base64Data: samplePdfB64 });
+
+    expect(createRes.status).toBe(200);
+    expect(createRes.body.downloadUrl).toContain('/api/pdf-export/');
+    expect(createRes.body.fileName).toBe('DC-99-test.pdf');
+
+    const getRes = await request(app).get(createRes.body.downloadUrl);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers['content-type']).toBe('application/pdf');
+    expect(getRes.headers['content-disposition']).toContain('DC-99-test.pdf');
+    expect(Buffer.from(getRes.body).toString('utf8')).toContain('%PDF-1.4');
+  });
+
+  it('keeps distinct Tally Delivery Notes with duplicate voucherNumber+date via unique masterId without overwriting amounts with 0', async () => {
+    const pushRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        vouchers: [
+          {
+            id: 'guid-dup-1',
+            masterId: '5001',
+            voucherType: 'Delivery Note',
+            voucherNumber: '17',
+            date: '2026-06-17',
+            partyName: 'Sample Garments Pvt Ltd',
+            amount: 15875000,
+            inventoryEntries: [{ item: 'Body 95 T 10', qty: 50, rate: 317500, amount: 15875000, unit: 'pcs' }],
+          },
+          {
+            id: 'guid-dup-2',
+            masterId: '5002',
+            voucherType: 'Delivery Note',
+            voucherNumber: '17',
+            date: '2026-06-17',
+            partyName: 'Bharat Textiles',
+            amount: 0,
+            inventoryEntries: [{ item: 'SET SV', qty: 300, rate: 0, amount: 0, unit: 'pcs' }],
+          },
+        ],
+      });
+
+    expect(pushRes.status).toBe(200);
+    const chRes = await request(app)
+      .get('/api/challans?companyId=c1')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(chRes.status).toBe(200);
+    const priced = chRes.body.find((c: any) => c.id === 'ch-tally-c1-5001');
+    const qtyOnly = chRes.body.find((c: any) => c.id === 'ch-tally-c1-5002');
+    expect(priced).toBeDefined();
+    expect(priced.lines[0].amount).toBe(15875000);
+    expect(qtyOnly).toBeDefined();
+    expect(qtyOnly.lines[0].amount).toBe(0);
+  });
 });

@@ -389,6 +389,7 @@ export function createApp(dbPath?: string): express.Express {
   function isDownloadQueryTokenRoute(reqPath: string): boolean {
     return (
       reqPath.startsWith('/api/backup/') ||
+      reqPath.startsWith('/api/pdf-export/') ||
       reqPath === '/api/agent/config-file' ||
       reqPath === '/api/agent/download-zip' ||
       reqPath === '/api/agent/bundle'
@@ -6276,7 +6277,13 @@ export function createApp(dbPath?: string): express.Express {
           const chType = isDelivery ? 'delivery' : 'purchase';
           const matchChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
           const numSlug = String(v.voucherNumber || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'vch';
-          const safeChId = matchChallanId || `ch-tally-${resolvedCompanyId}-${numSlug}-${v.date || ''}`;
+          const rawUniqueKey = String(v.masterId || v.id || v.guid || '').trim();
+          const uniqueSlug = rawUniqueKey.replace(/[^a-zA-Z0-9_-]/g, '');
+          const safeChId =
+            matchChallanId ||
+            (uniqueSlug
+              ? `ch-tally-${resolvedCompanyId}-${uniqueSlug}`
+              : `ch-tally-${resolvedCompanyId}-${numSlug}-${v.date || ''}`);
 
           let rawInv: any[] = [];
           try {
@@ -6290,16 +6297,27 @@ export function createApp(dbPath?: string): express.Express {
           const parsedLines = Array.isArray(rawInv) ? rawInv.map((inv: any) => {
             const iName = inv.item || inv.itemName || 'Item';
             const iSlug = iName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'item';
+            const qty = Math.abs(Number(inv.qty || 1));
+            let rate = Math.round(Number(inv.rate || 0));
+            let amount = Math.round(Number(inv.amount || 0));
+            if (amount === 0 && rate > 0 && qty > 0) amount = Math.round(rate * qty);
+            if (rate === 0 && amount > 0 && qty > 0) rate = Math.round(amount / qty);
             return {
               itemId: `s-${resolvedCompanyId}-${iSlug}`,
               description: iName,
               itemDescription: '',
-              qty: Math.abs(Number(inv.qty || 1)),
+              qty,
               unit: String(inv.unit || 'pcs'),
-              rate: Math.round(Number(inv.rate || 0)),
-              amount: Math.round(Number(inv.amount || 0)),
+              rate,
+              amount,
             };
           }) : [];
+
+          const voucherAmountPaise = Math.abs(Math.round(Number(v.amount || 0)));
+          if (parsedLines.length === 1 && parsedLines[0] && parsedLines[0].amount === 0 && voucherAmountPaise > 0) {
+            parsedLines[0].amount = voucherAmountPaise;
+            parsedLines[0].rate = Math.round(voucherAmountPaise / (parsedLines[0].qty || 1));
+          }
 
           try {
             db.prepare(`
@@ -6907,6 +6925,77 @@ export function createApp(dbPath?: string): express.Express {
       }
     }, 24 * 60 * 60 * 1000).unref();
   }
+
+  // Short-lived PDF export cache so mobile WebViews (including legacy APKs without saveBase64Pdf)
+  // can download generated PDFs via a standard HTTPS URL instead of failing on blob: URIs.
+  const pdfExportCache = new Map<
+    string,
+    { buffer: Buffer; fileName: string; tenantId: string; expiresAt: number }
+  >();
+  const prunePdfExports = () => {
+    const now = Date.now();
+    for (const [k, v] of pdfExportCache.entries()) {
+      if (v.expiresAt <= now) pdfExportCache.delete(k);
+    }
+    while (pdfExportCache.size > 40) {
+      const oldestKey = pdfExportCache.keys().next().value;
+      if (!oldestKey) break;
+      pdfExportCache.delete(oldestKey);
+    }
+  };
+
+  app.post('/api/pdf-export', (req, res) => {
+    const user = getRequestUser(req);
+    if (!user) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { fileName, base64Data } = req.body || {};
+    if (typeof base64Data !== 'string' || !base64Data.trim()) {
+      return res.status(400).json({ error: 'base64Data is required' });
+    }
+    const cleanB64 = base64Data.includes(',') ? base64Data.split(',')[1] || '' : base64Data;
+    const buffer = Buffer.from(cleanB64, 'base64');
+    if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Invalid or oversized PDF payload (max 15 MB)' });
+    }
+
+    const rawName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'Document.pdf';
+    const sanitized = rawName.replace(/[^a-zA-Z0-9._-]/g, '-');
+    const safeName = sanitized.toLowerCase().endsWith('.pdf') ? sanitized : `${sanitized}.pdf`;
+
+    prunePdfExports();
+    const id = crypto.randomBytes(16).toString('hex');
+    pdfExportCache.set(id, {
+      buffer,
+      fileName: safeName,
+      tenantId: user.tenantId,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const downloadUrl = `/api/pdf-export/${id}${bearer ? `?token=${encodeURIComponent(bearer)}` : ''}`;
+    res.json({ id, fileName: safeName, downloadUrl });
+  });
+
+  app.get('/api/pdf-export/:id', (req, res) => {
+    const user = getRequestUser(req);
+    if (!user) return res.status(401).json({ error: 'Unauthorized' });
+
+    prunePdfExports();
+    const entry = pdfExportCache.get(req.params.id);
+    if (!entry) {
+      return res.status(404).json({ error: 'PDF link expired or not found' });
+    }
+    if (user.role !== 'dev' && entry.tenantId !== user.tenantId) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${entry.fileName}"`);
+    res.setHeader('Content-Length', String(entry.buffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(entry.buffer);
+  });
 
   app.post('/api/backup/snapshot', (req, res) => {
     const user = getRequestUser(req);

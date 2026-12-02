@@ -440,5 +440,63 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       fireEvent.blur(qtyInput);
       expect(qtyInput).toHaveValue(25);
     });
+
+    it('strictly scopes parties and stock items to the selected challan company', async () => {
+      await mockApiClient.parties.create({
+        id: 'p-c2-test',
+        companyId: 'c2',
+        name: 'International Buyer C2',
+        city: 'Delhi',
+        phones: ['9800000002'],
+        creditDays: 30,
+        closingBalance: 0,
+        partyType: 'debtor',
+      });
+      await mockApiClient.stock.items.create({
+        id: 'item-c2-only',
+        companyId: 'c2',
+        name: 'C2 Exclusive Pulley',
+        unit: 'pcs',
+        group: 'Motors',
+        rate: rupeesToPaise(500),
+      });
+
+      renderScreen(
+        <Routes>
+          <Route path="/challans/new" element={<CreateChallanScreen />} />
+        </Routes>,
+        ['/challans/new']
+      );
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Challan Company')).toBeInTheDocument();
+      });
+
+      // Under c1, c2 item should not be selectable
+      fireEvent.click(screen.getByText('Sample Garments Pvt Ltd'));
+      fireEvent.click(screen.getByText('Continue to Items'));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText(/Search item by name/i)).toBeInTheDocument();
+      });
+      fireEvent.focus(screen.getByPlaceholderText(/Search item by name/i));
+      expect(screen.getByText('Servo Motor 550W (Direct Drive)')).toBeInTheDocument();
+      expect(screen.queryByText('C2 Exclusive Pulley')).not.toBeInTheDocument();
+
+      // Switch back to Step 1 and select c2
+      fireEvent.click(screen.getByText('Back'));
+      fireEvent.change(screen.getByLabelText('Challan Company'), { target: { value: 'c2' } });
+      await waitFor(() => {
+        expect(screen.getByText('International Buyer C2')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByText('International Buyer C2'));
+      fireEvent.click(screen.getByText('Continue to Items'));
+
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText(/Search item by name/i)).toBeInTheDocument();
+      });
+      fireEvent.focus(screen.getByPlaceholderText(/Search item by name/i));
+      expect(screen.getByText('C2 Exclusive Pulley')).toBeInTheDocument();
+      expect(screen.queryByText('Servo Motor 550W (Direct Drive)')).not.toBeInTheDocument();
+    });
   });
 });

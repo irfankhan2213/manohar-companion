@@ -1,7 +1,18 @@
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+import { useAppStore } from '../app/store.js';
 
 let isPrintInProgress = false;
+
+export function isAndroidCompanionApp(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as any).AndroidBridge);
+}
+
+export function isLegacyAndroidCompanionApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as any).AndroidBridge;
+  return Boolean(bridge && typeof bridge.saveBase64Pdf !== 'function');
+}
 
 /**
  * Universal print trigger for both desktop browsers and Android WebView / Companion App.
@@ -65,6 +76,32 @@ export function triggerNativePrint(documentTitle?: string): boolean {
   return true;
 }
 
+async function renderElementToCanvas(element: HTMLElement): Promise<HTMLCanvasElement> {
+  const captureWidth = Math.max(element.scrollWidth, 820);
+  return html2canvas(element, {
+    scale: 2,
+    useCORS: true,
+    logging: false,
+    backgroundColor: '#ffffff',
+    windowWidth: captureWidth,
+    onclone: (clonedDoc, clonedEl) => {
+      if (clonedEl instanceof HTMLElement) {
+        clonedEl.style.width = `${captureWidth}px`;
+        clonedEl.style.maxWidth = 'none';
+        clonedEl.style.padding = '24px';
+        clonedEl.style.margin = '0';
+        clonedEl.style.borderRadius = '0';
+        clonedEl.style.boxShadow = 'none';
+        clonedEl.style.overflow = 'visible';
+      }
+      if (clonedDoc?.body) {
+        clonedDoc.body.style.width = `${captureWidth}px`;
+        clonedDoc.body.style.overflow = 'visible';
+      }
+    },
+  });
+}
+
 function buildMultiPageA4Pdf(canvas: HTMLCanvasElement): jsPDF {
   const imgData = canvas.toDataURL('image/jpeg', 0.96);
   const pdf = new jsPDF({
@@ -97,39 +134,67 @@ function buildMultiPageA4Pdf(canvas: HTMLCanvasElement): jsPDF {
   return pdf;
 }
 
-function savePdfSafely(pdf: jsPDF, safeName: string): void {
+async function exportPdfViaServerUrl(base64: string, safeName: string): Promise<boolean> {
+  try {
+    const token = useAppStore.getState().authToken;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/pdf-export', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ fileName: safeName, base64Data: base64 }),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data?.downloadUrl) return false;
+
+    const a = document.createElement('a');
+    a.href = data.downloadUrl;
+    a.download = safeName;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function savePdfSafely(pdf: jsPDF, safeName: string): Promise<void> {
   const androidBridge = (window as any).AndroidBridge;
+  const dataUri = pdf.output('datauristring');
+  const base64 = dataUri.split(',')[1] || '';
+
   if (androidBridge && typeof androidBridge.saveBase64Pdf === 'function') {
-    const dataUri = pdf.output('datauristring');
-    const base64 = dataUri.split(',')[1] || '';
     if (base64) {
       androidBridge.saveBase64Pdf(base64, safeName);
       return;
     }
   }
+
+  // Legacy Android APK (< 1.0.4) crashes on blob: downloads in DownloadListener;
+  // route through an authenticated HTTPS endpoint so Android OS handles it cleanly.
+  if (androidBridge && base64) {
+    const ok = await exportPdfViaServerUrl(base64, safeName);
+    if (ok) return;
+  }
+
   pdf.save(safeName);
 }
 
 /**
  * Generates an A4 PDF from a DOM element and triggers direct file download.
- * Works reliably on Android WebView, iOS Safari, PWA, and desktop browsers.
+ * Works reliably on Android WebView (all APK versions), iOS Safari, PWA, and desktop browsers.
  */
 export async function downloadElementAsPdf(
   element: HTMLElement,
   fileName: string
 ): Promise<void> {
   const safeName = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`;
-
-  const canvas = await html2canvas(element, {
-    scale: 2,
-    useCORS: true,
-    logging: false,
-    backgroundColor: '#ffffff',
-    windowWidth: element.scrollWidth,
-  });
-
+  const canvas = await renderElementToCanvas(element);
   const pdf = buildMultiPageA4Pdf(canvas);
-  savePdfSafely(pdf, safeName);
+  await savePdfSafely(pdf, safeName);
 }
 
 /**
@@ -143,16 +208,19 @@ export async function shareElementAsPdf(
   shareText?: string
 ): Promise<void> {
   const safeName = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`;
-
-  const canvas = await html2canvas(element, {
-    scale: 2,
-    useCORS: true,
-    logging: false,
-    backgroundColor: '#ffffff',
-    windowWidth: element.scrollWidth,
-  });
-
+  const canvas = await renderElementToCanvas(element);
   const pdf = buildMultiPageA4Pdf(canvas);
+
+  const androidBridge = (window as any).AndroidBridge;
+  if (androidBridge && typeof androidBridge.shareBase64Pdf === 'function') {
+    const dataUri = pdf.output('datauristring');
+    const base64 = dataUri.split(',')[1] || '';
+    if (base64) {
+      androidBridge.shareBase64Pdf(base64, safeName, shareTitle);
+      return;
+    }
+  }
+
   const pdfBlob = pdf.output('blob');
   const pdfFile = new File([pdfBlob], safeName, { type: 'application/pdf' });
 
@@ -165,11 +233,10 @@ export async function shareElementAsPdf(
       });
       return;
     } catch (err: any) {
-      if (err.name === 'AbortError') return; // User closed share sheet
+      if (err.name === 'AbortError') return;
       console.warn('Share failed, falling back to download:', err);
     }
   }
 
-  // Fallback: direct download (AndroidBridge-safe)
-  savePdfSafely(pdf, safeName);
+  await savePdfSafely(pdf, safeName);
 }

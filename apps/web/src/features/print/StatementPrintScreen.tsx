@@ -5,13 +5,19 @@ import { ArrowLeft, Printer, Check, FileText, Download, Loader2 } from 'lucide-r
 import { formatINR, formatRate, numberToIndianWords, getTodayIST } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { Button } from '../../components/ui/Button.js';
-import { triggerNativePrint, downloadElementAsPdf } from '../../utils/printUtils.js';
+import { useToast } from '../../components/ui/Toast.js';
+import {
+  triggerNativePrint,
+  downloadElementAsPdf,
+  isLegacyAndroidCompanionApp,
+} from '../../utils/printUtils.js';
 
 export const StatementPrintScreen: React.FC = () => {
   const { partyId = '' } = useParams<{ partyId: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const { showToast } = useToast();
   const [detailedMode, setDetailedMode] = useState(true);
   const printRef = React.useRef<HTMLDivElement>(null);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
@@ -116,7 +122,14 @@ export const StatementPrintScreen: React.FC = () => {
   const isSpecificBillsMode = selectedBillNos.length > 0;
 
   const handlePrint = () => {
-    triggerNativePrint(`Statement-${party?.name || 'Party'}`);
+    try {
+      triggerNativePrint(`Statement-${party?.name || 'Party'}`);
+    } catch (err: any) {
+      showToast({
+        message: err?.message || 'Unable to start printer. Try Save PDF instead.',
+        variant: 'danger',
+      });
+    }
   };
 
   const handleDownloadPdf = async () => {
@@ -124,9 +137,16 @@ export const StatementPrintScreen: React.FC = () => {
     setIsGeneratingPdf(true);
     try {
       await downloadElementAsPdf(printRef.current, `Statement-${party?.name || 'Party'}`);
+      showToast({
+        message: isLegacyAndroidCompanionApp()
+          ? 'Downloading PDF... (Update Android App in More for one-tap offline save)'
+          : 'PDF saved cleanly',
+        variant: 'success',
+      });
     } catch (err) {
       console.error('Statement PDF export failed:', err);
-      handlePrint();
+      showToast({ message: 'PDF export failed, opening system print...', variant: 'neutral' });
+      try { handlePrint(); } catch {}
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -258,10 +278,24 @@ export const StatementPrintScreen: React.FC = () => {
         )}
       </div>
 
+      {/* Legacy APK Notice */}
+      {isLegacyAndroidCompanionApp() && (
+        <div className="w-full max-w-4xl mx-auto mb-3 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-caption flex items-center justify-between gap-2 no-print">
+          <span>Using an older Android app version. Update for one-tap offline Print &amp; Save PDF.</span>
+          <a
+            href="/manohar-traders.apk"
+            className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold whitespace-nowrap"
+          >
+            Update APK
+          </a>
+        </div>
+      )}
+
       {/* A4 Printable Canvas */}
+      <div className="w-full max-w-4xl mx-auto overflow-x-auto print:overflow-visible">
       <div
         ref={printRef}
-        className="w-full max-w-4xl mx-auto bg-white text-black p-8 rounded-2xl shadow-sm border border-separator/60 print:shadow-none print:border-none print:rounded-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
+        className="w-full min-w-[640px] sm:min-w-0 bg-white text-black p-6 sm:p-8 rounded-2xl shadow-sm border border-separator/60 print:min-w-0 print:shadow-none print:border-none print:rounded-none print:p-0 print:m-0 text-[13px] leading-tight font-sans"
       >
         {/* Document Border Box */}
         <div className="border border-black block print:block">
@@ -558,6 +592,7 @@ export const StatementPrintScreen: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

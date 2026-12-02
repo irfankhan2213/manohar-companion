@@ -248,4 +248,47 @@ describe('Tally Parser', () => {
     expect(manifest[1]?.alterId).toBe(1473);
     expect(manifest[1]?.voucherNumber).toBe('RN/001/26-27');
   });
+
+  it('derives Delivery Note rate & amount from nested BATCHALLOCATIONS.LIST or party ledger amount', () => {
+    const batchXml = `
+      <ENVELOPE><BODY><DATA><COLLECTION>
+        <VOUCHER VCHTYPE="Delivery Note">
+          <VOUCHERNUMBER>DC/BATCH/1</VOUCHERNUMBER>
+          <DATE>20261125</DATE>
+          <VOUCHERTYPENAME>Delivery Note</VOUCHERTYPENAME>
+          <PARTYLEDGERNAME>Asha Garments</PARTYLEDGERNAME>
+          <MASTERID>8801</MASTERID>
+          <ALLINVENTORYENTRIES.LIST>
+            <STOCKITEMNAME>Body 95 T 10</STOCKITEMNAME>
+            <BILLEDQTY>10 pcs</BILLEDQTY>
+            <BATCHALLOCATIONS.LIST>
+              <GODOWNNAME>Main Location</GODOWNNAME>
+              <AMOUNT>-9500.00</AMOUNT>
+            </BATCHALLOCATIONS.LIST>
+          </ALLINVENTORYENTRIES.LIST>
+        </VOUCHER>
+        <VOUCHER VCHTYPE="Delivery Note">
+          <VOUCHERNUMBER>DC/LED/2</VOUCHERNUMBER>
+          <DATE>20261125</DATE>
+          <VOUCHERTYPENAME>Delivery Note</VOUCHERTYPENAME>
+          <PARTYLEDGERNAME>Asha Garments</PARTYLEDGERNAME>
+          <MASTERID>8802</MASTERID>
+          <LEDGERENTRIES.LIST>
+            <LEDGERNAME>Asha Garments</LEDGERNAME>
+            <AMOUNT>-12000.00</AMOUNT>
+          </LEDGERENTRIES.LIST>
+          <ALLINVENTORYENTRIES.LIST>
+            <STOCKITEMNAME>SET SV</STOCKITEMNAME>
+            <BILLEDQTY>40 pcs</BILLEDQTY>
+          </ALLINVENTORYENTRIES.LIST>
+        </VOUCHER>
+      </COLLECTION></DATA></BODY></ENVELOPE>`;
+
+    const res = parseVouchersResponse(batchXml, '2026-11-25');
+    expect(res.challans.length).toBe(2);
+    expect(res.challans[0]?.lines[0]?.amount).toBe(950000);
+    expect(res.challans[0]?.lines[0]?.rate).toBe(95000);
+    expect(res.challans[1]?.lines[0]?.amount).toBe(1200000);
+    expect(res.challans[1]?.lines[0]?.rate).toBe(30000);
+  });
 });

@@ -145,7 +145,7 @@ public class MainActivity extends Activity {
         settings.setDisplayZoomControls(false);
 
         // Custom User Agent indicator for analytics/security
-        String customUA = settings.getUserAgentString() + " ManoharCompanion/1.0.0";
+        String customUA = settings.getUserAgentString() + " ManoharCompanion/1.0.5";
         settings.setUserAgentString(customUA);
 
         // Enable Cookies & Third Party Cookies for authentication persistence
@@ -153,16 +153,21 @@ public class MainActivity extends Activity {
         cookieManager.setAcceptCookie(true);
         cookieManager.setAcceptThirdPartyCookies(webView, true);
 
+        final NotificationBridge bridge = new NotificationBridge(this);
         // Native notification and print bridge for Android
-        webView.addJavascriptInterface(new NotificationBridge(this), "AndroidBridge");
+        webView.addJavascriptInterface(bridge, "AndroidBridge");
 
-        // Handle file downloads (PDFs, APKs, exports) including blob: URIs from jsPDF
+        // Handle file downloads (PDFs, APKs, exports) including blob: / data: URIs from jsPDF
         webView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
+                if (url != null && url.startsWith("data:") && url.contains(",")) {
+                    String b64 = url.substring(url.indexOf(',') + 1);
+                    bridge.saveBase64Pdf(b64, "Document-" + System.currentTimeMillis() + ".pdf");
+                    return;
+                }
                 if (url != null && url.startsWith("blob:")) {
                     String safeUrl = url.replace("'", "\\'");
-                    String safeMime = (mimetype != null ? mimetype : "application/pdf").replace("'", "\\'");
                     String js = "(async function(){try{var r=await fetch('" + safeUrl + "');var b=await r.blob();var rd=new FileReader();rd.onloadend=function(){var d=String(rd.result||'').split(',')[1];if(d&&window.AndroidBridge&&window.AndroidBridge.saveBase64Pdf){window.AndroidBridge.saveBase64Pdf(d,'Document-'+Date.now()+'.pdf');}};rd.readAsDataURL(b);}catch(e){console.error(e);}})();";
                     webView.evaluateJavascript(js, null);
                     return;
@@ -478,9 +483,9 @@ public class MainActivity extends Activity {
                         String cleanTitle = customTitle != null ? customTitle.trim().replaceAll("[^a-zA-Z0-9._ -]", "") : "";
                         String jobName = (!cleanTitle.isEmpty() ? cleanTitle : getString(R.string.app_name)) + " " + now;
                         PrintDocumentAdapter printAdapter = webView.createPrintDocumentAdapter(jobName);
+                        // Avoid forcing NO_MARGINS as many OEM printer services and Print Spooler plugins reject zero margins
                         PrintAttributes attrs = new PrintAttributes.Builder()
                                 .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                                .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
                                 .build();
                         final PrintJob printJob = printManager.print(jobName, printAdapter, attrs);
                         if (printJob != null) {
@@ -507,6 +512,47 @@ public class MainActivity extends Activity {
             });
         }
 
+        private String sanitizePdfName(String fileName) {
+            String safeName = (fileName != null && !fileName.trim().isEmpty())
+                    ? fileName.trim().replaceAll("[^a-zA-Z0-9._-]", "-")
+                    : ("Manohar-" + System.currentTimeMillis() + ".pdf");
+            if (!safeName.toLowerCase().endsWith(".pdf")) {
+                safeName = safeName + ".pdf";
+            }
+            return safeName;
+        }
+
+        private Uri writePdfToProviderCache(String safeName, byte[] bytes) throws Exception {
+            File pdfDir = new File(getCacheDir(), "pdfs");
+            if (!pdfDir.exists()) {
+                pdfDir.mkdirs();
+            }
+            File cacheFile = new File(pdfDir, safeName);
+            try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
+                fos.write(bytes);
+                fos.flush();
+            }
+            return PdfFileProvider.getUriForFile(MainActivity.this, cacheFile);
+        }
+
+        private void openOrSharePdfUri(Uri uri, String safeName) {
+            try {
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(uri, "application/pdf");
+                viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(viewIntent);
+            } catch (ActivityNotFoundException noViewer) {
+                try {
+                    Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                    shareIntent.setType("application/pdf");
+                    shareIntent.putExtra(Intent.EXTRA_STREAM, uri);
+                    shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
+                    shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(shareIntent, "Open or Share PDF"));
+                } catch (Exception ignored) {}
+            } catch (Exception ignored) {}
+        }
+
         @JavascriptInterface
         public void saveBase64Pdf(final String base64Data, final String fileName) {
             runOnUiThread(new Runnable() {
@@ -518,18 +564,15 @@ public class MainActivity extends Activity {
                             return;
                         }
                         byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                        String safeName = (fileName != null && !fileName.trim().isEmpty())
-                                ? fileName.trim().replaceAll("[^a-zA-Z0-9._-]", "-")
-                                : ("Manohar-" + System.currentTimeMillis() + ".pdf");
-                        if (!safeName.toLowerCase().endsWith(".pdf")) {
-                            safeName = safeName + ".pdf";
-                        }
+                        String safeName = sanitizePdfName(fileName);
+                        Uri viewUri = null;
 
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             ContentValues values = new ContentValues();
                             values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
                             values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
                             values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                            values.put(MediaStore.Downloads.IS_PENDING, 1);
                             Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                             if (uri != null) {
                                 try (OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -538,21 +581,48 @@ public class MainActivity extends Activity {
                                         out.flush();
                                     }
                                 }
-                                Toast.makeText(MainActivity.this, "Saved PDF to Downloads: " + safeName, Toast.LENGTH_LONG).show();
-                                return;
+                                ContentValues done = new ContentValues();
+                                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                                getContentResolver().update(uri, done, null, null);
+                                viewUri = uri;
                             }
                         }
 
-                        File dir = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
-                        if (dir == null) dir = getFilesDir();
-                        File outFile = new File(dir, safeName);
-                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                            fos.write(bytes);
-                            fos.flush();
+                        if (viewUri == null) {
+                            viewUri = writePdfToProviderCache(safeName, bytes);
                         }
-                        Toast.makeText(MainActivity.this, "Saved PDF: " + outFile.getAbsolutePath(), Toast.LENGTH_LONG).show();
+
+                        Toast.makeText(MainActivity.this, "Saved PDF: " + safeName, Toast.LENGTH_LONG).show();
+                        openOrSharePdfUri(viewUri, safeName);
                     } catch (Exception e) {
                         Toast.makeText(MainActivity.this, "Failed to save PDF: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void shareBase64Pdf(final String base64Data, final String fileName, final String title) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (base64Data == null || base64Data.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "PDF generation returned empty data.", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                        String safeName = sanitizePdfName(fileName);
+                        Uri contentUri = writePdfToProviderCache(safeName, bytes);
+
+                        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                        shareIntent.setType("application/pdf");
+                        shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                        shareIntent.putExtra(Intent.EXTRA_SUBJECT, title != null && !title.isEmpty() ? title : safeName);
+                        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(shareIntent, title != null && !title.isEmpty() ? title : "Share PDF"));
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Share PDF failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
                     }
                 }
             });

@@ -129,7 +129,7 @@ export const MoreScreen: React.FC = () => {
         <Row
           leading={<Smartphone className="w-5 h-5 text-accent" />}
           title="Download Android App"
-          trailing="APK (703 KB)"
+          trailing="APK v1.0.5"
           chevron
           onClick={() => {
             window.location.href = '/manohar-traders.apk';

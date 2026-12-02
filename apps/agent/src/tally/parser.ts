@@ -382,6 +382,82 @@ export function parseBillsResponse(xmlString: string, today: string = new Date()
   return bills;
 }
 
+// Extract inventory lines cleanly across ALLINVENTORYENTRIES, INVENTORYENTRIES, and nested BATCH/ACCOUNTING/LEDGER allocations
+function extractVoucherInventoryItems(v: any): Array<{ itemName: string; qty: number; unit: string; ratePaise: number; amountPaise: number; godown?: string }> {
+  const directInv = toArray(
+    v['ALLINVENTORYENTRIES.LIST'] ||
+    v['INVENTORYENTRIES.LIST'] ||
+    v.ALLINVENTORYENTRIES ||
+    v.INVENTORYENTRIES
+  );
+  const ledgerNodes = toArray(
+    v['ALLLEDGERENTRIES.LIST'] ||
+    v['LEDGERENTRIES.LIST'] ||
+    v.ALLLEDGERENTRIES ||
+    v.LEDGERENTRIES
+  );
+  const nestedInv: any[] = [];
+  if (directInv.length === 0) {
+    for (const le of ledgerNodes) {
+      if (!le || typeof le !== 'object') continue;
+      nestedInv.push(
+        ...toArray(le['INVENTORYALLOCATIONS.LIST'] || le.INVENTORYALLOCATIONS)
+      );
+    }
+  }
+  const rawInvList = directInv.length > 0 ? directInv : nestedInv;
+  const result: Array<{ itemName: string; qty: number; unit: string; ratePaise: number; amountPaise: number; godown?: string }> = [];
+
+  for (const inv of rawInvList) {
+    if (!inv || typeof inv !== 'object') continue;
+    const itemName = extractXmlText(inv.STOCKITEMNAME || inv.ITEMNAME);
+    if (!itemName || itemName === '[object Object]') continue;
+
+    const batches = toArray(inv['BATCHALLOCATIONS.LIST'] || inv.BATCHALLOCATIONS);
+    const accts = toArray(inv['ACCOUNTINGALLOCATIONS.LIST'] || inv.ACCOUNTINGALLOCATIONS);
+    const firstBatch = batches[0];
+    const firstAcct = accts[0];
+
+    const rawQtyStr = extractXmlText(
+      inv.BILLEDQTY || inv.ACTUALQTY || inv.QTY || firstBatch?.BILLEDQTY || firstBatch?.ACTUALQTY
+    );
+    const qtyMatch = rawQtyStr.match(/([-+]?\d+(\.\d+)?)/);
+    const qty = qtyMatch && qtyMatch[1] ? Math.abs(parseFloat(qtyMatch[1])) : 1;
+    const unit = rawQtyStr.replace(/[-+]?\d+(\.\d+)?/g, '').trim() || 'pcs';
+
+    let ratePaise = Math.abs(parseTallyAmount(inv.RATE || firstBatch?.RATE || firstAcct?.RATE));
+    let amountPaise = Math.abs(parseTallyAmount(inv.AMOUNT || inv.BASICVALUE));
+    if (amountPaise === 0 && batches.length > 0) {
+      amountPaise = batches.reduce((s, b) => s + Math.abs(parseTallyAmount(b?.AMOUNT)), 0);
+    }
+    if (amountPaise === 0 && accts.length > 0) {
+      amountPaise = accts.reduce((s, a) => s + Math.abs(parseTallyAmount(a?.AMOUNT)), 0);
+    }
+    if (amountPaise === 0 && ratePaise > 0 && qty > 0) {
+      amountPaise = Math.round(ratePaise * qty);
+    }
+    if (ratePaise === 0 && amountPaise > 0 && qty > 0) {
+      ratePaise = Math.round(amountPaise / qty);
+    }
+
+    const godown = extractXmlText(
+      firstBatch?.GODOWNNAME ||
+      inv['BATCHALLOCATIONS.LIST']?.GODOWNNAME ||
+      inv.GODOWNNAME
+    );
+
+    result.push({
+      itemName,
+      qty,
+      unit,
+      ratePaise,
+      amountPaise,
+      godown: godown || undefined,
+    });
+  }
+  return result;
+}
+
 export function parseVouchersResponse(
   xmlString: string,
   today: string = new Date().toISOString().slice(0, 10)
@@ -421,42 +497,16 @@ export function parseVouchersResponse(
 
     const narration = extractXmlText(v.NARRATION);
 
-    // Extract inventory entries (ALLINVENTORYENTRIES.LIST or INVENTORYENTRIES.LIST or ALLINVENTORYENTRIES)
-    const rawInvList = toArray(
-      v['ALLINVENTORYENTRIES.LIST'] ||
-      v['INVENTORYENTRIES.LIST'] ||
-      v.ALLINVENTORYENTRIES ||
-      v.INVENTORYENTRIES
-    );
-
-    const lines: TallyChallanLine[] = [];
-    let totalInvAmount = 0;
-
-    for (const inv of rawInvList) {
-      if (!inv || typeof inv !== 'object') continue;
-      const itemName = extractXmlText(inv.STOCKITEMNAME || inv.ITEMNAME);
-      if (!itemName || itemName === '[object Object]') continue;
-
-      const rawQtyStr = extractXmlText(inv.BILLEDQTY || inv.ACTUALQTY || inv.QTY);
-      const qtyMatch = rawQtyStr.match(/([-+]?\d+(\.\d+)?)/);
-      const qty = qtyMatch && qtyMatch[1] ? Math.abs(parseFloat(qtyMatch[1])) : 1;
-      const unit = rawQtyStr.replace(/[-+]?\d+(\.\d+)?/g, '').trim() || 'pcs';
-
-      const ratePaise = Math.abs(parseTallyAmount(inv.RATE));
-      let amountPaise = Math.abs(parseTallyAmount(inv.AMOUNT));
-      if (amountPaise === 0 && ratePaise > 0 && qty > 0) {
-        amountPaise = Math.round(ratePaise * qty);
-      }
-      totalInvAmount += amountPaise;
-
-      lines.push({
-        itemName,
-        qty,
-        unit,
-        rate: ratePaise,
-        amount: amountPaise,
-      });
-    }
+    // Extract inventory entries (ALLINVENTORYENTRIES.LIST, INVENTORYENTRIES.LIST, or nested allocations)
+    const parsedItems = extractVoucherInventoryItems(v);
+    const lines: TallyChallanLine[] = parsedItems.map((it) => ({
+      itemName: it.itemName,
+      qty: it.qty,
+      unit: it.unit,
+      rate: it.ratePaise,
+      amount: it.amountPaise,
+    }));
+    let totalInvAmount = lines.reduce((s, l) => s + l.amount, 0);
 
     // Delivery Challan / Delivery Note
     const isDeliveryChallan =
@@ -471,7 +521,7 @@ export function parseVouchersResponse(
       vchTypeLower.includes('goods receipt') ||
       (vchTypeLower.includes('challan') && (vchTypeLower.includes('purchase') || vchTypeLower.includes('receipt')));
 
-    // Check for Round Off ledger entries in voucher
+    // Check for Round Off ledger entries & fallback party ledger amount in voucher
     const rawLedgersList = toArray(
       v['ALLLEDGERENTRIES.LIST'] ||
       v['LEDGERENTRIES.LIST'] ||
@@ -479,12 +529,20 @@ export function parseVouchersResponse(
       v.LEDGERENTRIES
     );
     let roundOffPaise = 0;
+    let maxLedgerAmount = 0;
     for (const le of rawLedgersList) {
       if (!le || typeof le !== 'object') continue;
       const lName = extractXmlText(le.LEDGERNAME || le.NAME).toLowerCase();
       if (lName.includes('round off') || lName.includes('round-off') || lName.includes('rounding')) {
         roundOffPaise = parseTallyAmount(le.AMOUNT);
+      } else {
+        const amt = Math.abs(parseTallyAmount(le.AMOUNT));
+        if (amt > maxLedgerAmount) maxLedgerAmount = amt;
       }
+    }
+    if (totalInvAmount === 0 && maxLedgerAmount > 0 && lines.length === 1 && lines[0]) {
+      lines[0].amount = maxLedgerAmount;
+      lines[0].rate = Math.round(maxLedgerAmount / (lines[0].qty || 1));
     }
 
     const masterId = extractXmlText(v.MASTERID || v['@_MASTERID'] || v.GUID) || undefined;
@@ -700,46 +758,23 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
       }
     }
 
-    // Parse inventory entries
-    const rawInvList = toArray(
-      v['ALLINVENTORYENTRIES.LIST'] ||
-      v['INVENTORYENTRIES.LIST'] ||
-      v.ALLINVENTORYENTRIES ||
-      v.INVENTORYENTRIES
-    );
-    const inventoryEntries: Array<{ item: string; qty: number; rate: number; amount: number; godown?: string; unit?: string }> = [];
-
-    for (const inv of rawInvList) {
-      if (!inv || typeof inv !== 'object') continue;
-      const itemName = extractXmlText(inv.STOCKITEMNAME || inv.ITEMNAME);
-      if (!itemName || itemName === '[object Object]') continue;
-      const rawQtyStr = extractXmlText(inv.BILLEDQTY || inv.ACTUALQTY || inv.QTY);
-      const qtyMatch = rawQtyStr.match(/([-+]?\d+(\.\d+)?)/);
-      const qty = qtyMatch && qtyMatch[1] ? Math.abs(parseFloat(qtyMatch[1])) : 1;
-      const unit = rawQtyStr.replace(/[-+]?\d+(\.\d+)?/g, '').trim() || 'pcs';
-      const ratePaise = Math.abs(parseTallyAmount(inv.RATE));
-      let amountPaise = Math.abs(parseTallyAmount(inv.AMOUNT));
-      if (amountPaise === 0 && ratePaise > 0 && qty > 0) {
-        amountPaise = Math.round(ratePaise * qty);
-      }
-      const godown = extractXmlText(
-        inv['BATCHALLOCATIONS.LIST']?.GODOWNNAME ||
-        inv.GODOWNNAME ||
-        toArray(inv['BATCHALLOCATIONS.LIST'])[0]?.GODOWNNAME
-      );
-
-      inventoryEntries.push({
-        item: itemName,
-        qty,
-        rate: ratePaise,
-        amount: amountPaise,
-        godown: godown || undefined,
-        unit,
-      });
-
-      if (voucherAmount === 0 && amountPaise > 0) {
-        voucherAmount += amountPaise;
-      }
+    // Parse inventory entries cleanly using shared helper
+    const parsedItems = extractVoucherInventoryItems(v);
+    const inventoryEntries: Array<{ item: string; qty: number; rate: number; amount: number; godown?: string; unit?: string }> =
+      parsedItems.map((it) => ({
+        item: it.itemName,
+        qty: it.qty,
+        rate: it.ratePaise,
+        amount: it.amountPaise,
+        godown: it.godown,
+        unit: it.unit,
+      }));
+    if (voucherAmount === 0) {
+      voucherAmount = inventoryEntries.reduce((sum, it) => sum + it.amount, 0);
+    }
+    if (voucherAmount > 0 && inventoryEntries.length === 1 && inventoryEntries[0] && inventoryEntries[0].amount === 0) {
+      inventoryEntries[0].amount = voucherAmount;
+      inventoryEntries[0].rate = Math.round(voucherAmount / (inventoryEntries[0].qty || 1));
     }
 
     vouchers.push({

@@ -323,10 +323,13 @@ export const ChallansScreen: React.FC = () => {
         ) : (
           challans.map((challan) => {
             const party = partyMap.get(challan.partyId);
-            const totalPaise = challan.lines.reduce(
-              (acc, line) => acc + line.amount,
-              0
-            );
+            const totalPaise =
+              challan.lines.reduce((acc, line) => acc + line.amount, 0) +
+              (challan.roundOff || 0);
+            const isQtyOnlyTallyChallan =
+              challan.createdBy === 'tally_sync' &&
+              totalPaise === 0 &&
+              challan.lines.every((line) => !line.rate && !line.amount);
             const totalQty = challan.lines.reduce(
               (acc, line) => acc + line.qty,
               0
@@ -383,9 +386,15 @@ export const ChallansScreen: React.FC = () => {
                   </div>
                 }
                 trailing={
-                  <span className="tabular-nums font-semibold text-label">
-                    {formatINR(totalPaise)}
-                  </span>
+                  isQtyOnlyTallyChallan ? (
+                    <span className="text-footnote font-medium text-label-3">
+                      Qty only
+                    </span>
+                  ) : (
+                    <span className="tabular-nums font-semibold text-label">
+                      {formatINR(totalPaise)}
+                    </span>
+                  )
                 }
                 trailingSubtitle={getStatusBadge(challan.status)}
                 chevron

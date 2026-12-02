@@ -64,6 +64,7 @@ interface StockItemEditorSheetProps {
   initialItem?: StockItem | null;
   initialBalances?: StockBalance[];
   defaultName?: string;
+  defaultCompanyId?: string;
   onSuccess?: (item: StockItem) => void;
   onDeleted?: (itemId: string) => void;
 }
@@ -74,6 +75,7 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
   initialItem,
   initialBalances = EMPTY_BALANCES,
   defaultName = '',
+  defaultCompanyId,
   onSuccess,
   onDeleted,
 }) => {
@@ -114,15 +116,19 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
     enabled: open,
   });
 
+  const queryCompanyScope =
+    initialItem?.companyId ||
+    (defaultCompanyId && defaultCompanyId !== 'all' ? defaultCompanyId : currentCompanyId);
+
   const { data: godowns = [] } = useQuery({
-    queryKey: ['godowns', currentCompanyId],
-    queryFn: () => api.godowns.list(currentCompanyId),
+    queryKey: ['godowns', queryCompanyScope],
+    queryFn: () => api.godowns.list(queryCompanyScope),
     enabled: open,
   });
 
   const { data: existingItems = [] } = useQuery({
-    queryKey: ['stock-items', currentCompanyId],
-    queryFn: () => api.stock.items.list(currentCompanyId),
+    queryKey: ['stock-items', queryCompanyScope],
+    queryFn: () => api.stock.items.list(queryCompanyScope),
     enabled: open,
   });
 
@@ -205,7 +211,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
       );
     } else {
       setSelectedCompanyId(
-        currentCompanyId !== 'all' ? currentCompanyId : companies[0]?.id || ''
+        defaultCompanyId && defaultCompanyId !== 'all'
+          ? defaultCompanyId
+          : currentCompanyId !== 'all'
+          ? currentCompanyId
+          : companies[0]?.id || ''
       );
       setName(defaultName);
       setDescription('');
@@ -224,18 +234,22 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
       setGodownQuantities({});
       setShowAdvanced(false);
     }
-  }, [open, initialItem, defaultName, currentCompanyId, companies, initialBalances]);
+  }, [open, initialItem, defaultName, defaultCompanyId, currentCompanyId, companies, initialBalances]);
 
   // Default selectedCompanyId when companies load asynchronously while sheet is open
   useEffect(() => {
     if (open && !isEditMode && currentCompanyId === 'all' && !selectedCompanyId && companies[0]) {
-      setSelectedCompanyId(companies[0].id);
+      setSelectedCompanyId(
+        defaultCompanyId && defaultCompanyId !== 'all' ? defaultCompanyId : companies[0].id
+      );
     }
-  }, [open, isEditMode, currentCompanyId, selectedCompanyId, companies]);
+  }, [open, isEditMode, currentCompanyId, defaultCompanyId, selectedCompanyId, companies]);
 
   const resolvedCompanyId =
     initialItem?.companyId ||
-    (currentCompanyId !== 'all'
+    (defaultCompanyId && defaultCompanyId !== 'all'
+      ? defaultCompanyId
+      : currentCompanyId !== 'all'
       ? currentCompanyId
       : selectedCompanyId || companies[0]?.id || godowns[0]?.companyId || 'c1');
 
@@ -408,8 +422,8 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
           </div>
         )}
 
-        {/* Company selector when viewing All Companies */}
-        {currentCompanyId === 'all' && !isEditMode && companies.length > 0 && (
+        {/* Company selector when viewing All Companies (and not locked by parent) */}
+        {!defaultCompanyId && currentCompanyId === 'all' && !isEditMode && companies.length > 0 && (
           <div className="flex flex-col gap-1.5">
             <label
               htmlFor="stock-item-company"

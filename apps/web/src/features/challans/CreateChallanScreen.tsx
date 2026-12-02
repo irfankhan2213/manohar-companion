@@ -42,6 +42,9 @@ export const CreateChallanScreen: React.FC = () => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Step 1: Details
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>(() =>
+    currentCompanyId && currentCompanyId !== 'all' ? currentCompanyId : ''
+  );
   const [challanType, setChallanType] = useState<'sales' | 'purchase' | 'delivery'>('delivery');
   const [date, setDate] = useState<string>(() => new Date().toISOString().split('T')[0] ?? '');
   const [selectedGodownId, setSelectedGodownId] = useState('');
@@ -68,24 +71,6 @@ export const CreateChallanScreen: React.FC = () => {
     queryFn: () => api.companies.list(),
   });
 
-  // Fetch parties
-  const { data: parties = [] } = useQuery({
-    queryKey: ['parties', currentCompanyId],
-    queryFn: () => api.parties.list(currentCompanyId),
-  });
-
-  // Fetch stock items
-  const { data: stockItems = [] } = useQuery({
-    queryKey: ['stock-items', currentCompanyId],
-    queryFn: () => api.stock.items.list(currentCompanyId),
-  });
-
-  // Fetch godowns
-  const { data: godowns = [] } = useQuery({
-    queryKey: ['godowns', currentCompanyId],
-    queryFn: () => api.godowns.list(currentCompanyId),
-  });
-
   // Fetch existing challan if editing
   const { data: existingChallan } = useQuery({
     queryKey: ['challan', editChallanId],
@@ -93,9 +78,44 @@ export const CreateChallanScreen: React.FC = () => {
     enabled: isEditMode,
   });
 
+  // Keep selectedCompanyId synced with header when a specific company is active (unless editing)
+  React.useEffect(() => {
+    if (!isEditMode && currentCompanyId && currentCompanyId !== 'all') {
+      setSelectedCompanyId(currentCompanyId);
+    }
+  }, [currentCompanyId, isEditMode]);
+
+  const challanCompanyId =
+    (isEditMode && existingChallan?.companyId) ||
+    selectedCompanyId ||
+    (currentCompanyId && currentCompanyId !== 'all'
+      ? currentCompanyId
+      : companies[0]?.id || 'c1');
+
+  const selectedCompany = companies.find((c) => c.id === challanCompanyId);
+
+  // Fetch parties, stock items, and godowns scoped strictly to the selected challan company
+  const { data: parties = [] } = useQuery({
+    queryKey: ['parties', challanCompanyId],
+    queryFn: () => api.parties.list(challanCompanyId),
+  });
+
+  const { data: stockItems = [] } = useQuery({
+    queryKey: ['stock-items', challanCompanyId],
+    queryFn: () => api.stock.items.list(challanCompanyId),
+  });
+
+  const { data: godowns = [] } = useQuery({
+    queryKey: ['godowns', challanCompanyId],
+    queryFn: () => api.godowns.list(challanCompanyId),
+  });
+
   // Prepopulate form if in edit mode
   React.useEffect(() => {
     if (existingChallan) {
+      if (existingChallan.companyId) {
+        setSelectedCompanyId(existingChallan.companyId);
+      }
       setChallanType(existingChallan.type);
       setDate(existingChallan.date);
       if (existingChallan.godownId) {
@@ -127,11 +147,17 @@ export const CreateChallanScreen: React.FC = () => {
     [stockItems]
   );
 
-  // Filter stock items for searchable typeahead combobox
-  const filteredStockItems = React.useMemo(() => {
-    if (!itemSearchQuery.trim()) return stockItems;
-    const q = itemSearchQuery.toLowerCase();
+  // Filter stock items for searchable typeahead combobox (strictly scoped to challanCompanyId)
+  const scopedStockItems = React.useMemo(() => {
     return stockItems.filter(
+      (item) => !item.companyId || !challanCompanyId || item.companyId === challanCompanyId
+    );
+  }, [stockItems, challanCompanyId]);
+
+  const filteredStockItems = React.useMemo(() => {
+    if (!itemSearchQuery.trim()) return scopedStockItems;
+    const q = itemSearchQuery.toLowerCase();
+    return scopedStockItems.filter(
       (item) =>
         item.name.toLowerCase().includes(q) ||
         (item.partNo?.toLowerCase().includes(q) ?? false) ||
@@ -140,7 +166,7 @@ export const CreateChallanScreen: React.FC = () => {
         (item.hsnCode?.toLowerCase().includes(q) ?? false) ||
         (item.description?.toLowerCase().includes(q) ?? false)
     );
-  }, [stockItems, itemSearchQuery]);
+  }, [scopedStockItems, itemSearchQuery]);
 
   // Auto-Add line item when selected from searchable combobox
   const handleAutoAddStockItem = (item: StockItem) => {
@@ -220,10 +246,7 @@ export const CreateChallanScreen: React.FC = () => {
 
   const saveMutation = useMutation({
     mutationFn: async (status: 'draft' | 'queued') => {
-      const targetCompanyId =
-        currentCompanyId && currentCompanyId !== 'all'
-          ? currentCompanyId
-          : selectedParty?.companyId || companies[0]?.id || 'c1';
+      const targetCompanyId = challanCompanyId || selectedParty?.companyId || companies[0]?.id || 'c1';
 
       const payload = {
         companyId: targetCompanyId,
@@ -357,7 +380,41 @@ export const CreateChallanScreen: React.FC = () => {
             </div>
           </InsetGroup>
 
-          <InsetGroup title="Date & Source Godown">
+          <InsetGroup title="Company, Date & Source Godown">
+            {companies.length > 1 && (
+              <Row
+                title="Company"
+                trailing={
+                  <select
+                    aria-label="Challan Company"
+                    disabled={isEditMode}
+                    value={challanCompanyId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      if (nextId !== challanCompanyId) {
+                        setSelectedCompanyId(nextId);
+                        setSelectedPartyId('');
+                        setSelectedGodownId('');
+                        if (lines.length > 0) {
+                          setLines([]);
+                          showToast({
+                            message: 'Switched company — cleared previous lines',
+                            variant: 'neutral',
+                          });
+                        }
+                      }
+                    }}
+                    className="bg-transparent text-label font-semibold text-subhead text-right focus:outline-none cursor-pointer max-w-[200px] truncate"
+                  >
+                    {companies.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                }
+              />
+            )}
             <Row
               title="Challan Date"
               trailing={
@@ -459,14 +516,21 @@ export const CreateChallanScreen: React.FC = () => {
       {/* STEP 2: ITEMS */}
       {step === 2 && (
         <div className="flex flex-col gap-4 pb-12">
-          <div className="p-3 bg-fill/40 border border-separator/40 rounded-xl flex items-center justify-between text-footnote">
-            <span className="font-semibold text-label capitalize">
-              {challanType} Challan
-            </span>
+          <div className="p-3 bg-fill/40 border border-separator/40 rounded-xl flex items-center justify-between gap-2 flex-wrap text-footnote">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-label capitalize">
+                {challanType} Challan
+              </span>
+              {selectedCompany && (
+                <span className="px-2 py-0.5 rounded-md bg-accent/10 text-accent font-semibold text-caption">
+                  {selectedCompany.name}
+                </span>
+              )}
+            </div>
             <span className="text-label-2">
               {challanType === 'sales'
                 ? 'Deducts stock items from selected godown'
-                : 'Does not deduct godown stock'}
+                : 'Showing items from selected company'}
             </span>
           </div>
 
@@ -901,6 +965,7 @@ export const CreateChallanScreen: React.FC = () => {
         open={createItemSheetOpen}
         onOpenChange={setCreateItemSheetOpen}
         defaultName={itemSearchQuery.trim()}
+        defaultCompanyId={challanCompanyId}
         onSuccess={(createdItem) => {
           handleAutoAddStockItem(createdItem);
         }}
