@@ -119,7 +119,9 @@ export const HomeScreen: React.FC = () => {
             onChange={(e) => setCompanyId(e.target.value as any)}
             className="bg-surface text-label text-subhead font-semibold px-2.5 py-1 rounded-lg border border-separator/50 shadow-sm focus:outline-none focus:ring-1 focus:ring-accent max-w-[200px] sm:max-w-xs truncate"
           >
-            <option value="all">All Companies (Consolidated)</option>
+            {(!currentUser || currentUser.companyIds === 'all' || companies.length > 1) && (
+              <option value="all">All Companies (Consolidated)</option>
+            )}
             {companies.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}

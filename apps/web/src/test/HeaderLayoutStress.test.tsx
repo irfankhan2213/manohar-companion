@@ -209,4 +209,72 @@ describe('Milestone 1 Header Layout Adversarial Stress Tests', () => {
     expect(userButton).toBeInTheDocument();
     expect(userButton.className).toContain('shrink-0');
   });
+
+  it('CompanyMenu shows "All companies" for multi-company array users and hides it for single-company users', async () => {
+    const queryClient = createTestQueryClient();
+    const prevUser = useAppStore.getState().currentUser;
+    const prevComp = useAppStore.getState().currentCompanyId;
+
+    try {
+      // Multi-company array user (e.g. staff assigned 2 companies explicitly instead of 'all')
+      useAppStore.getState().setUser({
+        id: 'u-multi',
+        tenantId: 't1',
+        name: 'Maneet',
+        phone: '9816745290',
+        role: 'sales',
+        companyIds: ['c1', 'c2'],
+        active: true,
+      });
+
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <CompanyMenu />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+
+      const trigger = screen.getByRole('button', { name: /Select company/i });
+      fireEvent.keyDown(trigger, { key: 'ArrowDown', code: 'ArrowDown' });
+
+      await waitFor(() => {
+        expect(screen.getByText('All companies')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByText('All companies'));
+      expect(useAppStore.getState().currentCompanyId).toBe('all');
+      unmount();
+
+      // Single-company restricted user should NOT see All companies
+      useAppStore.getState().setUser({
+        id: 'u-single',
+        tenantId: 't1',
+        name: 'Varun',
+        phone: '8427002072',
+        role: 'sales',
+        companyIds: ['c1'],
+        active: true,
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <CompanyMenu />
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+
+      const singleTrigger = screen.getByRole('button', { name: /Select company/i });
+      fireEvent.keyDown(singleTrigger, { key: 'ArrowDown', code: 'ArrowDown' });
+
+      await waitFor(() => {
+        expect(document.querySelector('[role="menu"]')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('All companies')).not.toBeInTheDocument();
+    } finally {
+      if (prevUser) useAppStore.getState().setUser(prevUser);
+      useAppStore.getState().setCompanyId(prevComp);
+    }
+  });
 });

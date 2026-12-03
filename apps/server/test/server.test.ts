@@ -1298,4 +1298,78 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(qtyOnly).toBeDefined();
     expect(qtyOnly.lines[0].amount).toBe(0);
   });
+
+  it('reconciles stale cross-company Tally stock items on reconcileStock push without removing referenced items or other companies items', async () => {
+    // First push both an item in c1 (simulating previously leaked Tally item) and a distinct item in c2
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        stockItems: [
+          {
+            id: 'c1_s-c1-leaked-chinese-part',
+            name: 'Leaked Chinese Part',
+            unit: 'pcs',
+            group: 'Chinese',
+            rate: 5000,
+          },
+        ],
+      });
+
+    const c2PushRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c2',
+        companyName: 'Sister Enterprise',
+        stockItems: [
+          {
+            id: 's-c2-only-chinese-part',
+            name: 'Sister Company Exclusive Part',
+            unit: 'pcs',
+            group: 'Chinese',
+            rate: 7500,
+          },
+        ],
+      });
+    const resolvedComp2Id = c2PushRes.body.companyId || 'c2';
+
+    const pushRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        reconcileStock: true,
+        stockItems: [
+          {
+            id: 's-c1-mtm-motor',
+            name: 'MTM Motor Original',
+            unit: 'PCS',
+            group: 'SEWING MACHINES',
+            rate: 420000,
+            closingQty: 10,
+            closingValue: 4200000,
+          },
+        ],
+      });
+
+    expect(pushRes.status).toBe(200);
+
+    const stockC1 = await request(app)
+      .get('/api/stock?companyId=c1')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(stockC1.status).toBe(200);
+    const namesC1 = stockC1.body.map((r: any) => r.item.name);
+    expect(namesC1).toContain('MTM Motor Original');
+    expect(namesC1).not.toContain('Leaked Chinese Part');
+
+    const stockC2 = await request(app)
+      .get(`/api/stock?companyId=${encodeURIComponent(resolvedComp2Id)}`)
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(stockC2.status).toBe(200);
+    expect(stockC2.body.map((r: any) => r.item.name)).toContain('Sister Company Exclusive Part');
+  });
 });

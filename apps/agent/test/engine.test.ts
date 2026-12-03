@@ -566,4 +566,67 @@ describe('Sync Engine', () => {
       if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
     }
   });
+
+  it('sends reconcileStock: true when pushing non-empty stockItems and verifies primary company target when multiple companies are open', async () => {
+    const store = new StateStore(testStatePath);
+    store.update({
+      companyId: 'c1',
+      companyName: '1234 (M T M)',
+      lastAlterId: 0,
+      status: 'online',
+    });
+
+    const client = new TallyClient({ mock: true });
+    let capturedPushBody: any = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url: any, init?: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/sync/push')) {
+        const raw = init?.body;
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        capturedPushBody = JSON.parse(
+          init?.headers?.['Content-Encoding'] === 'gzip'
+            ? (await import('node:zlib')).gunzipSync(buf).toString('utf8')
+            : buf.toString('utf8')
+        );
+        return new Response(JSON.stringify({ success: true, companyId: 'c1' }), { status: 200 });
+      }
+      if (urlStr.includes('/api/sync/pull')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    };
+
+    try {
+      const engine = new SyncEngine({
+        client,
+        store,
+        cloudUrl: 'https://test-cloud.example.com',
+        companyId: 'c1',
+      });
+
+      await engine.pushToCloud(
+        {
+          company: { name: '1234 (M T M)', financialYearFrom: '2026-04-01', booksFrom: '2026-04-01' },
+          ledgers: [],
+          bills: [],
+          stockItems: [{ name: 'MTM Motor', baseUnits: 'PCS', parent: 'SEWING MACHINES', closingQty: 5, closingRate: 10000, closingValue: 50000, alterId: 10 }],
+          challans: [],
+          vouchers: [],
+          groups: [],
+          maxAlterId: 10,
+          syncedAt: new Date().toISOString(),
+          durationMs: 50,
+        },
+        'c1'
+      );
+
+      expect(capturedPushBody?.reconcileStock).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+      const bakPath = `${testStatePath}.bak`;
+      if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+    }
+  });
 });

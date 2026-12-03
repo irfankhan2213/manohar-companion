@@ -549,6 +549,44 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
     db.prepare('ALTER TABLE challans ADD COLUMN gstAmount INTEGER DEFAULT 0').run();
   } catch {}
 
+  // One-time safe cleanup: remove cross-company double-prefixed stock duplicates (e.g. c1_s-c1-...)
+  // that are not referenced by any challan lines or queued/failed outbox items.
+  try {
+    const doublePrefixed = db
+      .prepare("SELECT id, companyId FROM stock_items WHERE companyId IS NOT NULL AND id LIKE companyId || '_s-%'")
+      .all() as Array<{ id: string; companyId: string }>;
+    if (doublePrefixed.length > 0) {
+      const referencedIds = new Set<string>();
+      const challanRows = db.prepare('SELECT lines FROM challans').all() as Array<{ lines: string }>;
+      for (const ch of challanRows) {
+        try {
+          const parsed = JSON.parse(ch.lines || '[]');
+          if (Array.isArray(parsed)) {
+            for (const line of parsed) {
+              if (line?.itemId) referencedIds.add(String(line.itemId));
+            }
+          }
+        } catch {}
+      }
+      const outboxRows = db
+        .prepare("SELECT refId FROM outbox_items WHERE kind IN ('stock_item', 'stock_journal') AND status IN ('queued', 'failed')")
+        .all() as Array<{ refId: string }>;
+      for (const ob of outboxRows) {
+        if (ob.refId) referencedIds.add(ob.refId);
+      }
+
+      const delItemStmt = db.prepare('DELETE FROM stock_items WHERE id = ?');
+      const delBalStmt = db.prepare('DELETE FROM stock_balances WHERE itemId = ?');
+      for (const row of doublePrefixed) {
+        if (!referencedIds.has(row.id)) {
+          delItemStmt.run(row.id);
+          delBalStmt.run(row.id);
+        }
+      }
+      db.prepare('DELETE FROM stock_balances WHERE itemId NOT IN (SELECT id FROM stock_items)').run();
+    }
+  } catch {}
+
   try {
     // Backfill any Delivery Notes / Receipt Notes from tally_vouchers into challans
     const tallyChallanVouchers = db.prepare(`

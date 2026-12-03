@@ -537,25 +537,45 @@ export const CreateChallanScreen: React.FC = () => {
       {step === 2 && (
         <div className="flex flex-col gap-4 pb-12">
           <div className="p-3 bg-fill/40 border border-separator/40 rounded-xl flex items-center justify-between gap-2 flex-wrap text-footnote">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="font-semibold text-label capitalize">
                 {challanType} Challan
               </span>
               {selectedCompany && (
-                <span className="px-2 py-0.5 rounded-md bg-accent/10 text-accent font-semibold text-caption">
+                <span className="px-2.5 py-0.5 rounded-md bg-accent/15 text-accent font-bold text-caption border border-accent/20">
                   {selectedCompany.name}
                 </span>
               )}
+              <span className="text-caption font-medium text-label-2">
+                {scopedStockItems.length} items
+              </span>
             </div>
-            <span className="text-label-2">
-              {challanType === 'sales'
-                ? 'Deducts stock items from selected godown'
-                : 'Showing items from selected company'}
-            </span>
+            <div className="flex items-center gap-2">
+              {companies.length > 1 && !isEditMode && (
+                <button
+                  type="button"
+                  onClick={() => setStep(1)}
+                  className="text-caption font-semibold text-accent hover:underline"
+                >
+                  Switch company
+                </button>
+              )}
+              <span className="text-label-2 hidden sm:inline">
+                {challanType === 'sales'
+                  ? 'Deducts stock from selected godown'
+                  : 'Company stock only'}
+              </span>
+            </div>
           </div>
 
           {/* Searchable Stock Item Selector / Typeahead Combobox */}
-          <InsetGroup title="Search & Add Inventory Items">
+          <InsetGroup
+            title={
+              selectedCompany
+                ? `Search & Add Items · ${selectedCompany.name}`
+                : 'Search & Add Inventory Items'
+            }
+          >
             <div className="p-3 flex flex-col gap-2.5">
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-label-2" />
@@ -593,6 +613,7 @@ export const CreateChallanScreen: React.FC = () => {
                     <div className="p-4 text-center flex flex-col items-center gap-2">
                       <span className="text-footnote text-label-2">
                         No stock items found matching &quot;{itemSearchQuery}&quot;
+                        {selectedCompany ? ` in ${selectedCompany.name}` : ''}
                       </span>
                       <Button
                         type="button"
@@ -626,9 +647,16 @@ export const CreateChallanScreen: React.FC = () => {
                           className="w-full flex items-center justify-between p-3 text-left hover:bg-fill/40 active:bg-fill/60 transition-colors"
                         >
                           <div className="flex flex-col min-w-0 pr-2">
-                            <span className="text-subhead font-semibold text-label truncate">
-                              {item.name}
-                            </span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-subhead font-semibold text-label truncate">
+                                {item.name}
+                              </span>
+                              {selectedCompany && (
+                                <span className="px-1.5 py-0.5 rounded bg-fill text-[10px] font-semibold text-label-2 shrink-0">
+                                  {selectedCompany.name}
+                                </span>
+                              )}
+                            </div>
                             {item.description && (
                               <span className="text-caption text-label-2 truncate">
                                 {item.description}

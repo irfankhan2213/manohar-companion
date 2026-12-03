@@ -395,6 +395,17 @@ export class SyncEngine {
       }
 
       // 3-6. Parallel Tally snapshot fetch for primary company
+      if (openCompanyNames.length > 1 && queryTarget) {
+        const verifiedPrimary = await this.client.getCompanyInfo(queryTarget).catch(() => null);
+        if (
+          verifiedPrimary?.name &&
+          normalizeTallyCompanyName(verifiedPrimary.name) !== normalizeTallyCompanyName(queryTarget)
+        ) {
+          throw new Error(
+            `Tally active company mismatch: expected "${queryTarget}" but received "${verifiedPrimary.name}"`
+          );
+        }
+      }
       const prevActiveIds: string[] =
         matchedConfig?.activeVoucherMasterIds ||
         (isSameAsPreviousSync ? currentState.activeVoucherMasterIds : undefined) ||
@@ -829,6 +840,7 @@ export class SyncEngine {
       companyName,
       alterId: payload.maxAlterId,
       reconcilePaidBills: true,
+      reconcileStock: payload.stockItems.length > 0,
       parties,
       bills,
       stockItems,

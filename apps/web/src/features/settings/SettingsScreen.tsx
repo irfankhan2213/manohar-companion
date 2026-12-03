@@ -1104,7 +1104,9 @@ export const SettingsScreen: React.FC = () => {
               onChange={(e) => setCompanyId(e.target.value)}
               className="bg-fill/60 border border-separator/40 rounded-lg px-2.5 py-1.5 text-footnote font-semibold text-label focus:outline-none cursor-pointer max-w-[180px] truncate"
             >
-              <option value="all">All Companies</option>
+              {(!currentUser || currentUser.companyIds === 'all' || companies.length > 1) && (
+                <option value="all">All Companies</option>
+              )}
               {companies.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}

@@ -19,8 +19,10 @@ export const CompanyMenu: React.FC = () => {
       ? rawCompanies.filter((c) => currentUser.companyIds.includes(c.id))
       : rawCompanies;
 
+  const canSelectAll = !currentUser || currentUser.companyIds === 'all' || companies.length > 1;
+
   const currentCompany =
-    currentCompanyId === 'all'
+    currentCompanyId === 'all' && canSelectAll
       ? { name: 'All companies', agentStatus: companies.some((c) => c.agentStatus === 'online') ? 'online' : 'offline' }
       : companies.find((c) => c.id === currentCompanyId) ?? {
           name: companies[0]?.name || 'My Company',
@@ -71,6 +73,7 @@ export const CompanyMenu: React.FC = () => {
               return (
                 <DropdownMenu.Item
                   key={company.id}
+                  onSelect={() => setCompanyId(company.id)}
                   onClick={() => setCompanyId(company.id)}
                   className="flex items-center justify-between px-3 py-2.5 rounded-lg text-subhead font-semibold text-label hover:bg-fill/60 active:bg-fill active:scale-[0.99] transition-[background-color,transform] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none cursor-pointer select-none outline-none"
                 >
@@ -86,9 +89,10 @@ export const CompanyMenu: React.FC = () => {
             })}
           </div>
 
-          {(!currentUser || currentUser.companyIds === 'all') && (
+          {canSelectAll && (
             <div className="pt-1">
               <DropdownMenu.Item
+                onSelect={() => setCompanyId('all')}
                 onClick={() => setCompanyId('all')}
                 className="flex items-center justify-between px-3 py-2.5 rounded-lg text-subhead font-semibold text-label hover:bg-fill/60 active:bg-fill active:scale-[0.99] transition-[background-color,transform] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none cursor-pointer select-none outline-none"
               >

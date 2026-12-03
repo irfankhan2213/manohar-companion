@@ -5818,7 +5818,7 @@ export function createApp(dbPath?: string): express.Express {
     try {
     const user = getRequestUser(req);
     const agentAuth = resolveAgentAuth(req, user);
-    const { companyId, companyName, alterId, parties, bills, stockItems, challans, vouchers, groups, deletedVoucherMasterIds } = req.body;
+    const { companyId, companyName, alterId, parties, bills, stockItems, challans, vouchers, groups, deletedVoucherMasterIds, reconcileStock } = req.body;
     const now = new Date().toISOString();
     if (!companyId && !companyName) {
       return res.status(400).json({ error: 'Missing companyId: Tally agent must connect to a specific company/organization' });
@@ -6096,9 +6096,11 @@ export function createApp(dbPath?: string): express.Express {
           reorderLevel = CASE WHEN excluded.reorderLevel > 0 THEN excluded.reorderLevel ELSE stock_items.reorderLevel END,
           alias = COALESCE(excluded.alias, stock_items.alias)
       `);
+      const compSlug = resolvedCompanyId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'comp';
       for (const s of stockItems) {
         const cleanName = cleanSyncStr(s.name, '');
         if (!cleanName) continue;
+        const nameSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'item';
         const existingByName = db
           .prepare('SELECT id, companyId FROM stock_items WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1')
           .get(resolvedCompanyId, cleanName) as any;
@@ -6106,7 +6108,7 @@ export function createApp(dbPath?: string): express.Express {
         const safeItemId = existingByName
           ? existingByName.id
           : existingItem && existingItem.companyId && existingItem.companyId !== resolvedCompanyId
-            ? `${resolvedCompanyId}_${s.id}`
+            ? `s-${compSlug}-${nameSlug}`
             : s.id;
         const cleanPartNo = cleanSyncStr(s.partNo, null);
         const cleanUnit = cleanSyncStr(s.unit, 'pcs') || 'pcs';
@@ -6140,6 +6142,48 @@ export function createApp(dbPath?: string): express.Express {
           `).run(safeItemId, godownId, s.closingQty, s.closingQty);
         }
         stockUpdated++;
+      }
+
+      // Authoritative full-stock reconciliation: remove stale Tally-synced items (and cross-company
+      // leaked duplicates) absent from Tally's full snapshot for this company, unless used by challans/outbox.
+      if (reconcileStock === true && stockItems.length > 0) {
+        try {
+          const syncedNamesLower = new Set(
+            stockItems.map((s: any) => String(cleanSyncStr(s.name, '') || '').toLowerCase()).filter(Boolean)
+          );
+          const protectedIds = new Set<string>(pendingStockRefIds);
+          const compChallans = db
+            .prepare('SELECT lines FROM challans WHERE companyId = ?')
+            .all(resolvedCompanyId) as Array<{ lines: string }>;
+          for (const ch of compChallans) {
+            try {
+              const parsedLines = JSON.parse(ch.lines || '[]');
+              if (Array.isArray(parsedLines)) {
+                for (const line of parsedLines) {
+                  if (line?.itemId) protectedIds.add(String(line.itemId));
+                }
+              }
+            } catch {}
+          }
+
+          const existingRows = db
+            .prepare('SELECT id, name FROM stock_items WHERE companyId = ?')
+            .all(resolvedCompanyId) as Array<{ id: string; name: string }>;
+          const delItemStmt = db.prepare('DELETE FROM stock_items WHERE id = ?');
+          const delBalStmt = db.prepare('DELETE FROM stock_balances WHERE itemId = ?');
+
+          for (const row of existingRows) {
+            if (protectedIds.has(row.id)) continue;
+            const isUiCreatedItem = /^s-\d{10,}-/.test(row.id);
+            if (isUiCreatedItem) continue;
+            const isTallyItem = row.id.startsWith('s-') || row.id.includes('_s-');
+            if (!isTallyItem) continue;
+            if (!syncedNamesLower.has(String(row.name || '').trim().toLowerCase())) {
+              delItemStmt.run(row.id);
+              delBalStmt.run(row.id);
+            }
+          }
+        } catch {}
       }
     }
 
