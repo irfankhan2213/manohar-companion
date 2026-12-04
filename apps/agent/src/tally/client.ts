@@ -227,23 +227,24 @@ export class TallyClient {
     const probeXml = buildOpenCompaniesQuery();
     const probe = async (port: number): Promise<string | null> => {
       const candidateUrl = `http://127.0.0.1:${port}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 800);
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 800);
         const resp = await fetch(candidateUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
           body: probeXml,
           signal: controller.signal,
         });
-        clearTimeout(timer);
         if (resp.ok) {
           const text = await resp.text();
           if (text.includes('<ENVELOPE') || text.includes('<COMPANY') || text.includes('<STATICVARIABLES>')) {
             return candidateUrl;
           }
         }
-      } catch {}
+      } catch {} finally {
+        clearTimeout(timer);
+      }
       return null;
     };
 
@@ -291,10 +292,10 @@ export class TallyClient {
 
     // Strictly serialize all live HTTP XML calls to TallyPrime (FIFO mutex)
     const runRequest = async (): Promise<string> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      let connectedAndResponded = false;
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
         const resp = await fetch(this.url, {
           method: 'POST',
           headers: {
@@ -305,8 +306,7 @@ export class TallyClient {
           signal: controller.signal,
         });
 
-        clearTimeout(timer);
-
+        connectedAndResponded = true;
         if (!resp.ok) {
           throw new Error(`Tally server responded with status ${resp.status}`);
         }
@@ -316,10 +316,15 @@ export class TallyClient {
         if (this.mock) {
           return this.postXml(xmlPayload, false);
         }
-        // If connection failed on default port, auto-scan candidate ports once
-        if (allowPortScan) {
+        const errName = String(err?.name || '');
+        const errMsg = String(err?.message || '');
+        const isTimeout = errName === 'AbortError' || errMsg.toLowerCase().includes('aborted');
+        // Never scan/retry when Tally already connected & timed out or returned HTTP error —
+        // re-firing immediately while Tally's TDL engine is busy triggers Memory Access Violation.
+        if (allowPortScan && !connectedAndResponded && !isTimeout) {
           const discovered = await this.discoverActivePort();
           if (discovered) {
+            await new Promise((r) => setTimeout(r, 300));
             const retryController = new AbortController();
             const retryTimer = setTimeout(() => retryController.abort(), this.timeoutMs);
             try {
@@ -329,17 +334,20 @@ export class TallyClient {
                 body: xmlPayload,
                 signal: retryController.signal,
               });
-              clearTimeout(retryTimer);
               if (!retryResp.ok) {
                 throw new Error(`Tally server responded with status ${retryResp.status}`);
               }
               return await retryResp.text();
             } catch {
+              // Fall through to unified Tally connection error
+            } finally {
               clearTimeout(retryTimer);
             }
           }
         }
         throw new Error(`Cannot reach Tally at ${this.url}: ${err.message}. Ensure TallyPrime is open with connectivity enabled on port 25853 (or 9000 / custom configured port).`);
+      } finally {
+        clearTimeout(timer);
       }
     };
 
@@ -349,11 +357,16 @@ export class TallyClient {
       release = resolve;
     });
     await prev;
+    const isHeavyExport =
+      xmlPayload.includes('AllVouchersCollection') ||
+      xmlPayload.includes('VoucherManifestCollection') ||
+      xmlPayload.includes('IncrementalVouchersCollection') ||
+      xmlPayload.includes('CustomVouchersCollection');
     try {
       return await runRequest();
     } finally {
-      // Brief pause so TallyPrime closes the previous socket and frees its TDL heap before the next XML call
-      await new Promise((r) => setTimeout(r, 75));
+      // Allow TallyPrime to close the socket and reclaim its TDL memory before the next XML query
+      await new Promise((r) => setTimeout(r, isHeavyExport ? 250 : 120));
       release();
     }
   }
@@ -469,26 +482,36 @@ export class TallyClient {
   public async getAllVouchersChunked(
     minAlterId: number = 0,
     companyName?: string,
-    voucherTypes?: string[]
+    voucherTypes?: string[],
+    dateChunks?: Array<{ fromDate: string; toDate: string }>
   ): Promise<{ vouchers: TallySyncVoucher[]; maxAlterId: number }> {
     const typesToFetch = voucherTypes && voucherTypes.length > 0 ? voucherTypes : TallyClient.STANDARD_VOUCHER_TYPES;
+    const windows: Array<{ fromDate?: string; toDate?: string }> =
+      dateChunks && dateChunks.length > 0 ? dateChunks : [{}];
     const allVouchers: TallySyncVoucher[] = [];
     let maxAlter = minAlterId;
     const seenIds = new Set<string>();
 
     for (const vType of typesToFetch) {
-      try {
-        const res = await this.getAllVouchers(minAlterId, companyName, undefined, undefined, vType);
-        if (res.maxAlterId > maxAlter) maxAlter = res.maxAlterId;
-        for (const v of res.vouchers) {
-          const key = v.id || v.masterId || `${v.voucherType}-${v.voucherNumber}-${v.date}`;
-          if (!seenIds.has(key)) {
-            seenIds.add(key);
-            allVouchers.push(v);
+      for (const win of windows) {
+        try {
+          const res = await this.getAllVouchers(minAlterId, companyName, win.fromDate, win.toDate, vType);
+          if (res.maxAlterId > maxAlter) maxAlter = res.maxAlterId;
+          for (const v of res.vouchers) {
+            const key = v.id || v.masterId || `${v.voucherType}-${v.voucherNumber}-${v.date}`;
+            if (!seenIds.has(key)) {
+              seenIds.add(key);
+              allVouchers.push(v);
+            }
+          }
+        } catch (err: any) {
+          const msg = String(err?.message || err);
+          console.warn(`[TallyClient] Notice fetching vouchers for type ${vType}${win.fromDate ? ` (${win.fromDate}-${win.toDate})` : ''}: ${msg}`);
+          // Stop hammering unreachable Tally port across remaining date windows / voucher types
+          if (msg.includes('Cannot reach Tally') && msg.includes('fetch failed')) {
+            return { vouchers: allVouchers, maxAlterId: maxAlter };
           }
         }
-      } catch (err: any) {
-        console.warn(`[TallyClient] Notice fetching vouchers for type ${vType}: ${err?.message || err}`);
       }
     }
 

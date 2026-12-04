@@ -169,6 +169,8 @@ async function main() {
         console.error('  3. Or run run-agent.bat and choose Option [4].\n');
         process.exit(1);
       }
+      const lockPath = path.resolve(path.dirname(store.getFilePath()), 'agent.lock');
+      const releaseSyncLock = acquireSingleInstanceLock(lockPath);
       console.log(`Starting 2-way sync (Mode: ${client.isMockMode() ? 'Mock' : 'Live'})...`);
       try {
         const payload = await engine.runSyncOnce();
@@ -200,6 +202,8 @@ async function main() {
       } catch (err: any) {
         console.error('Sync failed:', err.message);
         process.exit(1);
+      } finally {
+        releaseSyncLock();
       }
       break;
     }

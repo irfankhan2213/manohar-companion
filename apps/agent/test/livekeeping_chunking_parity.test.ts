@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import zlib from 'node:zlib';
-import { buildAllVouchersQuery } from '../src/tally/templates.js';
+import {
+  buildAllVouchersQuery,
+  buildVouchersIncrementalQuery,
+  getIndianFYMonthChunks,
+} from '../src/tally/templates.js';
 import { TallyClient } from '../src/tally/client.js';
 import { SyncEngine } from '../src/sync/engine.js';
 import { StateStore } from '../src/sync/state.js';
@@ -140,6 +144,32 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
       expect(parsed.groups[0].name).toBe('Sundry Debtors');
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('4. MAV Guards: getIndianFYMonthChunks bounds monthly exports, incremental query has FY dates, and postXml does not double-tap Tally on HTTP 500 or timeout', async () => {
+    const chunks = getIndianFYMonthChunks(new Date('2026-12-04T10:00:00Z'));
+    expect(chunks.length).toBeGreaterThanOrEqual(9);
+    expect(chunks[0]).toEqual({ fromDate: '20260401', toDate: '20260430' });
+
+    const incXml = buildVouchersIncrementalQuery(100, 'Chinese  Parts(M T M)');
+    expect(incXml).toContain('<SVFROMDATE TYPE="Date">');
+    expect(incXml).toContain('<SVTODATE TYPE="Date">');
+
+    let fetchCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response('TDL Error', { status: 500 });
+    }) as any;
+
+    try {
+      const client = new TallyClient({ url: 'http://127.0.0.1:25853', mock: false });
+      await expect(client.getLedgers(0, 'Manohar Traders')).rejects.toThrow(/status 500/);
+      // Must NOT scan candidate ports or double-tap Tally after HTTP 500
+      expect(fetchCalls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

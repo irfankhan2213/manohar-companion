@@ -8,6 +8,31 @@ export function getCurrentIndianFYDates(refDate: Date = new Date()): { fromDate:
   };
 }
 
+/**
+ * Splits the current Indian FY (Apr 1 -> min(today + 30d, Mar 31)) into monthly date slices
+ * so initial Voucher exports stay small and never overflow TallyPrime's TDL heap.
+ */
+export function getIndianFYMonthChunks(refDate: Date = new Date()): Array<{ fromDate: string; toDate: string }> {
+  const year = refDate.getFullYear();
+  const month = refDate.getMonth() + 1;
+  const fyStartYear = month >= 4 ? year : year - 1;
+  const currentFyMonthIndex = month >= 4 ? month - 4 : month + 8; // 0..11
+  const maxMonthIndex = Math.min(11, currentFyMonthIndex + 1); // include next month for post-dated vouchers
+  const chunks: Array<{ fromDate: string; toDate: string }> = [];
+
+  for (let i = 0; i <= maxMonthIndex; i++) {
+    const mZero = (3 + i) % 12; // 3=Apr .. 11=Dec, 0=Jan .. 2=Mar
+    const y = mZero >= 3 ? fyStartYear : fyStartYear + 1;
+    const mStr = String(mZero + 1).padStart(2, '0');
+    const lastDay = new Date(y, mZero + 1, 0).getDate();
+    chunks.push({
+      fromDate: `${y}${mStr}01`,
+      toDate: `${y}${mStr}${String(lastDay).padStart(2, '0')}`,
+    });
+  }
+  return chunks;
+}
+
 export interface StockAdjustmentVoucherParams {
   date: string; // YYYYMMDD e.g. 20261017
   voucherNumber: string;
@@ -285,11 +310,15 @@ export function buildVouchersIncrementalQuery(
   fromDate?: string,
   toDate?: string
 ): string {
+  const fy = getCurrentIndianFYDates();
+  const effFrom = fromDate || fy.fromDate;
+  const effTo = toDate || fy.toDate;
   const companyTag = companyName
     ? `\n        <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>`
     : '';
-  const fromDateTag = fromDate ? `\n        <SVFROMDATE>${fromDate}</SVFROMDATE>` : '';
-  const toDateTag = toDate ? `\n        <SVTODATE>${toDate}</SVTODATE>` : '';
+  const dateTypeAttr = fromDate || toDate ? '' : ' TYPE="Date"';
+  const fromDateTag = `\n        <SVFROMDATE${dateTypeAttr}>${escapeXml(effFrom)}</SVFROMDATE>`;
+  const toDateTag = `\n        <SVTODATE${dateTypeAttr}>${escapeXml(effTo)}</SVTODATE>`;
   return `<ENVELOPE>
   <HEADER>
     <VERSION>1</VERSION>

@@ -27,9 +27,20 @@ import {
   buildStockItemMasterXml,
   buildLedgerMasterXml,
   buildUniversalVoucherXml,
+  getIndianFYMonthChunks,
   UniversalVoucherParams,
   UniversalVoucherLedgerEntry,
 } from '../tally/templates.js';
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 20000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function slugify(text: string): string {
   const ascii = text
@@ -237,36 +248,43 @@ export class SyncEngine {
       }
     }
 
-    let challansRes: { challans: TallyChallanSync[]; maxAlterId: number } = { challans: [], maxAlterId: 0 };
-    try {
-      if (lastAlterId > 0) {
-        challansRes = await this.client.getVouchersIncremental(lastAlterId, queryTarget);
-      } else {
-        const vchResult = await this.client.getVouchers(undefined, queryTarget);
-        challansRes = { challans: vchResult.challans || [], maxAlterId: 0 };
-      }
-    } catch (vchErr: any) {
-      console.warn(`[SyncEngine] Vouchers collection fetch notice: ${vchErr?.message || vchErr}`);
-    }
-
     let allVchRes: { vouchers: TallySyncVoucher[]; maxAlterId: number } = { vouchers: [], maxAlterId: 0 };
+    let vouchersFailed = false;
     try {
       // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
-      // go straight to voucher-type chunked exports so TallyPrime doesn't overflow its TDL heap.
+      // chunk by voucher type AND month so TallyPrime never overflows its TDL heap (MAV).
       allVchRes =
         lastAlterId > 0
           ? await this.client.getAllVouchers(lastAlterId, queryTarget)
-          : await this.client.getAllVouchersChunked(lastAlterId, queryTarget);
+          : await this.client.getAllVouchersChunked(lastAlterId, queryTarget, undefined, getIndianFYMonthChunks());
     } catch (allVchErr: any) {
       if (lastAlterId > 0) {
         console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
         try {
-          allVchRes = await this.client.getAllVouchersChunked(lastAlterId, queryTarget);
+          allVchRes = await this.client.getAllVouchersChunked(lastAlterId, queryTarget, undefined, getIndianFYMonthChunks());
         } catch (chunkErr: any) {
+          vouchersFailed = true;
           console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
         }
       } else {
+        vouchersFailed = true;
         console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${allVchErr?.message || allVchErr}`);
+      }
+    }
+
+    // Derive Delivery/Receipt challans directly from fetched vouchers instead of firing a duplicate full-year Tally query;
+    // only query getVouchers/getVouchersIncremental as fallback if AllVouchers failed or returned empty on incremental.
+    let challansRes: { challans: TallyChallanSync[]; maxAlterId: number } = { challans: [], maxAlterId: 0 };
+    if (vouchersFailed || (this.client.isMockMode() && allVchRes.vouchers.length === 0)) {
+      try {
+        if (lastAlterId > 0) {
+          challansRes = await this.client.getVouchersIncremental(lastAlterId, queryTarget);
+        } else {
+          const vchResult = await this.client.getVouchers(undefined, queryTarget);
+          challansRes = { challans: vchResult.challans || [], maxAlterId: 0 };
+        }
+      } catch (vchErr: any) {
+        console.warn(`[SyncEngine] Vouchers collection fetch notice: ${vchErr?.message || vchErr}`);
       }
     }
 
@@ -275,17 +293,20 @@ export class SyncEngine {
     if (challansRes.maxAlterId && challansRes.maxAlterId > maxAlterId) maxAlterId = challansRes.maxAlterId;
     if (allVchRes.maxAlterId && allVchRes.maxAlterId > maxAlterId) maxAlterId = allVchRes.maxAlterId;
 
-    for (const l of ledgers) {
-      if (l.alterId > maxAlterId) maxAlterId = l.alterId;
-    }
-    for (const s of stockItems) {
-      if (s.alterId > maxAlterId) maxAlterId = s.alterId;
-    }
     for (const c of challans) {
       if (c.alterId && c.alterId > maxAlterId) maxAlterId = c.alterId;
     }
     for (const v of vouchers) {
       if (v.alterId && v.alterId > maxAlterId) maxAlterId = v.alterId;
+    }
+    // Only advance AlterID via ledgers/stock when vouchers succeeded (otherwise failed vouchers would be skipped forever)
+    if (!vouchersFailed) {
+      for (const l of ledgers) {
+        if (l.alterId > maxAlterId) maxAlterId = l.alterId;
+      }
+      for (const s of stockItems) {
+        if (s.alterId > maxAlterId) maxAlterId = s.alterId;
+      }
     }
 
     return {
@@ -329,20 +350,9 @@ export class SyncEngine {
         company = openCompanies[0];
       }
 
-      // Robust fallback: if Tally XML still didn't return a company name, fall back to saved state
+      // If Tally sits on Select Company (no company loaded), abort cleanly instead of wiping cloud data
       if (!company?.name || !company.name.trim()) {
-        const fallbackName =
-          currentState.companyName ||
-          currentState.companies?.[0]?.companyName ||
-          currentState.companies?.[0]?.tallyName ||
-          '';
-        if (fallbackName) {
-          company = {
-            name: fallbackName,
-            financialYearFrom: company?.financialYearFrom || '2026-04-01',
-            booksFrom: company?.booksFrom || '2026-04-01',
-          };
-        }
+        throw new Error('No company currently open in TallyPrime');
       }
 
       const openNamesSet = new Set<string>();
@@ -580,7 +590,7 @@ export class SyncEngine {
     const companyName = state.companyName;
     const key = this.agentSecretKey || state.agentSecretKey || 'dev-agent-secret-key';
     try {
-      const res = await fetch(`${this.cloudUrl}/api/agent/sync`, {
+      const res = await fetchWithTimeout(`${this.cloudUrl}/api/agent/sync`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -594,7 +604,7 @@ export class SyncEngine {
           tallyPort: this.client.getActivePort(),
           openTallyCompanies: state.openTallyCompanies || (companyName ? [companyName] : []),
         }),
-      });
+      }, 15000);
       if (res.ok) {
         const syncRes: any = await res.json().catch(() => ({}));
         if (Array.isArray(syncRes?.commands) && syncRes.commands.length > 0) {
@@ -739,6 +749,8 @@ export class SyncEngine {
 
     // Map ALL ledgers (Sundry Debtors, Creditors, Cash, Bank, Taxes, Capital, etc.) to Parties
     // with company-scoped IDs to prevent cross-company collisions and enable full Balance Sheet & P&L parity
+    // Scope creditors strictly per company snapshot so suppliers in Company A don't drop bills in Company B
+    this.knownCreditors.clear();
     for (const l of payload.ledgers) {
       if (l.isSundryCreditor || (l.parent && (l.parent.toLowerCase().includes('creditor') || l.parent.toLowerCase().includes('supplier')))) {
         this.knownCreditors.add(l.name.toLowerCase().trim());
@@ -869,11 +881,11 @@ export class SyncEngine {
       requestBody = zlib.gzipSync(Buffer.from(jsonStr, 'utf-8'));
     }
 
-    const pushRes = await fetch(`${this.cloudUrl}/api/sync/push`, {
+    const pushRes = await fetchWithTimeout(`${this.cloudUrl}/api/sync/push`, {
       method: 'POST',
       headers,
       body: requestBody,
-    });
+    }, 60000);
 
     if (!pushRes.ok) {
       const err = await pushRes.text();
@@ -944,11 +956,11 @@ export class SyncEngine {
       ? `${this.cloudUrl}/api/sync/pull?companyId=${encodeURIComponent(companyId)}`
       : `${this.cloudUrl}/api/sync/pull`;
 
-    const pullRes = await fetch(pullUrl, {
+    const pullRes = await fetchWithTimeout(pullUrl, {
       headers: {
         'x-agent-key': key,
       },
-    });
+    }, 20000);
 
     if (!pullRes.ok) return 0;
     const cmdHeader = pullRes.headers.get('x-agent-commands');
@@ -1114,7 +1126,7 @@ export class SyncEngine {
           errMsgLower.includes('already exists') ||
           errMsgLower.includes('remoteid already exists');
         const status = (result.success && result.errors === 0) || isAlreadyImportedDuplicate ? 'synced' : 'failed';
-        await fetch(`${this.cloudUrl}/api/sync/ack`, {
+        await fetchWithTimeout(`${this.cloudUrl}/api/sync/ack`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1128,7 +1140,7 @@ export class SyncEngine {
             status,
             failureReason: status === 'failed' ? result.message || 'Tally XML import error' : null,
           }),
-        });
+        }, 15000);
 
         if (status === 'synced') syncedCount++;
       } catch (err: any) {
@@ -1300,7 +1312,7 @@ export class SyncEngine {
         try {
           const state = this.store.get();
           const key = this.agentSecretKey || state.agentSecretKey || 'dev-agent-secret-key';
-          const res = await fetch(`${this.cloudUrl}/api/agent/sync`, {
+          const res = await fetchWithTimeout(`${this.cloudUrl}/api/agent/sync`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -1313,7 +1325,7 @@ export class SyncEngine {
               tallyPort: this.client.getActivePort(),
               openTallyCompanies: state.openTallyCompanies || (state.companyName ? [state.companyName] : []),
             }),
-          });
+          }, 15000);
           if (res.ok) {
             const syncRes: any = await res.json().catch(() => ({}));
             if (Array.isArray(syncRes?.commands) && syncRes.commands.length > 0) {
