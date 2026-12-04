@@ -146,6 +146,50 @@ export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string 
   return { particulars, voucherType: vType, debit, credit };
 }
 
+const GST_LEDGER_RE = /\b(?:(?:c|s|i|ut)?gst|cess|vat|tax)/i;
+
+/**
+ * Extracts non-party GST/tax ledger entries and total tax (paise) from a Tally voucher.
+ */
+export function extractVoucherTaxDetails(
+  voucher: any,
+  targetPartyName?: string | null
+): { gstAmount: number; taxEntries: Array<{ ledger: string; amount: number; isDebit?: boolean }> } {
+  if (!voucher) return { gstAmount: 0, taxEntries: [] };
+  let ledgerEntries: any[] = [];
+  try {
+    ledgerEntries =
+      typeof voucher.ledgerEntries === 'string'
+        ? JSON.parse(voucher.ledgerEntries || '[]')
+        : Array.isArray(voucher.ledgerEntries)
+          ? voucher.ledgerEntries
+          : [];
+  } catch {
+    ledgerEntries = [];
+  }
+
+  const targetLower = String(targetPartyName || voucher.partyName || '').toLowerCase().trim();
+  const vPartyLower = String(voucher.partyName || '').toLowerCase().trim();
+  const taxEntries: Array<{ ledger: string; amount: number; isDebit?: boolean }> = [];
+  let gstAmount = 0;
+
+  for (const le of ledgerEntries) {
+    if (!le || !le.ledger) continue;
+    const ledgerName = String(le.ledger).trim();
+    const ledLower = ledgerName.toLowerCase();
+    if ((targetLower && ledLower === targetLower) || (vPartyLower && ledLower === vPartyLower)) {
+      continue;
+    }
+    if (!GST_LEDGER_RE.test(ledgerName)) continue;
+    const amt = Math.abs(Math.round(Number(le.amount || 0)));
+    if (amt <= 0) continue;
+    gstAmount += amt;
+    taxEntries.push({ ledger: ledgerName, amount: amt, isDebit: Boolean(le.isDebit) });
+  }
+
+  return { gstAmount, taxEntries };
+}
+
 let dbInstance: any = null;
 
 export function getDB(): any {

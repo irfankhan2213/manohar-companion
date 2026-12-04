@@ -89,6 +89,13 @@ export const BillItemSchema = z.object({
 });
 export type BillItem = z.infer<typeof BillItemSchema>;
 
+export const TaxLineEntrySchema = z.object({
+  ledger: z.string(),
+  amount: z.number(),
+  isDebit: z.boolean().optional(),
+});
+export type TaxLineEntry = z.infer<typeof TaxLineEntrySchema>;
+
 export const BillSchema = z.object({
   id: z.string(),
   companyId: z.string(),
@@ -102,6 +109,8 @@ export const BillSchema = z.object({
   pending: z.number().int(),
   source: z.enum(['tally_bill', 'estimated']),
   items: z.array(BillItemSchema).optional(),
+  taxEntries: z.array(TaxLineEntrySchema).optional(),
+  gstAmount: z.number().int().optional(),
   narration: z.string().optional(),
   voucherType: z.string().optional(),
 });
@@ -115,6 +124,8 @@ export const LedgerLineSchema = z.object({
   debit: z.number().int(),
   credit: z.number().int(),
   items: z.array(BillItemSchema).optional(),
+  taxEntries: z.array(TaxLineEntrySchema).optional(),
+  gstAmount: z.number().int().optional(),
   narration: z.string().optional(),
 });
 export type LedgerLine = z.infer<typeof LedgerLineSchema>;

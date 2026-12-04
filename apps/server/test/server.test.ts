@@ -1573,4 +1573,71 @@ describe('Manohar Backend API & Sync Server', () => {
       expect(agentRes.body.commands.some((c: any) => c.type === 'FORCE_OTA_UPDATE')).toBe(true);
     }
   });
+
+  it('exposes GST and tax ledger breakdown on /api/ledger/:partyId and /api/bills from synced vouchers', async () => {
+    const syncRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        parties: [
+          {
+            id: 'p-c1-gst-statement-test-party',
+            name: 'GST Statement Test Party',
+            partyType: 'debtor',
+            closingBalance: 5122000,
+          },
+        ],
+        bills: [
+          {
+            id: 'b-c1-gst-918',
+            partyId: 'p-c1-gst-statement-test-party',
+            partyName: 'GST Statement Test Party',
+            billNo: 'GST-918',
+            date: '2026-12-02',
+            dueDate: '2027-01-01',
+            amount: 5122000,
+            pending: 5122000,
+          },
+        ],
+        vouchers: [
+          {
+            id: 'vch-gst-918',
+            masterId: 'M-918',
+            voucherType: 'Sales',
+            voucherNumber: 'GST-918',
+            date: '2026-12-02',
+            partyName: 'GST Statement Test Party',
+            amount: 5122000,
+            inventoryEntries: [
+              { item: 'S-777 MOTOR', qty: 10, rate: 500500, amount: 5005000, unit: 'pcs' },
+            ],
+            ledgerEntries: [
+              { ledger: 'GST Statement Test Party', amount: 5122000, isDebit: true },
+              { ledger: 'GST', amount: 117000, isDebit: false },
+            ],
+          },
+        ],
+      });
+    expect(syncRes.status).toBe(200);
+
+    const ledgerRes = await request(app)
+      .get('/api/ledger/p-c1-gst-statement-test-party')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(ledgerRes.status).toBe(200);
+    const salesRow = ledgerRes.body.find((r: any) => r.voucherNo === 'GST-918');
+    expect(salesRow).toBeDefined();
+    expect(salesRow.gstAmount).toBe(117000);
+    expect(salesRow.taxEntries).toEqual([{ ledger: 'GST', amount: 117000, isDebit: false }]);
+
+    const billsRes = await request(app)
+      .get('/api/bills?companyId=c1&partyId=p-c1-gst-statement-test-party')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(billsRes.status).toBe(200);
+    const bill918 = billsRes.body.find((b: any) => b.billNo === 'GST-918');
+    expect(bill918).toBeDefined();
+    expect(bill918.gstAmount).toBe(117000);
+    expect(bill918.taxEntries).toEqual([{ ledger: 'GST', amount: 117000, isDebit: false }]);
+  });
 });

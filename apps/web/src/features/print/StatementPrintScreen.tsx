@@ -99,11 +99,13 @@ export const StatementPrintScreen: React.FC = () => {
   let running = 0;
   let totalDebit = 0;
   let totalCredit = 0;
+  let totalGst = 0;
 
   const ledgerWithBalance = displayLedger.map((line: any) => {
     running += line.debit - line.credit;
     totalDebit += line.debit;
     totalCredit += line.credit;
+    totalGst += line.gstAmount || 0;
     return {
       ...line,
       balance: running,
@@ -368,7 +370,10 @@ export const StatementPrintScreen: React.FC = () => {
 
               {displayBills.map((b, bIdx) => {
                 const items = (b as any).items || [];
+                const taxEntries = (b as any).taxEntries || [];
+                const gstAmount = (b as any).gstAmount || 0;
                 const bTotal = b.amount || b.pending || 0;
+                const itemsSubtotal = items.reduce((sum: number, it: any) => sum + (it.amount || 0), 0);
                 const totalPcs = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);
                 return (
                   <div key={b.id || bIdx} className="p-3 flex flex-col gap-2">
@@ -429,20 +434,57 @@ export const StatementPrintScreen: React.FC = () => {
                               </td>
                             </tr>
                           ))}
-                          <tr className="bg-gray-50 font-bold border-t border-gray-300">
-                            <td colSpan={2} className="py-1 px-2 border-r border-gray-300 font-sans text-right">
-                              Total ({items.length} items):
-                            </td>
-                            <td className="py-1 px-2 border-r border-gray-300 text-right">
-                              {totalPcs > 0 ? `${totalPcs} pcs` : '—'}
-                            </td>
-                            <td className="py-1 px-2 border-r border-gray-300 text-right font-sans">
-                              Subtotal:
-                            </td>
-                            <td className="py-1 px-2 text-right">
-                              {formatINR(bTotal, { symbol: false })}
-                            </td>
-                          </tr>
+                          {(taxEntries.length > 0 || gstAmount > 0) ? (
+                            <>
+                              <tr className="bg-gray-50 font-semibold border-t border-gray-300">
+                                <td colSpan={2} className="py-1 px-2 border-r border-gray-300 font-sans text-right">
+                                  Total ({items.length} items):
+                                </td>
+                                <td className="py-1 px-2 border-r border-gray-300 text-right">
+                                  {totalPcs > 0 ? `${totalPcs} pcs` : '—'}
+                                </td>
+                                <td className="py-1 px-2 border-r border-gray-300 text-right font-sans">
+                                  Items Subtotal:
+                                </td>
+                                <td className="py-1 px-2 text-right">
+                                  {formatINR(itemsSubtotal, { symbol: false })}
+                                </td>
+                              </tr>
+                              {(taxEntries.length > 0 ? taxEntries : [{ ledger: 'GST', amount: gstAmount }]).map((tx: any, txIdx: number) => (
+                                <tr key={`tax-${txIdx}`} className="bg-gray-50 text-gray-800">
+                                  <td colSpan={4} className="py-1 px-2 border-r border-gray-300 font-sans text-right font-semibold">
+                                    + {tx.ledger}:
+                                  </td>
+                                  <td className="py-1 px-2 text-right font-semibold">
+                                    {formatINR(tx.amount, { symbol: false })}
+                                  </td>
+                                </tr>
+                              ))}
+                              <tr className="bg-gray-100 font-bold border-t border-gray-300">
+                                <td colSpan={4} className="py-1 px-2 border-r border-gray-300 font-sans text-right">
+                                  Bill Total:
+                                </td>
+                                <td className="py-1 px-2 text-right">
+                                  {formatINR(bTotal, { symbol: false })}
+                                </td>
+                              </tr>
+                            </>
+                          ) : (
+                            <tr className="bg-gray-50 font-bold border-t border-gray-300">
+                              <td colSpan={2} className="py-1 px-2 border-r border-gray-300 font-sans text-right">
+                                Total ({items.length} items):
+                              </td>
+                              <td className="py-1 px-2 border-r border-gray-300 text-right">
+                                {totalPcs > 0 ? `${totalPcs} pcs` : '—'}
+                              </td>
+                              <td className="py-1 px-2 border-r border-gray-300 text-right font-sans">
+                                Subtotal:
+                              </td>
+                              <td className="py-1 px-2 text-right">
+                                {formatINR(bTotal, { symbol: false })}
+                              </td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     ) : (
@@ -497,6 +539,23 @@ export const StatementPrintScreen: React.FC = () => {
                             </span>
                           </div>
                         ))}
+                        {Array.isArray(line.taxEntries) && line.taxEntries.length > 0 && (
+                          <div className="border-t border-gray-200 mt-0.5 pt-0.5 flex flex-col gap-0.5 text-gray-900 font-semibold">
+                            {line.taxEntries.map((tx: any, ti: number) => (
+                              <div key={ti} className="flex items-center justify-between">
+                                <span>+ {tx.ledger}</span>
+                                <span className="font-mono">{formatINR(tx.amount)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {((line.gstAmount || 0) > 0) && (!detailedMode || (isSpecificBillsMode && displayBills.length > 0) || !line.items || line.items.length === 0) && (
+                      <div className="text-[10px] text-gray-800 font-mono font-semibold mt-0.5">
+                        {Array.isArray(line.taxEntries) && line.taxEntries.length > 0
+                          ? line.taxEntries.map((tx: any) => `${tx.ledger}: ${formatINR(tx.amount)}`).join(' · ')
+                          : `GST: ${formatINR(line.gstAmount)}`}
                       </div>
                     )}
                     {line.narration && (
@@ -564,6 +623,14 @@ export const StatementPrintScreen: React.FC = () => {
                   {formatINR(totalCredit)}
                 </span>
               </div>
+              {totalGst > 0 && (
+                <div className="flex justify-between py-1 text-xs">
+                  <span className="text-gray-600">Total GST Included:</span>
+                  <span className="font-mono font-semibold">
+                    {formatINR(totalGst)}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between pt-1.5 font-bold text-sm bg-gray-50 -mx-3 px-3">
                 <span>{isSpecificBillsMode ? 'Pending Balance:' : 'Closing Balance:'}</span>
                 <span className="font-mono text-base">

@@ -187,4 +187,38 @@ describe('PartyDetailScreen Component', () => {
     // Send reminder button MUST be disabled / completely hidden for suppliers
     expect(screen.queryByRole('button', { name: /Send reminder/i })).not.toBeInTheDocument();
   });
+
+  it('displays GST badge and tax breakdown inside Statement tab when ledger lines include GST', async () => {
+    const origLedgerGet = mockApiClient.ledger.get;
+    mockApiClient.ledger.get = async () => [
+      {
+        date: '2026-12-02',
+        particulars: 'Sales Account',
+        voucherType: 'Sales',
+        voucherNo: 'INV-918',
+        debit: 5122000,
+        credit: 0,
+        gstAmount: 117000,
+        taxEntries: [{ ledger: 'GST', amount: 117000, isDebit: false }],
+        items: [{ item: 'S-777 MOTOR', qty: 10, rate: 500500, amount: 5005000, unit: 'pcs' }],
+      },
+    ];
+
+    try {
+      renderComponent('p-sample');
+      await waitFor(() => {
+        expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByText('Statement'));
+
+      await waitFor(() => {
+        expect(screen.getByText('Sales · INV-918')).toBeInTheDocument();
+        expect(screen.getByText(/GST ₹1,170/)).toBeInTheDocument();
+        expect(screen.getByText('+ GST')).toBeInTheDocument();
+      });
+    } finally {
+      mockApiClient.ledger.get = origLedgerGet;
+    }
+  });
 });

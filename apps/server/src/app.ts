@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { getDB, extractPartyLedgerEffect } from './db/database.js';
+import { getDB, extractPartyLedgerEffect, extractVoucherTaxDetails } from './db/database.js';
 import {
   calculateAgingSummary,
   getDaysOverdue,
@@ -1306,7 +1306,7 @@ export function createApp(dbPath?: string): express.Express {
     if (billNumbers.length > 0) {
       const placeholders = billNumbers.map(() => '?').join(',');
       const vList = db.prepare(
-        `SELECT voucherNumber, companyId, partyId, partyName, narration, voucherType, inventoryEntries 
+        `SELECT voucherNumber, companyId, partyId, partyName, narration, voucherType, inventoryEntries, ledgerEntries 
          FROM tally_vouchers 
          WHERE voucherNumber IN (${placeholders}) AND isCancelled = 0
          ORDER BY CASE WHEN voucherType = 'Sales' THEN 0 ELSE 1 END`
@@ -1325,6 +1325,11 @@ export function createApp(dbPath?: string): express.Express {
           } catch {
             b.items = [];
           }
+          const taxInfo = extractVoucherTaxDetails(matched, b.partyName || matched.partyName);
+          if (taxInfo.gstAmount > 0) {
+            b.gstAmount = taxInfo.gstAmount;
+            b.taxEntries = taxInfo.taxEntries;
+          }
           if (matched.narration) b.narration = matched.narration;
           if (matched.voucherType) b.voucherType = matched.voucherType;
         } else {
@@ -1339,13 +1344,13 @@ export function createApp(dbPath?: string): express.Express {
       if (partyObj) {
         const vBills = partyObj.companyId
           ? (db.prepare(
-              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, voucherType 
+              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, ledgerEntries, voucherType 
                FROM tally_vouchers 
                WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
                ORDER BY date DESC`
             ).all(partyObj.companyId, partyObj.id, partyObj.name) as any[])
           : (db.prepare(
-              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, voucherType 
+              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, ledgerEntries, voucherType 
                FROM tally_vouchers 
                WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
                ORDER BY date DESC`
@@ -1361,6 +1366,7 @@ export function createApp(dbPath?: string): express.Express {
             try {
               items = typeof vb.inventoryEntries === 'string' ? JSON.parse(vb.inventoryEntries || '[]') : (vb.inventoryEntries || []);
             } catch {}
+            const taxInfo = extractVoucherTaxDetails(vb, partyObj.name);
             rows.push({
               id: `b-syn-${vb.id}`,
               companyId: vb.companyId,
@@ -1374,6 +1380,7 @@ export function createApp(dbPath?: string): express.Express {
               pending: alloc,
               source: 'tally_bill',
               items,
+              ...(taxInfo.gstAmount > 0 ? { gstAmount: taxInfo.gstAmount, taxEntries: taxInfo.taxEntries } : {}),
               narration: vb.narration,
               voucherType: vb.voucherType,
             });
@@ -1427,6 +1434,7 @@ export function createApp(dbPath?: string): express.Express {
         } catch {
           items = [];
         }
+        const taxInfo = extractVoucherTaxDetails(v, party.name);
         rows.push({
           date: v.date,
           particulars: effect.particulars,
@@ -1435,6 +1443,7 @@ export function createApp(dbPath?: string): express.Express {
           debit: effect.debit,
           credit: effect.credit,
           items: items.length > 0 ? items : undefined,
+          ...(taxInfo.gstAmount > 0 ? { gstAmount: taxInfo.gstAmount, taxEntries: taxInfo.taxEntries } : {}),
           narration: v.narration || undefined,
         });
       }
@@ -1449,10 +1458,10 @@ export function createApp(dbPath?: string): express.Express {
           const ph = vNos.map(() => '?').join(',');
           const matchedVchs = (party.companyId
             ? db.prepare(
-                `SELECT voucherNumber, narration, inventoryEntries FROM tally_vouchers WHERE companyId = ? AND isCancelled = 0 AND voucherNumber IN (${ph})`
+                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE companyId = ? AND isCancelled = 0 AND voucherNumber IN (${ph})`
               ).all(party.companyId, ...vNos)
             : db.prepare(
-                `SELECT voucherNumber, narration, inventoryEntries FROM tally_vouchers WHERE isCancelled = 0 AND voucherNumber IN (${ph})`
+                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE isCancelled = 0 AND voucherNumber IN (${ph})`
               ).all(...vNos)) as any[];
           const vchMap = new Map<string, any>();
           for (const mv of matchedVchs) {
@@ -1465,6 +1474,11 @@ export function createApp(dbPath?: string): express.Express {
                 const its = typeof mv.inventoryEntries === 'string' ? JSON.parse(mv.inventoryEntries || '[]') : mv.inventoryEntries;
                 if (Array.isArray(its) && its.length > 0) r.items = its;
               } catch {}
+              const taxInfo = extractVoucherTaxDetails(mv, party.name);
+              if (taxInfo.gstAmount > 0) {
+                r.gstAmount = taxInfo.gstAmount;
+                r.taxEntries = taxInfo.taxEntries;
+              }
               if (mv.narration) r.narration = mv.narration;
             }
           }

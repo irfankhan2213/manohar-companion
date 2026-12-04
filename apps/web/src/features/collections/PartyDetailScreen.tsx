@@ -790,49 +790,75 @@ export const PartyDetailScreen: React.FC = () => {
                   {ledgerWithBalance.map((line: any, idx) => (
                     <tr
                       key={idx}
-                      onClick={() =>
-                        setSelectedVoucherDetail({
-                          voucherType: line.voucherType,
-                          voucherNo: line.voucherNo,
-                          billNo: line.voucherNo,
-                          date: line.date,
-                          amount: line.debit || line.credit || 0,
-                          debit: line.debit,
-                          credit: line.credit,
-                          items: line.items || [],
-                          narration: line.narration,
-                        })
-                      }
-                      className="hover:bg-fill/30 cursor-pointer transition-colors"
-                    >
-                      <td className="py-3 px-3 text-footnote text-label-2 whitespace-nowrap align-top">
-                        {line.date}
-                      </td>
-                      <td className="py-3 px-3 text-label font-medium min-w-[200px] align-top">
-                        <div className="font-semibold text-label">{line.particulars}</div>
-                        <div className="text-caption text-label-2 flex items-center gap-1.5 mt-0.5">
-                          <span className="font-mono bg-fill/50 px-1.5 py-0.5 rounded text-[11px]">
-                            {line.voucherType} · {line.voucherNo}
-                          </span>
-                        </div>
-
-                        {/* Detailed items sent in this transaction (Tally Alt+F1 parity) */}
-                        {statementDetailed && line.items && line.items.length > 0 && (
-                          <div className="mt-2 flex flex-col gap-1 bg-fill/30 p-2 rounded-lg text-[11px] border border-separator/20">
-                            <div className="flex items-center justify-between text-[10px] font-bold uppercase text-label-2 tracking-wider">
-                              <span>Items Sent ({line.items.length}):</span>
-                              <span className="text-accent font-medium lowercase">details →</span>
-                            </div>
-                            {line.items.map((it: any, i: number) => (
-                              <div key={i} className="flex items-center justify-between gap-2">
-                                <span className="text-label truncate font-medium">↳ {it.item}</span>
-                                <span className="text-label-2 tabular-nums shrink-0">
-                                  {it.qty} {it.unit || 'pcs'} × {formatRate(it.rate)} = <strong className="text-label font-semibold">{formatINR(it.amount)}</strong>
-                                </span>
-                              </div>
-                            ))}
+                        onClick={() =>
+                          setSelectedVoucherDetail({
+                            voucherType: line.voucherType,
+                            voucherNo: line.voucherNo,
+                            billNo: line.voucherNo,
+                            date: line.date,
+                            amount: line.debit || line.credit || 0,
+                            debit: line.debit,
+                            credit: line.credit,
+                            items: line.items || [],
+                            taxEntries: line.taxEntries || [],
+                            gstAmount: line.gstAmount || 0,
+                            narration: line.narration,
+                          })
+                        }
+                        className="hover:bg-fill/30 cursor-pointer transition-colors"
+                      >
+                        <td className="py-3 px-3 text-footnote text-label-2 whitespace-nowrap align-top">
+                          {line.date}
+                        </td>
+                        <td className="py-3 px-3 text-label font-medium min-w-[200px] align-top">
+                          <div className="font-semibold text-label">{line.particulars}</div>
+                          <div className="text-caption text-label-2 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                            <span className="font-mono bg-fill/50 px-1.5 py-0.5 rounded text-[11px]">
+                              {line.voucherType} · {line.voucherNo}
+                            </span>
+                            {(line.gstAmount || 0) > 0 && (
+                              <span className="font-mono bg-accent-soft text-accent px-1.5 py-0.5 rounded text-[11px] font-semibold">
+                                GST {formatINR(line.gstAmount)}
+                              </span>
+                            )}
                           </div>
-                        )}
+
+                          {/* Detailed items sent in this transaction (Tally Alt+F1 parity) */}
+                          {statementDetailed && line.items && line.items.length > 0 && (
+                            <div className="mt-2 flex flex-col gap-1 bg-fill/30 p-2 rounded-lg text-[11px] border border-separator/20">
+                              <div className="flex items-center justify-between text-[10px] font-bold uppercase text-label-2 tracking-wider">
+                                <span>Items Sent ({line.items.length}):</span>
+                                <span className="text-accent font-medium lowercase">details →</span>
+                              </div>
+                              {line.items.map((it: any, i: number) => (
+                                <div key={i} className="flex items-center justify-between gap-2">
+                                  <span className="text-label truncate font-medium">↳ {it.item}</span>
+                                  <span className="text-label-2 tabular-nums shrink-0">
+                                    {it.qty} {it.unit || 'pcs'} × {formatRate(it.rate)} = <strong className="text-label font-semibold">{formatINR(it.amount)}</strong>
+                                  </span>
+                                </div>
+                              ))}
+                              {Array.isArray(line.taxEntries) && line.taxEntries.length > 0 && (
+                                <div className="pt-1 mt-0.5 border-t border-separator/30 flex flex-col gap-0.5">
+                                  {line.taxEntries.map((tx: any, ti: number) => (
+                                    <div key={ti} className="flex items-center justify-between gap-2 text-accent">
+                                      <span className="font-semibold">+ {tx.ledger}</span>
+                                      <span className="tabular-nums font-semibold">{formatINR(tx.amount)}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {statementDetailed && (!line.items || line.items.length === 0) && Array.isArray(line.taxEntries) && line.taxEntries.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                              {line.taxEntries.map((tx: any, ti: number) => (
+                                <span key={ti} className="bg-accent-soft text-accent px-2 py-0.5 rounded font-semibold tabular-nums">
+                                  {tx.ledger}: {formatINR(tx.amount)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
 
                         {line.narration && (
                           <div className="text-[11px] text-label-3 italic mt-1">
@@ -1301,6 +1327,31 @@ export const PartyDetailScreen: React.FC = () => {
 
             {/* Financial Totals */}
             <div className="bg-surface p-3.5 rounded-xl border border-separator/40 flex flex-col gap-2 shadow-xs">
+              {((selectedVoucherDetail.gstAmount || 0) > 0 || (selectedVoucherDetail.taxEntries && selectedVoucherDetail.taxEntries.length > 0)) && (
+                <>
+                  {selectedVoucherDetail.items && selectedVoucherDetail.items.length > 0 && (
+                    <div className="flex items-center justify-between text-caption text-label-2">
+                      <span>Items Subtotal</span>
+                      <span className="tabular-nums font-medium text-label">
+                        {formatINR(selectedVoucherDetail.items.reduce((s: number, it: any) => s + (it.amount || 0), 0))}
+                      </span>
+                    </div>
+                  )}
+                  {(selectedVoucherDetail.taxEntries || []).map((tx: any, idx: number) => (
+                    <div key={idx} className="flex items-center justify-between text-caption text-accent font-medium">
+                      <span>+ {tx.ledger}</span>
+                      <span className="tabular-nums">{formatINR(tx.amount)}</span>
+                    </div>
+                  ))}
+                  {(!selectedVoucherDetail.taxEntries || selectedVoucherDetail.taxEntries.length === 0) && (selectedVoucherDetail.gstAmount || 0) > 0 && (
+                    <div className="flex items-center justify-between text-caption text-accent font-medium">
+                      <span>+ GST</span>
+                      <span className="tabular-nums">{formatINR(selectedVoucherDetail.gstAmount)}</span>
+                    </div>
+                  )}
+                  <div className="border-t border-separator/30" />
+                </>
+              )}
               <div className="flex items-center justify-between text-subhead">
                 <span className="text-label-2 font-medium">Invoice Total</span>
                 <span className="font-bold text-headline text-label tabular-nums">
