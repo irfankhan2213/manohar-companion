@@ -170,11 +170,13 @@ export const mockApiClient: ApiClient = {
         companyName: comp?.name || 'Manohar Traders',
       };
     },
-    triggerSync: async () => {
+    triggerSync: async (companyId?: string) => {
       db.agent.lastSeenAt = new Date().toISOString();
       saveDB();
       return {
         success: true,
+        queued: true,
+        companyId,
         syncedAt: db.agent.lastSeenAt,
         ledgersCount: db.parties.length,
         vouchersCount: db.bills.length + db.challans.length,

@@ -1533,4 +1533,22 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(ch10).toHaveLength(1);
     expect(ch10[0].id).toBe('ch-tally-c1-M-201');
   });
+
+  it('queues targeted SYNC_NOW command on POST /api/agent/trigger-sync without draining pending commands', async () => {
+    const trigRes = await request(app)
+      .post('/api/agent/trigger-sync')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ companyId: 'c1' });
+    expect(trigRes.status).toBe(200);
+    expect(trigRes.body.queued).toBe(true);
+    expect(trigRes.body.companyId).toBe('c1');
+
+    // Agent polling /api/agent/sync picks up the queued prioritized SYNC_NOW command
+    const agentRes = await request(app)
+      .post('/api/agent/sync')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ companyId: 'c1', companyName: 'Manohar Traders', tallyStatus: 'online' });
+    expect(agentRes.status).toBe(200);
+    expect(agentRes.body.commands.some((c: any) => c.type === 'SYNC_NOW' && c.companyId === 'c1' && c.fullPull === true)).toBe(true);
+  });
 });

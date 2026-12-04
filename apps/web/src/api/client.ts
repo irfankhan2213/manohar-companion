@@ -64,8 +64,10 @@ export interface ApiClient {
   agent: {
     status: () => Promise<Agent>;
     createPairingCode: (companyId?: string) => Promise<{ code: string; expiresAt: string; companyId?: string; companyName?: string }>;
-    triggerSync: () => Promise<{
+    triggerSync: (companyId?: string) => Promise<{
       success: boolean;
+      queued?: boolean;
+      companyId?: string;
       syncedAt: string;
       ledgersCount: number;
       vouchersCount: number;

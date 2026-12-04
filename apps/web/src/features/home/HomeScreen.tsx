@@ -116,7 +116,13 @@ export const HomeScreen: React.FC = () => {
           <span className="text-[11px] font-bold text-label-3 uppercase tracking-wider shrink-0">Company:</span>
           <select
             value={currentCompanyId}
-            onChange={(e) => setCompanyId(e.target.value as any)}
+            onChange={(e) => {
+              const nextId = e.target.value as any;
+              setCompanyId(nextId);
+              if (nextId !== 'all') {
+                void api.agent?.triggerSync?.(nextId).catch(() => {});
+              }
+            }}
             className="bg-surface text-label text-subhead font-semibold px-2.5 py-1 rounded-lg border border-separator/50 shadow-sm focus:outline-none focus:ring-1 focus:ring-accent max-w-[200px] sm:max-w-xs truncate"
           >
             {(!currentUser || currentUser.companyIds === 'all' || companies.length > 1) && (

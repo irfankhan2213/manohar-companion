@@ -262,13 +262,15 @@ export const SettingsScreen: React.FC = () => {
 
   // Trigger sync mutation
   const syncMutation = useMutation({
-    mutationFn: () => api.agent.triggerSync(),
+    mutationFn: () => api.agent.triggerSync(currentCompanyId !== 'all' ? orgCompanyId : undefined),
     onSuccess: (data) => {
       queryClient.invalidateQueries();
       showToast({
-        message: t('settings.syncSuccess', 'Tally sync complete ({{vouchers}} vouchers updated)', {
-          vouchers: data.vouchersCount,
-        }),
+        message: data.queued
+          ? `Tally sync complete — prioritized sync queued for ${activeCompany?.name || 'selected company'}`
+          : t('settings.syncSuccess', 'Tally sync complete ({{vouchers}} vouchers updated)', {
+              vouchers: data.vouchersCount,
+            }),
       });
     },
     onError: () => {
@@ -717,7 +719,20 @@ export const SettingsScreen: React.FC = () => {
             <div className="p-2.5 rounded-xl bg-fill/30 border border-separator/30 flex flex-col">
               <span className="text-label-3 font-medium">Active Tally Co.</span>
               <span className="font-semibold text-label truncate">
-                {agent?.openTallyCompanies?.[0] || activeCompany?.tallyName || activeCompany?.name || 'Auto-Detect'}
+                {(() => {
+                  const openList = agent?.openTallyCompanies || [];
+                  if (activeCompany) {
+                    const matched = openList.find(
+                      (n) =>
+                        n.toLowerCase().trim() === (activeCompany.tallyName || '').toLowerCase().trim() ||
+                        n.toLowerCase().trim() === (activeCompany.name || '').toLowerCase().trim()
+                    );
+                    if (matched) return matched;
+                  }
+                  return openList.length > 0
+                    ? openList.join(', ')
+                    : (activeCompany?.tallyName || activeCompany?.name || 'Auto-Detect');
+                })()}
               </span>
             </div>
             <div className="p-2.5 rounded-xl bg-fill/30 border border-separator/30 flex flex-col col-span-2 sm:col-span-1">

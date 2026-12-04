@@ -1,13 +1,22 @@
 import React, { useState } from 'react';
 import { ChevronDown, Check } from 'lucide-react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAppStore } from '../../app/store.js';
 import { api } from '../../api/index.js';
 
 export const CompanyMenu: React.FC = () => {
   const { currentCompanyId, setCompanyId, currentUser } = useAppStore();
+  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+
+  const handleSelectCompany = (id: string) => {
+    setCompanyId(id);
+    if (id !== 'all') {
+      void api.agent?.triggerSync?.(id).catch(() => {});
+    }
+    void queryClient.invalidateQueries();
+  };
 
   const { data: rawCompanies = [] } = useQuery({
     queryKey: ['companies'],
@@ -73,8 +82,8 @@ export const CompanyMenu: React.FC = () => {
               return (
                 <DropdownMenu.Item
                   key={company.id}
-                  onSelect={() => setCompanyId(company.id)}
-                  onClick={() => setCompanyId(company.id)}
+                  onSelect={() => handleSelectCompany(company.id)}
+                  onClick={() => handleSelectCompany(company.id)}
                   className="flex items-center justify-between px-3 py-2.5 rounded-lg text-subhead font-semibold text-label hover:bg-fill/60 active:bg-fill active:scale-[0.99] transition-[background-color,transform] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none cursor-pointer select-none outline-none"
                 >
                   <div className="flex flex-col">
@@ -92,8 +101,8 @@ export const CompanyMenu: React.FC = () => {
           {canSelectAll && (
             <div className="pt-1">
               <DropdownMenu.Item
-                onSelect={() => setCompanyId('all')}
-                onClick={() => setCompanyId('all')}
+                onSelect={() => handleSelectCompany('all')}
+                onClick={() => handleSelectCompany('all')}
                 className="flex items-center justify-between px-3 py-2.5 rounded-lg text-subhead font-semibold text-label hover:bg-fill/60 active:bg-fill active:scale-[0.99] transition-[background-color,transform] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none cursor-pointer select-none outline-none"
               >
                 <div className="flex flex-col">

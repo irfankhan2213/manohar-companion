@@ -82,6 +82,8 @@ export class SyncEngine {
   private outboxSyncPromise: Promise<number> | null = null;
   private syncCount: number = 0;
   private pendingAlterIdReset: boolean = false;
+  private prioritizedCompany: { companyId?: string; companyName?: string } | null = null;
+  private pendingFullSync: boolean = false;
   private knownCreditors: Set<string> = new Set();
   private companyLedgersCache: Map<string, TallyLedger[]> = new Map();
   private onSyncComplete?: (payload: TallySyncPayload) => void;
@@ -418,11 +420,37 @@ export class SyncEngine {
         }
       }
 
+      const knownList: CompanySyncConfig[] = Array.isArray(currentState.companies) ? [...currentState.companies] : [];
+
+      // If the Web/Mobile app switched company and sent SYNC_NOW for a specific company that is open in Tally,
+      // promote it to primary sync target immediately instead of waiting behind other companies.
+      const prioritized = this.prioritizedCompany;
+      this.prioritizedCompany = null;
+      if (prioritized && openCompanyNames.length > 0) {
+        const matchedCfgForPriority = prioritized.companyId
+          ? knownList.find((c) => c.companyId === prioritized.companyId)
+          : undefined;
+        const targetNames = [
+          prioritized.companyName,
+          matchedCfgForPriority?.tallyName,
+          matchedCfgForPriority?.companyName,
+        ].filter(Boolean) as string[];
+        const matchedOpen = openCompanies.find((oc) =>
+          targetNames.some((tn) => {
+            const oNorm = normalizeTallyCompanyName(oc.name);
+            const tNorm = normalizeTallyCompanyName(tn);
+            return oNorm && tNorm && (oNorm === tNorm || oNorm.includes(tNorm) || tNorm.includes(oNorm));
+          })
+        );
+        if (matchedOpen?.name) {
+          company = matchedOpen;
+        }
+      }
+
       const targetCompany = company?.name;
       const activePort = this.client.getActivePort();
 
       // Always map the active Tally company to the paired companyId (or a previously synced entry for this Tally company)
-      const knownList: CompanySyncConfig[] = Array.isArray(currentState.companies) ? [...currentState.companies] : [];
       const matchedConfig = this.findCompanyConfigByName(targetCompany, knownList);
       const isPairedNameMatching =
         !currentState.companyName ||
@@ -522,6 +550,7 @@ export class SyncEngine {
           knownList.push(updatedEntry);
         }
       }
+      this.onSyncComplete?.(payload);
 
       // 8. Multi-company secondary sync loop:
       const additionalTargets: Array<{ companyId?: string; tallyName: string; lastAlterId: number }> = [];
@@ -564,24 +593,22 @@ export class SyncEngine {
               extra.lastAlterId || 0,
               matchedCfg?.activeVoucherMasterIds || []
             );
+            const extraPayload: TallySyncPayload = {
+              company: extraInfo,
+              ledgers: extraSnap.ledgers,
+              bills: extraSnap.bills,
+              stockItems: extraSnap.stockItems,
+              challans: extraSnap.challans,
+              vouchers: extraSnap.vouchers,
+              groups: extraSnap.groups,
+              deletedVoucherMasterIds: extraSnap.deletedVoucherMasterIds,
+              maxAlterId: extraSnap.maxAlterId,
+              syncedAt: nowIso,
+              durationMs: Date.now() - startTime,
+            };
             let resolvedExtraId = extra.companyId;
             if (this.cloudUrl) {
-              const cloudId = await this.pushToCloud(
-                {
-                  company: extraInfo,
-                  ledgers: extraSnap.ledgers,
-                  bills: extraSnap.bills,
-                  stockItems: extraSnap.stockItems,
-                  challans: extraSnap.challans,
-                  vouchers: extraSnap.vouchers,
-                  groups: extraSnap.groups,
-                  deletedVoucherMasterIds: extraSnap.deletedVoucherMasterIds,
-                  maxAlterId: extraSnap.maxAlterId,
-                  syncedAt: nowIso,
-                  durationMs: Date.now() - startTime,
-                },
-                extra.companyId
-              );
+              const cloudId = await this.pushToCloud(extraPayload, extra.companyId);
               if (cloudId) resolvedExtraId = cloudId;
               // If newly mapped by cloud, pull its outbox too
               if (!extra.companyId && resolvedExtraId) {
@@ -603,13 +630,21 @@ export class SyncEngine {
               if (idx >= 0) knownList[idx] = entry;
               else knownList.push(entry);
             }
+            this.onSyncComplete?.(extraPayload);
           }
-        } catch {
-          // Sister company might not be open in Tally right now; continue gracefully
+        } catch (extraErr: any) {
+          console.warn(`[SyncEngine] Secondary company "${extra.tallyName}" sync notice: ${extraErr?.message || extraErr}`);
         }
       }
 
-      // 9. Update local state after successful cloud push
+      // 9. Update local state after successful cloud push (merging any server-discovered companies added during pushToCloud)
+      const latestCompanies = Array.isArray(this.store.get().companies) ? this.store.get().companies! : [];
+      for (const lc of latestCompanies) {
+        if (!lc?.companyId) continue;
+        if (!knownList.some((k) => k.companyId === lc.companyId)) {
+          knownList.push(lc);
+        }
+      }
       const newAlterId = this.pendingAlterIdReset ? 0 : snap.maxAlterId;
       this.pendingAlterIdReset = false;
       this.store.update({
@@ -623,7 +658,6 @@ export class SyncEngine {
         activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : currentState.activeVoucherMasterIds,
       });
 
-      this.onSyncComplete?.(payload);
       return payload;
     } catch (err: any) {
       this.store.update({ status: 'offline' });
@@ -717,12 +751,37 @@ export class SyncEngine {
   /**
    * Handle remote commands delivered from SaaS cloud (e.g. RESET_ALTER_ID, SYNC_NOW, FORCE_OTA_UPDATE, RESTART_AGENT, SET_CONFIG, EXEC_TALLY_XML).
    */
-  public handleCloudCommands(commands: Array<{ type: string; companyId?: string; [key: string]: any }>): void {
+  public handleCloudCommands(commands: Array<{ type: string; companyId?: string; companyName?: string; fullPull?: boolean; [key: string]: any }>): void {
     for (const cmd of commands) {
       if (cmd.type === 'SYNC_NOW') {
-        const targetDesc = cmd.companyId ? `company ${cmd.companyId}` : 'all companies';
-        console.log(`[SyncEngine] [REMOTE COMMAND] Received SYNC_NOW for ${targetDesc}. Running immediate outbox sync...`);
-        void this.triggerFastOutboxSync();
+        const targetDesc = cmd.companyName || cmd.companyId ? `company ${cmd.companyName || cmd.companyId}` : 'all companies';
+        console.log(`[SyncEngine] [REMOTE COMMAND] Received SYNC_NOW for ${targetDesc}.${cmd.fullPull ? ' Prioritizing full company sync...' : ' Running immediate outbox sync...'}`);
+        if (cmd.companyId || cmd.companyName) {
+          this.prioritizedCompany = { companyId: cmd.companyId, companyName: cmd.companyName };
+        }
+        if (cmd.fullPull && this.isRunning) {
+          this.pendingFullSync = true;
+          if (!this.activeSyncPromise) {
+            if (this.pollTimer) {
+              clearTimeout(this.pollTimer);
+              this.pollTimer = null;
+            }
+            const p = this.runSyncOnce()
+              .catch(() => {})
+              .finally(() => {
+                this.activeSyncPromise = null;
+                if (this.isRunning && !this.pollTimer) {
+                  this.pollTimer = setTimeout(() => {
+                    this.pollTimer = null;
+                    this.triggerPollNow();
+                  }, this.pollIntervalMs);
+                }
+              });
+            this.activeSyncPromise = p;
+          }
+        } else {
+          void this.triggerFastOutboxSync();
+        }
       } else if (cmd.type === 'RESET_ALTER_ID') {
         const targetDesc = cmd.companyId ? `company ${cmd.companyId}` : 'all companies';
         console.log(`[SyncEngine] [REMOTE COMMAND] Received ${cmd.type} for ${targetDesc}. Resetting lastAlterId to 0.`);
@@ -1336,14 +1395,17 @@ export class SyncEngine {
     return await this.client.postVoucher(xml);
   }
 
-  public startPolling(): void {
-    if (this.isRunning) return;
-    this.isRunning = true;
-
+  private triggerPollNow(): void {
+    if (!this.isRunning || this.activeSyncPromise) return;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
     const poll = async () => {
       if (this.outboxSyncPromise) {
         try { await this.outboxSyncPromise; } catch {}
       }
+      this.pendingFullSync = false;
       try {
         const p = this.runSyncOnce();
         this.activeSyncPromise = p;
@@ -1355,11 +1417,18 @@ export class SyncEngine {
       }
 
       if (this.isRunning) {
-        this.pollTimer = setTimeout(poll, this.pollIntervalMs);
+        const nextDelay = this.pendingFullSync ? 500 : this.pollIntervalMs;
+        this.pollTimer = setTimeout(poll, nextDelay);
       }
     };
+    void poll();
+  }
 
-    // Fast lightweight outbox/heartbeat loop (every 5s) so newly queued challans sync immediately
+  public startPolling(): void {
+    if (this.isRunning) return;
+    this.isRunning = true;
+
+    // Fast lightweight outbox/heartbeat loop (every 5s) so newly queued challans & company switches sync immediately
     const fastOutboxPoll = async () => {
       if (!this.isRunning) return;
       if (!this.activeSyncPromise && !this.outboxSyncPromise && this.cloudUrl) {
@@ -1397,7 +1466,7 @@ export class SyncEngine {
     };
 
     // Run first sync immediately, and start fast outbox watcher
-    poll();
+    this.triggerPollNow();
     this.outboxTimer = setTimeout(fastOutboxPoll, this.outboxPollIntervalMs);
   }
 

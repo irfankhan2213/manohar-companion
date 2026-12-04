@@ -79,7 +79,11 @@ export const httpApiClient: ApiClient = {
         '/agent/pairing-code',
         { method: 'POST', body: JSON.stringify({ companyId }) }
       ),
-    triggerSync: () => fetchJSON<{ success: boolean; syncedAt: string; ledgersCount: number; vouchersCount: number }>('/agent/sync', { method: 'POST' }),
+    triggerSync: (companyId?: string) =>
+      fetchJSON<{ success: boolean; queued?: boolean; companyId?: string; syncedAt: string; ledgersCount: number; vouchersCount: number }>(
+        '/agent/trigger-sync',
+        { method: 'POST', body: JSON.stringify({ companyId }) }
+      ),
     resetAlterId: (companyId?: string) =>
       fetchJSON<{ success: boolean; message: string; companyId?: string }>('/agent/reset-alter-id', {
         method: 'POST',

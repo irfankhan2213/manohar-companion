@@ -2064,6 +2064,59 @@ export function createApp(dbPath?: string): express.Express {
     res.json({ success: true, queued: commands.length, command });
   });
 
+  app.post('/api/agent/trigger-sync', (req, res) => {
+    const user = getRequestUser(req);
+    const reqCompanyId = req.body?.companyId as string | undefined;
+    if (reqCompanyId && reqCompanyId !== 'all' && !canAccessCompany(user, reqCompanyId)) {
+      return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    }
+    const now = new Date().toISOString();
+    const resolvedTenantId = user?.role !== 'dev' ? user?.tenantId : undefined;
+    const targetComp =
+      reqCompanyId && reqCompanyId !== 'all'
+        ? resolveCompanyForAgent(reqCompanyId, undefined, resolvedTenantId, false)
+        : resolveCompanyForAgent(undefined, undefined, resolvedTenantId, false);
+
+    if (targetComp && user && !canAccessCompany(user, targetComp.id)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-tenant access denied' });
+    }
+
+    const effectiveTenantId = targetComp?.tenantId || user?.tenantId;
+    const syncCmd: Record<string, any> = {
+      type: 'SYNC_NOW',
+      fullPull: true,
+      at: now,
+    };
+    if (reqCompanyId !== 'all' && targetComp?.id) {
+      syncCmd.companyId = targetComp.id;
+      syncCmd.companyName = targetComp.tallyName || targetComp.name;
+    }
+
+    if (effectiveTenantId) {
+      queueAgentCommand(effectiveTenantId, syncCmd);
+    }
+    if (targetComp?.id) {
+      queueAgentCommand(targetComp.id, syncCmd);
+    }
+
+    const ledgersCount = targetComp?.id
+      ? (db.prepare('SELECT count(*) as cnt FROM parties WHERE companyId = ?').get(targetComp.id) as any).cnt
+      : 0;
+    const vouchersCount = targetComp?.id
+      ? (db.prepare('SELECT count(*) as cnt FROM tally_vouchers WHERE companyId = ?').get(targetComp.id) as any).cnt
+      : 0;
+
+    res.json({
+      success: true,
+      queued: true,
+      companyId: targetComp?.id,
+      companyName: targetComp?.name,
+      syncedAt: targetComp?.lastSyncedAt || now,
+      ledgersCount,
+      vouchersCount,
+    });
+  });
+
   app.post('/api/agent/sync', (req, res) => {
     const user = getRequestUser(req);
     const agentAuth = resolveAgentAuth(req, user);

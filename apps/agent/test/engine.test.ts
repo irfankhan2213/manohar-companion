@@ -629,4 +629,66 @@ describe('Sync Engine', () => {
       if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
     }
   });
+
+  it('prioritizes open company requested via SYNC_NOW and invokes onSyncComplete for secondary open companies', async () => {
+    const store = new StateStore(testStatePath);
+    store.update({
+      companyId: 'c-1793000752410',
+      companyName: '1234 (M T M)',
+      companies: [
+        { companyId: 'c-1793000752410', companyName: '1234 (M T M)', tallyName: '1234 (M T M)', lastAlterId: 10 },
+        { companyId: 'c-chinese-parts-m-t-m-2226', companyName: 'Chinese  Parts(M T M)', tallyName: 'Chinese  Parts(M T M)', lastAlterId: 5 },
+      ],
+    });
+
+    const client = new TallyClient({ mock: true });
+    client.getOpenCompanies = async () => [
+      { name: '1234 (M T M)', financialYearFrom: '2026-04-01', booksFrom: '2026-04-01' },
+      { name: 'Chinese  Parts(M T M)', financialYearFrom: '2026-04-01', booksFrom: '2026-04-01' },
+    ];
+    client.getCompanyInfo = async (name?: string) => ({
+      name: name || '1234 (M T M)',
+      financialYearFrom: '2026-04-01',
+      booksFrom: '2026-04-01',
+    });
+
+    const originalFetch = globalThis.fetch;
+    const pushedOrder: string[] = [];
+    globalThis.fetch = async (url: any, init?: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/sync/push')) {
+        const body = JSON.parse(init.body);
+        pushedOrder.push(body.companyName);
+        return new Response(JSON.stringify({ success: true, companyId: body.companyId }), { status: 200 });
+      }
+      if (urlStr.includes('/api/sync/pull')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true, commands: [] }), { status: 200 });
+    };
+
+    const completedCos: string[] = [];
+    try {
+      const engine = new SyncEngine({
+        client,
+        store,
+        cloudUrl: 'https://test-cloud.example.com',
+        companyId: 'c-1793000752410',
+        onSyncComplete: (p) => completedCos.push(p.company.name),
+      });
+      engine.handleCloudCommands([
+        { type: 'SYNC_NOW', companyId: 'c-chinese-parts-m-t-m-2226', companyName: 'Chinese  Parts(M T M)', fullPull: true },
+      ]);
+      await engine.runSyncOnce();
+
+      expect(pushedOrder[0]).toBe('Chinese  Parts(M T M)');
+      expect(pushedOrder).toContain('1234 (M T M)');
+      expect(completedCos).toEqual(['Chinese  Parts(M T M)', '1234 (M T M)']);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+      const bakPath = `${testStatePath}.bak`;
+      if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+    }
+  });
 });
