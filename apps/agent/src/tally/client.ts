@@ -317,11 +317,15 @@ export class TallyClient {
           return this.postXml(xmlPayload, false);
         }
         const errName = String(err?.name || '');
-        const errMsg = String(err?.message || '');
-        const isTimeout = errName === 'AbortError' || errMsg.toLowerCase().includes('aborted');
-        // Never scan/retry when Tally already connected & timed out or returned HTTP error —
+        const errMsg = String(err?.message || '').toLowerCase();
+        const isTimeoutOrTerminated =
+          errName === 'AbortError' ||
+          errMsg.includes('aborted') ||
+          errMsg.includes('terminated') ||
+          errMsg.includes('econnreset');
+        // Never scan/retry when Tally already connected & timed out, reset socket, or returned HTTP error —
         // re-firing immediately while Tally's TDL engine is busy triggers Memory Access Violation.
-        if (allowPortScan && !connectedAndResponded && !isTimeout) {
+        if (allowPortScan && !connectedAndResponded && !isTimeoutOrTerminated) {
           const discovered = await this.discoverActivePort();
           if (discovered) {
             await new Promise((r) => setTimeout(r, 300));
@@ -507,9 +511,12 @@ export class TallyClient {
         } catch (err: any) {
           const msg = String(err?.message || err);
           console.warn(`[TallyClient] Notice fetching vouchers for type ${vType}${win.fromDate ? ` (${win.fromDate}-${win.toDate})` : ''}: ${msg}`);
-          // Stop hammering unreachable Tally port across remaining date windows / voucher types
+          // Stop hammering Tally across remaining date windows on unreachable port or closed socket
           if (msg.includes('Cannot reach Tally') && msg.includes('fetch failed')) {
             return { vouchers: allVouchers, maxAlterId: maxAlter };
+          }
+          if (msg.toLowerCase().includes('terminated') || msg.toLowerCase().includes('econnreset')) {
+            break;
           }
         }
       }

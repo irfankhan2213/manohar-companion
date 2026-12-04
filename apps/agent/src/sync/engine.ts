@@ -250,25 +250,79 @@ export class SyncEngine {
 
     let allVchRes: { vouchers: TallySyncVoucher[]; maxAlterId: number } = { vouchers: [], maxAlterId: 0 };
     let vouchersFailed = false;
-    try {
-      // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
-      // chunk by voucher type AND month so TallyPrime never overflows its TDL heap (MAV).
-      allVchRes =
-        lastAlterId > 0
-          ? await this.client.getAllVouchers(lastAlterId, queryTarget)
-          : await this.client.getAllVouchersChunked(lastAlterId, queryTarget, undefined, getIndianFYMonthChunks());
-    } catch (allVchErr: any) {
-      if (lastAlterId > 0) {
-        console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
-        try {
-          allVchRes = await this.client.getAllVouchersChunked(lastAlterId, queryTarget, undefined, getIndianFYMonthChunks());
-        } catch (chunkErr: any) {
-          vouchersFailed = true;
-          console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
+
+    // On live Tally, use VoucherManifestCollection to discover which voucher types & months actually exist / changed.
+    // This eliminates wasted queries against empty types (e.g. Journal/Contra returning 'terminated') and makes idle polls ~1-2s.
+    const manifestRelevant =
+      !this.client.isMockMode() && Array.isArray(manifestResult) && manifestResult.length > 0
+        ? (lastAlterId > 0
+            ? manifestResult.filter((m) => (m.alterId || 0) > lastAlterId)
+            : manifestResult)
+        : null;
+
+    if (manifestRelevant !== null && manifestRelevant.length === 0) {
+      // Zero vouchers altered since lastAlterId — skip heavy AllVouchersCollection export completely
+      allVchRes = { vouchers: [], maxAlterId: lastAlterId };
+    } else {
+      const typesFromManifest = manifestRelevant
+        ? Array.from(new Set(manifestRelevant.map((m) => String(m.voucherTypeName || '').trim()).filter(Boolean)))
+        : [];
+      const monthKeysFromManifest = manifestRelevant
+        ? Array.from(
+            new Set(
+              manifestRelevant
+                .map((m) => String(m.date || '').replace(/[^0-9]/g, '').slice(0, 6))
+                .filter((ym) => ym.length === 6)
+            )
+          ).sort()
+        : [];
+      const manifestMonthChunks =
+        monthKeysFromManifest.length > 0
+          ? monthKeysFromManifest.map((ym) => {
+              const y = parseInt(ym.slice(0, 4), 10);
+              const m = parseInt(ym.slice(4, 6), 10);
+              const lastDay = new Date(y, m, 0).getDate();
+              return {
+                fromDate: `${ym}01`,
+                toDate: `${ym}${String(lastDay).padStart(2, '0')}`,
+              };
+            })
+          : getIndianFYMonthChunks();
+
+      try {
+        if (lastAlterId > 0) {
+          allVchRes =
+            typesFromManifest.length > 0
+              ? await this.client.getAllVouchersChunked(lastAlterId, queryTarget, typesFromManifest)
+              : await this.client.getAllVouchers(lastAlterId, queryTarget);
+        } else {
+          // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
+          // chunk strictly by active manifest types AND non-empty months so TallyPrime never overflows its heap.
+          allVchRes = await this.client.getAllVouchersChunked(
+            lastAlterId,
+            queryTarget,
+            typesFromManifest.length > 0 ? typesFromManifest : undefined,
+            manifestMonthChunks
+          );
         }
-      } else {
-        vouchersFailed = true;
-        console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${allVchErr?.message || allVchErr}`);
+      } catch (allVchErr: any) {
+        if (lastAlterId > 0) {
+          console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
+          try {
+            allVchRes = await this.client.getAllVouchersChunked(
+              lastAlterId,
+              queryTarget,
+              typesFromManifest.length > 0 ? typesFromManifest : undefined,
+              manifestMonthChunks
+            );
+          } catch (chunkErr: any) {
+            vouchersFailed = true;
+            console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
+          }
+        } else {
+          vouchersFailed = true;
+          console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${allVchErr?.message || allVchErr}`);
+        }
       }
     }
 

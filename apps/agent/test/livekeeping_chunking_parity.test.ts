@@ -168,6 +168,24 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
       await expect(client.getLedgers(0, 'Manohar Traders')).rejects.toThrow(/status 500/);
       // Must NOT scan candidate ports or double-tap Tally after HTTP 500
       expect(fetchCalls).toBe(1);
+
+      // Must NOT scan candidate ports or retry 9 months when Tally closes socket with 'terminated'
+      fetchCalls = 0;
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        throw new TypeError('terminated');
+      }) as any;
+      const chunkRes = await client.getAllVouchersChunked(
+        0,
+        '1234 (M T M)',
+        ['Journal'],
+        [
+          { fromDate: '20260401', toDate: '20260430' },
+          { fromDate: '20260501', toDate: '20260531' },
+        ]
+      );
+      expect(chunkRes.vouchers).toEqual([]);
+      expect(fetchCalls).toBe(1);
     } finally {
       globalThis.fetch = origFetch;
     }
