@@ -684,6 +684,27 @@ describe('Sync Engine', () => {
       expect(pushedOrder[0]).toBe('Chinese  Parts(M T M)');
       expect(pushedOrder).toContain('1234 (M T M)');
       expect(completedCos).toEqual(['Chinese  Parts(M T M)', '1234 (M T M)']);
+
+      // Subsequent poll keeps preferred company prioritized until Tally active company changes
+      pushedOrder.length = 0;
+      await engine.runSyncOnce();
+      expect(pushedOrder[0]).toBe('Chinese  Parts(M T M)');
+
+      // When user switches active company directly inside Tally, engine follows Tally
+      client.getCompanyInfo = async (name?: string) => ({
+        name: name || 'Chinese  Parts(M T M)',
+        financialYearFrom: '2026-04-01',
+        booksFrom: '2026-04-01',
+      });
+      await engine.runSyncOnce();
+      pushedOrder.length = 0;
+      client.getCompanyInfo = async (name?: string) => ({
+        name: name || '1234 (M T M)',
+        financialYearFrom: '2026-04-01',
+        booksFrom: '2026-04-01',
+      });
+      await engine.runSyncOnce();
+      expect(pushedOrder[0]).toBe('1234 (M T M)');
     } finally {
       globalThis.fetch = originalFetch;
       if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);

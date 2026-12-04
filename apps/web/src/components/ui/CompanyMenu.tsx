@@ -12,9 +12,7 @@ export const CompanyMenu: React.FC = () => {
 
   const handleSelectCompany = (id: string) => {
     setCompanyId(id);
-    if (id !== 'all') {
-      void api.agent?.triggerSync?.(id).catch(() => {});
-    }
+    void api.agent?.triggerSync?.(id !== 'all' ? id : undefined).catch(() => {});
     void queryClient.invalidateQueries();
   };
 

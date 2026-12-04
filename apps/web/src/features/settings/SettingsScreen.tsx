@@ -1116,7 +1116,11 @@ export const SettingsScreen: React.FC = () => {
             <select
               aria-label={t('settings.activeCompany', 'Active Company')}
               value={currentCompanyId}
-              onChange={(e) => setCompanyId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setCompanyId(nextId);
+                void api.agent?.triggerSync?.(nextId !== 'all' ? nextId : undefined).catch(() => {});
+              }}
               className="bg-fill/60 border border-separator/40 rounded-lg px-2.5 py-1.5 text-footnote font-semibold text-label focus:outline-none cursor-pointer max-w-[180px] truncate"
             >
               {(!currentUser || currentUser.companyIds === 'all' || companies.length > 1) && (

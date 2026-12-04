@@ -1551,4 +1551,26 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(agentRes.status).toBe(200);
     expect(agentRes.body.commands.some((c: any) => c.type === 'SYNC_NOW' && c.companyId === 'c1' && c.fullPull === true)).toBe(true);
   });
+
+  it('returns FORCE_OTA_UPDATE on POST /api/agent/sync when agent reports a stale bundleSha256', async () => {
+    const verRes = await request(app)
+      .get('/api/agent/version')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(verRes.status).toBe(200);
+    const liveSha = verRes.body?.sha256;
+
+    const agentRes = await request(app)
+      .post('/api/agent/sync')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        tallyStatus: 'online',
+        bundleSha256: 'stale-sha-000',
+      });
+    expect(agentRes.status).toBe(200);
+    if (liveSha) {
+      expect(agentRes.body.commands.some((c: any) => c.type === 'FORCE_OTA_UPDATE')).toBe(true);
+    }
+  });
 });

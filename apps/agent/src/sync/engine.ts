@@ -83,6 +83,9 @@ export class SyncEngine {
   private syncCount: number = 0;
   private pendingAlterIdReset: boolean = false;
   private prioritizedCompany: { companyId?: string; companyName?: string } | null = null;
+  private preferredCompany: { companyId?: string; companyName?: string } | null = null;
+  private lastTallyActiveCompanyName: string | null = null;
+  private heartbeatInFlight: boolean = false;
   private pendingFullSync: boolean = false;
   private knownCreditors: Set<string> = new Set();
   private companyLedgersCache: Map<string, TallyLedger[]> = new Map();
@@ -424,7 +427,20 @@ export class SyncEngine {
 
       // If the Web/Mobile app switched company and sent SYNC_NOW for a specific company that is open in Tally,
       // promote it to primary sync target immediately instead of waiting behind other companies.
-      const prioritized = this.prioritizedCompany;
+      if (
+        this.lastTallyActiveCompanyName &&
+        company?.name &&
+        normalizeTallyCompanyName(company.name) !== normalizeTallyCompanyName(this.lastTallyActiveCompanyName) &&
+        !this.prioritizedCompany
+      ) {
+        // Active company was switched directly inside TallyPrime — follow Tally's active company
+        this.preferredCompany = null;
+      }
+      if (company?.name) {
+        this.lastTallyActiveCompanyName = company.name;
+      }
+
+      const prioritized = this.prioritizedCompany || this.preferredCompany;
       this.prioritizedCompany = null;
       if (prioritized && openCompanyNames.length > 0) {
         const matchedCfgForPriority = prioritized.companyId
@@ -444,6 +460,9 @@ export class SyncEngine {
         );
         if (matchedOpen?.name) {
           company = matchedOpen;
+        } else {
+          // Preferred company is no longer open in Tally — drop sticky preference
+          this.preferredCompany = null;
         }
       }
 
@@ -672,7 +691,8 @@ export class SyncEngine {
   }
 
   public async sendCloudHeartbeat(tallyOk: boolean, tallyError?: string): Promise<void> {
-    if (!this.cloudUrl) return;
+    if (!this.cloudUrl || this.heartbeatInFlight) return;
+    this.heartbeatInFlight = true;
     const state = this.store.get();
     const companyId = this.companyId || state.companyId;
     const companyName = state.companyName;
@@ -691,6 +711,7 @@ export class SyncEngine {
           tallyError: tallyError || null,
           tallyPort: this.client.getActivePort(),
           openTallyCompanies: state.openTallyCompanies || (companyName ? [companyName] : []),
+          bundleSha256: state.bundleSha256 || undefined,
         }),
       }, 15000);
       if (res.ok) {
@@ -707,6 +728,9 @@ export class SyncEngine {
         });
       }
     } catch {}
+    finally {
+      this.heartbeatInFlight = false;
+    }
   }
 
   /**
@@ -758,6 +782,9 @@ export class SyncEngine {
         console.log(`[SyncEngine] [REMOTE COMMAND] Received SYNC_NOW for ${targetDesc}.${cmd.fullPull ? ' Prioritizing full company sync...' : ' Running immediate outbox sync...'}`);
         if (cmd.companyId || cmd.companyName) {
           this.prioritizedCompany = { companyId: cmd.companyId, companyName: cmd.companyName };
+          this.preferredCompany = { companyId: cmd.companyId, companyName: cmd.companyName };
+        } else {
+          this.preferredCompany = null;
         }
         if (cmd.fullPull && this.isRunning) {
           this.pendingFullSync = true;

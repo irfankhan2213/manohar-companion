@@ -407,6 +407,7 @@ export const HomeScreen: React.FC = () => {
               key={item.company.id}
               onClick={() => {
                 useAppStore.getState().setCompanyId(item.company.id);
+                void api.agent?.triggerSync?.(item.company.id).catch(() => {});
               }}
               title={item.company.name}
               subtitle={`Overdue: ${formatINR(item.overdueAmount)}`}

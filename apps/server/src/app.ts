@@ -2209,6 +2209,30 @@ export function createApp(dbPath?: string): express.Express {
       : (db.prepare("SELECT count(*) as cnt FROM outbox_items WHERE status = 'queued' AND kind IN ('stock_item', 'party', 'ledger', 'stock_journal', 'voucher')").get() as any);
     const pendingOutboxCount = (pendingChallanRow?.cnt || 0) + (pendingOutboxRow?.cnt || 0);
 
+    // Push immediate OTA update when running agent reports a stale bundle hash
+    const clientBundleSha = typeof req.body?.bundleSha256 === 'string' ? req.body.bundleSha256.trim() : '';
+    if (clientBundleSha && !commandsToSend.some((c: any) => c?.type === 'FORCE_OTA_UPDATE')) {
+      try {
+        const bundleCandidates = [
+          path.resolve(process.cwd(), 'apps/web/public/tally-agent-windows/tally-agent.mjs'),
+          path.resolve(process.cwd(), 'apps/agent/dist/tally-agent.mjs'),
+          path.resolve(process.cwd(), '../agent/dist/tally-agent.mjs'),
+          path.resolve(process.cwd(), 'apps/web/dist/tally-agent-windows/tally-agent.mjs'),
+        ];
+        const foundBundle = bundleCandidates.find((p) => fs.existsSync(p));
+        if (foundBundle) {
+          const serverBundleSha = crypto.createHash('sha256').update(fs.readFileSync(foundBundle)).digest('hex');
+          if (serverBundleSha && clientBundleSha !== serverBundleSha) {
+            commandsToSend.push({
+              id: `ota-auto-${serverBundleSha.slice(0, 8)}`,
+              type: 'FORCE_OTA_UPDATE',
+              issuedAt: now,
+            });
+          }
+        }
+      } catch {}
+    }
+
     res.json({
       success: true,
       syncedAt: now,
