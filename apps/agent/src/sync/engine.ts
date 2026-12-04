@@ -821,19 +821,27 @@ export class SyncEngine {
     }));
 
     // Map past Delivery Challans and Purchase Challans from Tally
-    const challans = (payload.challans || []).map((c) => ({
-      id: `ch-${companyPrefix}${slugify(c.number || Math.random().toString())}`,
-      partyId: `p-${companyPrefix}${slugify(c.partyName)}`,
-      partyName: c.partyName,
-      number: c.number,
-      date: c.date,
-      type: c.type,
-      status: c.status || 'delivered',
-      lines: c.lines || [],
-      roundOff: c.roundOff || 0,
-      notes: c.notes,
-      vehicleNo: c.vehicleNo,
-    }));
+    const challans = (payload.challans || []).map((c) => {
+      const rawUnique = String(c.masterId || c.guid || '').trim();
+      const uniqueSlug = rawUnique.replace(/[^a-zA-Z0-9_-]/g, '');
+      return {
+        id: uniqueSlug
+          ? `ch-tally-${companyPrefix}${uniqueSlug}`
+          : `ch-${companyPrefix}${slugify(c.number || Math.random().toString())}-${c.date || ''}`,
+        partyId: `p-${companyPrefix}${slugify(c.partyName)}`,
+        partyName: c.partyName,
+        number: c.number,
+        date: c.date,
+        type: c.type,
+        status: c.status || 'delivered',
+        lines: c.lines || [],
+        roundOff: c.roundOff || 0,
+        notes: c.notes,
+        vehicleNo: c.vehicleNo,
+        masterId: c.masterId,
+        guid: c.guid,
+      };
+    });
 
     const rawPayloadObj = {
       companyId,

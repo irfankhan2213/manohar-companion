@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { getDB } from './db/database.js';
+import { getDB, extractPartyLedgerEffect } from './db/database.js';
 import {
   calculateAgingSummary,
   getDaysOverdue,
@@ -633,6 +633,21 @@ export function createApp(dbPath?: string): express.Express {
     next();
   });
 
+  function isStaleTimestamp(iso?: string | null, thresholdMs: number = 3 * 60 * 1000): boolean {
+    if (!iso) return true;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return true;
+    return Date.now() - ms > thresholdMs;
+  }
+
+  function normalizeCompanyAgentStatus<T extends { agentStatus?: string | null; lastSyncedAt?: string | null }>(row: T): T {
+    if (!row) return row;
+    if (row.agentStatus === 'online' && isStaleTimestamp(row.lastSyncedAt)) {
+      return { ...row, agentStatus: 'offline' };
+    }
+    return row;
+  }
+
   // 2. Companies
   app.get('/api/companies', (req, res) => {
     const user = getRequestUser(req);
@@ -641,10 +656,10 @@ export function createApp(dbPath?: string): express.Express {
       if (user.role !== 'dev' && Array.isArray(user.companyIds)) {
         rows = rows.filter(r => user.companyIds.includes(r.id));
       }
-      return res.json(rows);
+      return res.json(rows.map(normalizeCompanyAgentStatus));
     }
-    const rows = db.prepare('SELECT * FROM companies').all();
-    res.json(rows);
+    const rows = db.prepare('SELECT * FROM companies').all() as any[];
+    res.json(rows.map(normalizeCompanyAgentStatus));
   });
 
   app.get('/api/companies/:id', (req, res) => {
@@ -654,7 +669,7 @@ export function createApp(dbPath?: string): express.Express {
     if (!canAccessCompany(user, row.id)) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant access denied' });
     }
-    res.json(row);
+    res.json(normalizeCompanyAgentStatus(row));
   });
 
   app.post('/api/companies', (req, res) => {
@@ -1293,7 +1308,8 @@ export function createApp(dbPath?: string): express.Express {
       const vList = db.prepare(
         `SELECT voucherNumber, companyId, partyId, partyName, narration, voucherType, inventoryEntries 
          FROM tally_vouchers 
-         WHERE voucherNumber IN (${placeholders})`
+         WHERE voucherNumber IN (${placeholders}) AND isCancelled = 0
+         ORDER BY CASE WHEN voucherType = 'Sales' THEN 0 ELSE 1 END`
       ).all(...billNumbers) as any[];
       const vMap = new Map<string, any>();
       for (const v of vList) {
@@ -1302,7 +1318,7 @@ export function createApp(dbPath?: string): express.Express {
         if (!vMap.has(v.voucherNumber)) vMap.set(v.voucherNumber, v);
       }
       for (const b of rows) {
-        const matched = vMap.get(`${b.companyId}_${b.billNo}`) || vMap.get(b.billNo);
+        const matched = b.companyId ? vMap.get(`${b.companyId}_${b.billNo}`) : vMap.get(b.billNo);
         if (matched) {
           try {
             b.items = typeof matched.inventoryEntries === 'string' ? JSON.parse(matched.inventoryEntries || '[]') : (matched.inventoryEntries || []);
@@ -1321,12 +1337,19 @@ export function createApp(dbPath?: string): express.Express {
     if (req.query.partyId && rows.length === 0) {
       const partyObj = db.prepare('SELECT id, name, companyId, closingBalance, creditDays FROM parties WHERE id = ?').get(req.query.partyId) as any;
       if (partyObj) {
-        const vBills = db.prepare(
-          `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, voucherType 
-           FROM tally_vouchers 
-           WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 
-           ORDER BY date DESC`
-        ).all(partyObj.id, partyObj.name) as any[];
+        const vBills = partyObj.companyId
+          ? (db.prepare(
+              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, voucherType 
+               FROM tally_vouchers 
+               WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
+               ORDER BY date DESC`
+            ).all(partyObj.companyId, partyObj.id, partyObj.name) as any[])
+          : (db.prepare(
+              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, voucherType 
+               FROM tally_vouchers 
+               WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
+               ORDER BY date DESC`
+            ).all(partyObj.id, partyObj.name) as any[]);
 
         if (vBills.length > 0) {
           const closing = partyObj.closingBalance ?? 0;
@@ -1378,76 +1401,59 @@ export function createApp(dbPath?: string): express.Express {
     if (party.companyId && !canAccessCompany(user, party.companyId)) {
       return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
     }
-    // 1. Check real Tally vouchers for this party first
-    const vRows = db.prepare(
-      `SELECT date, voucherType, voucherNumber, amount, narration, inventoryEntries, ledgerEntries 
-       FROM tally_vouchers 
-       WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 
-       ORDER BY date ASC, createdAt ASC`
-    ).all(req.params.partyId, party.name) as any[];
+    // 1. Check real Tally accounting vouchers for this party strictly within its company branch
+    const vRows = (party.companyId
+      ? db.prepare(
+          `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
+           FROM tally_vouchers 
+           WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
+           ORDER BY date ASC, createdAt ASC`
+        ).all(party.companyId, req.params.partyId, party.name)
+      : db.prepare(
+          `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
+           FROM tally_vouchers 
+           WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
+           ORDER BY date ASC, createdAt ASC`
+        ).all(req.params.partyId, party.name)) as any[];
 
     let rows: any[] = [];
     if (vRows.length > 0) {
-      rows = vRows.map((v) => {
+      for (const v of vRows) {
+        const effect = extractPartyLedgerEffect(v, party.name);
+        if (!effect) continue;
         let items: any[] = [];
         try {
           items = typeof v.inventoryEntries === 'string' ? JSON.parse(v.inventoryEntries || '[]') : (v.inventoryEntries || []);
         } catch {
           items = [];
         }
-        let ledgerEntries: any[] = [];
-        try {
-          ledgerEntries = typeof v.ledgerEntries === 'string' ? JSON.parse(v.ledgerEntries || '[]') : (v.ledgerEntries || []);
-        } catch {
-          ledgerEntries = [];
-        }
-
-        const vType = v.voucherType || 'Sales';
-        const isSales = vType === 'Sales';
-        const isCreditNote = vType === 'Credit Note';
-        const isReceipt = vType === 'Receipt';
-        const isPayment = vType === 'Payment';
-        const isDebit = isSales || isPayment;
-
-        let particularName = vType;
-        const opposing = Array.isArray(ledgerEntries)
-          ? ledgerEntries.find((le: any) =>
-              le && le.ledger &&
-              le.ledger.toLowerCase().trim() !== (party.name || '').toLowerCase().trim() &&
-              le.ledger.toLowerCase().trim() !== (v.partyName || '').toLowerCase().trim()
-            )
-          : null;
-
-        if (opposing && opposing.ledger) {
-          particularName = opposing.ledger;
-        } else if (isSales) particularName = 'Sales Account';
-        else if (isReceipt) particularName = 'Receipt';
-        else if (isCreditNote) particularName = 'Credit Note / Sales Return';
-        else if (isPayment) particularName = 'Payment Account';
-
-        return {
+        rows.push({
           date: v.date,
-          particulars: particularName,
-          voucherType: vType,
+          particulars: effect.particulars,
+          voucherType: effect.voucherType,
           voucherNo: v.voucherNumber,
-          debit: isDebit ? v.amount : 0,
-          credit: !isDebit ? v.amount : 0,
+          debit: effect.debit,
+          credit: effect.credit,
           items: items.length > 0 ? items : undefined,
           narration: v.narration || undefined,
-        };
-      });
+        });
+      }
     }
 
     if (rows.length === 0) {
       rows = db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC').all(req.params.partyId) as any[];
       if (rows.length > 0) {
-        // Enrich ledger lines with items from tally_vouchers if matching voucherNo
+        // Enrich ledger lines with items from tally_vouchers if matching voucherNo within same company
         const vNos = [...new Set(rows.map(r => r.voucherNo).filter(Boolean))];
         if (vNos.length > 0) {
           const ph = vNos.map(() => '?').join(',');
-          const matchedVchs = db.prepare(
-            `SELECT voucherNumber, narration, inventoryEntries FROM tally_vouchers WHERE voucherNumber IN (${ph})`
-          ).all(...vNos) as any[];
+          const matchedVchs = (party.companyId
+            ? db.prepare(
+                `SELECT voucherNumber, narration, inventoryEntries FROM tally_vouchers WHERE companyId = ? AND isCancelled = 0 AND voucherNumber IN (${ph})`
+              ).all(party.companyId, ...vNos)
+            : db.prepare(
+                `SELECT voucherNumber, narration, inventoryEntries FROM tally_vouchers WHERE isCancelled = 0 AND voucherNumber IN (${ph})`
+              ).all(...vNos)) as any[];
           const vchMap = new Map<string, any>();
           for (const mv of matchedVchs) {
             vchMap.set(mv.voucherNumber, mv);
@@ -1682,9 +1688,13 @@ export function createApp(dbPath?: string): express.Express {
     const agentApiKey = getOrCreateAgentKey(tenantId);
     const scopedPairingCode = (tenantId && map[`pairingCode_${tenantId}`]) || map.pairingCode;
     const scopedPairingExpiresAt = (tenantId && map[`pairingExpiresAt_${tenantId}`]) || map.pairingExpiresAt;
-    const scopedLastSeenAt = (tenantId && map[`lastSeenAt_${tenantId}`]) || map.lastSeenAt || new Date().toISOString();
-    const scopedStatus = ((tenantId && map[`status_${tenantId}`]) || map.status || 'online') as 'online' | 'offline';
-    const scopedTallyStatus = ((tenantId && map[`tallyStatus_${tenantId}`]) || map.tallyStatus || scopedStatus) as 'online' | 'offline';
+    const rawLastSeenAt = (tenantId && map[`lastSeenAt_${tenantId}`]) || map.lastSeenAt || null;
+    const scopedLastSeenAt = rawLastSeenAt || new Date().toISOString();
+    const rawStatus = ((tenantId && map[`status_${tenantId}`]) || map.status || 'offline') as 'online' | 'offline';
+    const rawTallyStatus = ((tenantId && map[`tallyStatus_${tenantId}`]) || map.tallyStatus || rawStatus) as 'online' | 'offline';
+    const agentOnline = rawStatus === 'online' && !isStaleTimestamp(rawLastSeenAt);
+    const scopedStatus = (agentOnline ? 'online' : 'offline') as 'online' | 'offline';
+    const scopedTallyStatus = (agentOnline && rawTallyStatus === 'online' ? 'online' : 'offline') as 'online' | 'offline';
     const scopedTallyError = (tenantId && map[`tallyError_${tenantId}`]) ?? map.tallyError ?? undefined;
     const scopedTallyPortRaw = (tenantId && map[`tallyPort_${tenantId}`]) || map.tallyPort;
     const scopedTallyPort = scopedTallyPortRaw ? parseInt(scopedTallyPortRaw, 10) || 25853 : 25853;
@@ -5979,9 +5989,21 @@ export function createApp(dbPath?: string): express.Express {
             mappedPartyId = matchedParty.id;
           }
         }
-        const existingByBillNo = b.billNo
-          ? (db.prepare('SELECT id, companyId, partyId FROM bills WHERE companyId = ? AND billNo = ? AND partyId = ? LIMIT 1').get(resolvedCompanyId, String(b.billNo).trim(), mappedPartyId) as any)
-          : null;
+        const billNoTrimmed = b.billNo ? String(b.billNo).trim() : '';
+        const matchingBills = billNoTrimmed
+          ? (db.prepare(`
+              SELECT id, companyId, partyId FROM bills
+              WHERE companyId = ? AND partyId = ? AND LOWER(TRIM(billNo)) = LOWER(?)
+              ORDER BY CASE WHEN id = ? THEN 0 WHEN id NOT LIKE '%-p-c-%' AND id NOT LIKE '%\\_b-%' ESCAPE '\\' THEN 1 ELSE 2 END, rowid ASC
+            `).all(resolvedCompanyId, mappedPartyId, billNoTrimmed, b.id) as any[])
+          : [];
+        const existingByBillNo = matchingBills[0] || null;
+        if (matchingBills.length > 1) {
+          const delDupBill = db.prepare('DELETE FROM bills WHERE id = ?');
+          for (let di = 1; di < matchingBills.length; di++) {
+            delDupBill.run(matchingBills[di].id);
+          }
+        }
         const existingBill = existingByBillNo || (db.prepare('SELECT companyId, partyId FROM bills WHERE id = ?').get(b.id) as any);
         const safeBillId = existingByBillNo
           ? existingByBillNo.id
@@ -6216,14 +6238,29 @@ export function createApp(dbPath?: string): express.Express {
         }
 
         const numSlug = String(ch.number || Math.random().toString()).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'num';
-        const safeChallanId = ch.id || `ch-${resolvedCompanyId}-${numSlug}`;
+        const chRawUnique = String((ch as any).masterId || (ch as any).guid || '').trim();
+        const chUniqueSlug = chRawUnique.replace(/[^a-zA-Z0-9_-]/g, '');
+        const chDate = ch.date || now.slice(0, 10);
+        const chType = ch.type || 'sales';
+        const tallyMirrorType = chType === 'purchase' ? 'purchase' : 'delivery';
+        const existingChallanMatch = !chUniqueSlug && ch.number
+          ? (db.prepare(`
+              SELECT id FROM challans
+              WHERE companyId = ? AND number = ? AND date = ? AND type IN (?, ?)
+              ORDER BY CASE WHEN id LIKE 'ch-tally-%' THEN 0 ELSE 1 END, rowid ASC
+              LIMIT 1
+            `).get(resolvedCompanyId, ch.number, chDate, chType, tallyMirrorType) as any)
+          : null;
+        const safeChallanId = chUniqueSlug
+          ? `ch-tally-${resolvedCompanyId}-${chUniqueSlug}`
+          : existingChallanMatch?.id || ch.id || `ch-${resolvedCompanyId}-${numSlug}`;
         const linesJson = typeof ch.lines === 'string' ? ch.lines : JSON.stringify(ch.lines || []);
         stmt.run(
           safeChallanId,
           resolvedCompanyId,
-          ch.type || 'sales',
+          chUniqueSlug ? tallyMirrorType : chType,
           ch.number || '',
-          ch.date || now.slice(0, 10),
+          chDate,
           partyId || null,
           ch.godownId || null,
           linesJson,
@@ -6267,11 +6304,15 @@ export function createApp(dbPath?: string): express.Express {
 
       for (const v of vouchers) {
         let partyId: string | null = null;
+        let resolvedPartyName: string | null = v.partyName || null;
         if (v.partyName) {
           const matchedParty = db
-            .prepare('SELECT id FROM parties WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1')
+            .prepare('SELECT id, name FROM parties WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1')
             .get(resolvedCompanyId, String(v.partyName).trim()) as any;
-          if (matchedParty) partyId = matchedParty.id;
+          if (matchedParty) {
+            partyId = matchedParty.id;
+            resolvedPartyName = matchedParty.name;
+          }
         }
 
         const vId = v.id || `vch-${resolvedCompanyId}-${v.voucherType}-${v.voucherNumber}-${v.date}`;
@@ -6295,21 +6336,23 @@ export function createApp(dbPath?: string): express.Express {
         );
         vouchersUpdated++;
 
-        if (partyId && Array.isArray(v.ledgerEntries)) {
-          for (let li = 0; li < v.ledgerEntries.length; li++) {
-            const entry = v.ledgerEntries[li];
-            const isDebit = entry.isDebit ?? (entry.amount > 0);
-            const lineId = `ll-${vId}-${li}`;
+        // Purge any previous (possibly split or contra) ledger_lines for this voucher using wildcard-safe prefix match
+        const llPrefix = `ll-${vId}-`;
+        db.prepare('DELETE FROM ledger_lines WHERE companyId = ? AND SUBSTR(id, 1, ?) = ?').run(resolvedCompanyId, llPrefix.length, llPrefix);
+
+        if (partyId) {
+          const effect = extractPartyLedgerEffect(v, resolvedPartyName);
+          if (effect) {
             ledgerLineStmt.run(
-              lineId,
+              `ll-${vId}-0`,
               resolvedCompanyId,
               partyId,
               v.date || now.split('T')[0],
-              entry.ledger || v.narration || v.voucherType,
-              v.voucherType,
+              effect.particulars,
+              effect.voucherType,
               v.voucherNumber,
-              isDebit ? Math.abs(entry.amount) : 0,
-              !isDebit ? Math.abs(entry.amount) : 0
+              effect.debit,
+              effect.credit
             );
           }
         }
@@ -6324,18 +6367,19 @@ export function createApp(dbPath?: string): express.Express {
         }
 
         // Mirror Delivery Note and Receipt Note vouchers into challans table
-        if (v.voucherType === 'Delivery Note' || v.voucherType === 'Receipt Note') {
+        if ((v.voucherType === 'Delivery Note' || v.voucherType === 'Receipt Note') && !v.isCancelled && !v.isOptional) {
           const isDelivery = v.voucherType === 'Delivery Note';
           const chType = isDelivery ? 'delivery' : 'purchase';
           const matchChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
           const numSlug = String(v.voucherNumber || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'vch';
           const rawUniqueKey = String(v.masterId || v.id || v.guid || '').trim();
           const uniqueSlug = rawUniqueKey.replace(/[^a-zA-Z0-9_-]/g, '');
+          const legacyDateChId = `ch-tally-${resolvedCompanyId}-${numSlug}-${v.date || ''}`;
           const safeChId =
             matchChallanId ||
             (uniqueSlug
               ? `ch-tally-${resolvedCompanyId}-${uniqueSlug}`
-              : `ch-tally-${resolvedCompanyId}-${numSlug}-${v.date || ''}`);
+              : legacyDateChId);
 
           let rawInv: any[] = [];
           try {
@@ -6393,6 +6437,21 @@ export function createApp(dbPath?: string): express.Express {
               JSON.stringify(parsedLines),
               v.narration || null
             );
+            // Upgrade & remove legacy date-slugged / number-slugged Tally challan rows so upgrading to masterId never duplicates
+            if (uniqueSlug) {
+              const legacyIds = [
+                legacyDateChId,
+                `ch-${resolvedCompanyId}-${numSlug}`,
+              ].filter((lid) => lid !== safeChId);
+              for (const lid of legacyIds) {
+                const legacyRow = db.prepare("SELECT id FROM challans WHERE id = ? AND createdBy = 'tally_sync'").get(lid) as any;
+                if (legacyRow) {
+                  db.prepare('UPDATE tasks SET challanId = ? WHERE challanId = ?').run(safeChId, lid);
+                  db.prepare('UPDATE notifications SET challanId = ? WHERE challanId = ?').run(safeChId, lid);
+                  db.prepare('DELETE FROM challans WHERE id = ?').run(lid);
+                }
+              }
+            }
             if (matchChallanId) {
               db.prepare("UPDATE outbox_items SET status = 'synced' WHERE refId = ?").run(matchChallanId);
             }
@@ -6408,6 +6467,13 @@ export function createApp(dbPath?: string): express.Express {
         .filter(Boolean);
       if (deletedIds.length > 0) {
         const placeholders = deletedIds.map(() => '?').join(',');
+        const victimVouchers = db.prepare(
+          `SELECT id FROM tally_vouchers WHERE companyId = ? AND (id IN (${placeholders}) OR masterId IN (${placeholders}) OR voucherNumber IN (${placeholders}))`
+        ).all(resolvedCompanyId, ...deletedIds, ...deletedIds, ...deletedIds) as Array<{ id: string }>;
+        for (const vv of victimVouchers) {
+          const pfx = `ll-${vv.id}-`;
+          db.prepare('DELETE FROM ledger_lines WHERE companyId = ? AND SUBSTR(id, 1, ?) = ?').run(resolvedCompanyId, pfx.length, pfx);
+        }
         db.prepare(
           `DELETE FROM challans WHERE companyId = ? AND (id IN (${placeholders}) OR number IN (${placeholders}))`
         ).run(resolvedCompanyId, ...deletedIds, ...deletedIds);

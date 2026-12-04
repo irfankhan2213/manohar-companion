@@ -51,6 +51,101 @@ function hashDefaultPin(pin: string): string {
   return `scrypt:${salt}:${derivedKey.toString('hex')}`;
 }
 
+const NON_ACCOUNTING_VOUCHER_TYPES = new Set([
+  'delivery note',
+  'receipt note',
+  'sales order',
+  'purchase order',
+  'rejection out',
+  'rejection in',
+  'stock journal',
+  'physical stock',
+  'material out',
+  'material in',
+  'memo',
+]);
+
+export interface PartyLedgerEffect {
+  particulars: string;
+  voucherType: string;
+  debit: number;
+  credit: number;
+}
+
+/**
+ * Extracts the single net accounting effect for a party ledger from a Tally voucher,
+ * ignoring contra ledgers (Cash, Sales, GST), non-accounting inventory notes, and bill-wise splits.
+ */
+export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string | null): PartyLedgerEffect | null {
+  if (!voucher || voucher.isCancelled || voucher.isOptional) return null;
+  const vType = String(voucher.voucherType || 'Sales').trim();
+  const vTypeLower = vType.toLowerCase();
+  if (NON_ACCOUNTING_VOUCHER_TYPES.has(vTypeLower)) return null;
+
+  let ledgerEntries: any[] = [];
+  try {
+    ledgerEntries =
+      typeof voucher.ledgerEntries === 'string'
+        ? JSON.parse(voucher.ledgerEntries || '[]')
+        : Array.isArray(voucher.ledgerEntries)
+          ? voucher.ledgerEntries
+          : [];
+  } catch {
+    ledgerEntries = [];
+  }
+
+  const targetLower = String(targetPartyName || voucher.partyName || '').toLowerCase().trim();
+  const vPartyLower = String(voucher.partyName || '').toLowerCase().trim();
+
+  let partyDebit = 0;
+  let partyCredit = 0;
+  let matchedPartyEntry = false;
+  let opposingLedger: string | null = null;
+
+  for (const le of ledgerEntries) {
+    if (!le || !le.ledger) continue;
+    const ledLower = String(le.ledger).toLowerCase().trim();
+    const matchesParty = (targetLower && ledLower === targetLower) || (vPartyLower && ledLower === vPartyLower);
+    if (matchesParty) {
+      const amt = Math.abs(Number(le.amount || 0));
+      const isDebit = le.isDebit ?? (Number(le.amount || 0) > 0);
+      if (amt > 0) {
+        matchedPartyEntry = true;
+        if (isDebit) partyDebit += amt;
+        else partyCredit += amt;
+      }
+    } else if (!opposingLedger) {
+      opposingLedger = String(le.ledger).trim();
+    }
+  }
+
+  let debit = 0;
+  let credit = 0;
+  if (matchedPartyEntry) {
+    const net = partyDebit - partyCredit;
+    if (net > 0) debit = net;
+    else if (net < 0) credit = Math.abs(net);
+  } else {
+    const fallbackAmt = Math.abs(Number(voucher.amount || 0));
+    const isDebit = vTypeLower === 'sales' || vTypeLower === 'payment' || vTypeLower === 'debit note';
+    if (isDebit) debit = fallbackAmt;
+    else credit = fallbackAmt;
+  }
+
+  if (debit === 0 && credit === 0) return null;
+
+  let particulars = opposingLedger || vType;
+  if (!opposingLedger) {
+    if (vTypeLower === 'sales') particulars = 'Sales Account';
+    else if (vTypeLower === 'receipt') particulars = 'Receipt';
+    else if (vTypeLower === 'credit note') particulars = 'Credit Note / Sales Return';
+    else if (vTypeLower === 'purchase') particulars = 'Purchase Account';
+    else if (vTypeLower === 'payment') particulars = 'Payment Account';
+  }
+
+  return { particulars, voucherType: vType, debit, credit };
+}
+
 let dbInstance: any = null;
 
 export function getDB(): any {
@@ -588,11 +683,11 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
   } catch {}
 
   try {
-    // Backfill any Delivery Notes / Receipt Notes from tally_vouchers into challans
+    // Backfill any Delivery Notes / Receipt Notes from tally_vouchers into challans using stable masterId keys
     const tallyChallanVouchers = db.prepare(`
-      SELECT id, companyId, voucherType, voucherNumber, date, partyName, partyId, narration, inventoryEntries
+      SELECT id, companyId, voucherType, voucherNumber, date, partyName, partyId, masterId, narration, inventoryEntries
       FROM tally_vouchers
-      WHERE voucherType IN ('Delivery Note', 'Receipt Note')
+      WHERE voucherType IN ('Delivery Note', 'Receipt Note') AND isCancelled = 0 AND isOptional = 0
     `).all() as any[];
 
     if (tallyChallanVouchers.length > 0) {
@@ -606,7 +701,12 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
         const chType = isDelivery ? 'delivery' : 'purchase';
         const matchChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
         const numSlug = String(v.voucherNumber || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'vch';
-        const safeChId = matchChallanId || `ch-tally-${v.companyId}-${numSlug}-${v.date || ''}`;
+        const rawUniqueKey = String(v.masterId || v.id || '').trim();
+        const uniqueSlug = rawUniqueKey.replace(/[^a-zA-Z0-9_-]/g, '');
+        const legacyDateChId = `ch-tally-${v.companyId}-${numSlug}-${v.date || ''}`;
+        const safeChId =
+          matchChallanId ||
+          (uniqueSlug ? `ch-tally-${v.companyId}-${uniqueSlug}` : legacyDateChId);
 
         let rawInv: any[] = [];
         try {
@@ -640,6 +740,95 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
           JSON.stringify(parsedLines),
           v.narration || null
         );
+
+        if (uniqueSlug && safeChId !== legacyDateChId) {
+          const legacyRow = db.prepare("SELECT id FROM challans WHERE id = ? AND createdBy = 'tally_sync'").get(legacyDateChId) as any;
+          if (legacyRow) {
+            db.prepare('UPDATE tasks SET challanId = ? WHERE challanId = ?').run(safeChId, legacyDateChId);
+            db.prepare('UPDATE notifications SET challanId = ? WHERE challanId = ?').run(safeChId, legacyDateChId);
+            db.prepare('DELETE FROM challans WHERE id = ?').run(legacyDateChId);
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // One-time / idempotent deduplication of legacy duplicate bills (e.g. b-<comp>-p-<other>-... alongside canonical ID)
+  try {
+    const dupBillGroups = db.prepare(`
+      SELECT companyId, partyId, LOWER(TRIM(billNo)) AS billNorm
+      FROM bills
+      WHERE billNo IS NOT NULL AND TRIM(billNo) != ''
+      GROUP BY companyId, partyId, LOWER(TRIM(billNo))
+      HAVING COUNT(*) > 1
+    `).all() as Array<{ companyId: string; partyId: string; billNorm: string }>;
+
+    if (dupBillGroups.length > 0) {
+      const selGroupStmt = db.prepare(`
+        SELECT id FROM bills
+        WHERE companyId IS ? AND partyId IS ? AND LOWER(TRIM(billNo)) = ?
+        ORDER BY CASE WHEN id NOT LIKE '%-p-c-%' AND id NOT LIKE '%\\_b-%' ESCAPE '\\' THEN 0 ELSE 1 END, pending DESC, rowid ASC
+      `);
+      const delBillStmt = db.prepare('DELETE FROM bills WHERE id = ?');
+      db.exec('BEGIN');
+      try {
+        for (const g of dupBillGroups) {
+          const rows = selGroupStmt.all(g.companyId, g.partyId, g.billNorm) as Array<{ id: string }>;
+          for (let i = 1; i < rows.length; i++) {
+            delBillStmt.run(rows[i]!.id);
+          }
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+      }
+    }
+  } catch {}
+
+  // One-time cleanup & rebuild of corrupted/duplicate ledger_lines (which previously wrote contra & split lines onto partyId)
+  try {
+    const migratedFlag = db.prepare("SELECT value FROM agent_state WHERE key = 'migrated_clean_ledger_lines_v1'").get() as any;
+    if (!migratedFlag) {
+      db.exec('BEGIN');
+      try {
+        db.prepare("DELETE FROM ledger_lines WHERE id LIKE 'll-%'").run();
+        const vchRows = db.prepare(`
+          SELECT tv.id, tv.companyId, tv.voucherType, tv.voucherNumber, tv.date, tv.partyName, tv.partyId, tv.amount, tv.narration, tv.isCancelled, tv.isOptional, tv.ledgerEntries, p.name AS resolvedPartyName
+          FROM tally_vouchers tv
+          LEFT JOIN parties p ON tv.partyId = p.id
+          WHERE tv.partyId IS NOT NULL AND tv.isCancelled = 0 AND tv.isOptional = 0
+        `).all() as any[];
+        const insertLedgerStmt = db.prepare(`
+          INSERT OR REPLACE INTO ledger_lines (id, companyId, partyId, date, particulars, voucherType, voucherNo, debit, credit)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const v of vchRows) {
+          const effect = extractPartyLedgerEffect(v, v.resolvedPartyName || v.partyName);
+          if (!effect) continue;
+          insertLedgerStmt.run(
+            `ll-${v.id}-0`,
+            v.companyId,
+            v.partyId,
+            v.date,
+            effect.particulars,
+            effect.voucherType,
+            v.voucherNumber,
+            effect.debit,
+            effect.credit
+          );
+        }
+        db.prepare(`
+          DELETE FROM ledger_lines
+          WHERE rowid NOT IN (
+            SELECT MIN(rowid)
+            FROM ledger_lines
+            GROUP BY COALESCE(companyId, ''), COALESCE(partyId, ''), COALESCE(date, ''), COALESCE(voucherType, ''), COALESCE(voucherNo, ''), COALESCE(debit, 0), COALESCE(credit, 0)
+          )
+        `).run();
+        db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('migrated_clean_ledger_lines_v1', ?)").run(new Date().toISOString());
+        db.exec('COMMIT');
+      } catch {
+        try { db.exec('ROLLBACK'); } catch {}
       }
     }
   } catch {}

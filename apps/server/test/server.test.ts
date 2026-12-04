@@ -1372,4 +1372,165 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(stockC2.status).toBe(200);
     expect(stockC2.body.map((r: any) => r.item.name)).toContain('Sister Company Exclusive Part');
   });
+
+  it('prevents duplicate bills, contra/split ledger lines, cross-company statement leaks, and legacy challan duplicates on sync', async () => {
+    // 1. Seed a legacy mangled duplicate bill (-p-c-) + stale contra ledger lines directly
+    const partyPush = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        parties: [
+          { id: 'p-c1-ad-sewing', name: 'Ad Sewing Machine', partyType: 'debtor', closingBalance: 500000 },
+        ],
+        bills: [
+          {
+            id: 'b-c1-p-other-ad-sewing-inv-101',
+            partyId: 'p-c1-ad-sewing',
+            billNo: 'INV-101',
+            date: '2026-06-01',
+            dueDate: '2026-07-01',
+            amount: 500000,
+            pending: 500000,
+          },
+        ],
+      });
+    expect(partyPush.status).toBe(200);
+
+    // Push canonical bill with same billNo (and a different-case variant) + split Receipt + Sales-with-GST + Delivery Note
+    const syncRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        bills: [
+          {
+            id: 'b-c1-ad-sewing-inv-101',
+            partyId: 'p-c1-ad-sewing',
+            billNo: 'inv-101',
+            date: '2026-06-01',
+            dueDate: '2026-07-01',
+            amount: 500000,
+            pending: 500000,
+          },
+        ],
+        challans: [
+          {
+            id: 'ch-c1-10',
+            partyId: 'p-c1-ad-sewing',
+            partyName: 'Ad Sewing Machine',
+            number: '10',
+            date: '2026-06-05',
+            type: 'sales',
+            status: 'delivered',
+            lines: [{ itemId: 's1', description: 'Part A', qty: 2, rate: 1000, amount: 2000 }],
+          },
+        ],
+        vouchers: [
+          {
+            id: 'vch-guid-sales-1',
+            masterId: 'M-101',
+            voucherType: 'Sales',
+            voucherNumber: 'INV-101',
+            date: '2026-06-01',
+            partyName: 'Ad Sewing Machine',
+            amount: 118000,
+            ledgerEntries: [
+              { ledger: 'Ad Sewing Machine', amount: 118000, isDebit: true },
+              { ledger: 'Sales Account', amount: 100000, isDebit: false },
+              { ledger: 'CGST', amount: 9000, isDebit: false },
+              { ledger: 'SGST', amount: 9000, isDebit: false },
+            ],
+          },
+          {
+            id: 'vch-guid-rcpt-1',
+            masterId: 'M-102',
+            voucherType: 'Receipt',
+            voucherNumber: '430',
+            date: '2026-06-03',
+            partyName: 'Ad Sewing Machine',
+            amount: 100000,
+            ledgerEntries: [
+              { ledger: 'Ad Sewing Machine', amount: 60000, isDebit: false },
+              { ledger: 'Ad Sewing Machine', amount: 40000, isDebit: false },
+              { ledger: 'Cash', amount: 100000, isDebit: true },
+            ],
+          },
+          {
+            id: 'vch-guid-dn-10',
+            masterId: 'M-201',
+            voucherType: 'Delivery Note',
+            voucherNumber: '10',
+            date: '2026-06-05',
+            partyName: 'Ad Sewing Machine',
+            amount: 2000,
+            inventoryEntries: [{ item: 'Part A', qty: 2, rate: 1000, amount: 2000 }],
+          },
+        ],
+      });
+    expect(syncRes.status).toBe(200);
+
+    // Push a voucher under c2 with the SAME partyName — must NEVER appear on c1 party statement!
+    const c2Sync = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c2',
+        companyName: 'Sister Enterprise',
+        parties: [{ id: 'p-c2-ad-sewing', name: 'Ad Sewing Machine', partyType: 'debtor', closingBalance: 90000 }],
+        vouchers: [
+          {
+            id: 'vch-c2-sales-99',
+            masterId: 'M-C2-99',
+            voucherType: 'Sales',
+            voucherNumber: 'C2-99',
+            date: '2026-06-04',
+            partyName: 'Ad Sewing Machine',
+            amount: 90000,
+            ledgerEntries: [
+              { ledger: 'Ad Sewing Machine', amount: 90000, isDebit: true },
+              { ledger: 'Sales Account', amount: 90000, isDebit: false },
+            ],
+          },
+        ],
+      });
+    expect(c2Sync.status).toBe(200);
+
+    // Verify Bills: only 1 row for INV-101
+    const billsRes = await request(app)
+      .get('/api/bills?companyId=c1&partyId=p-c1-ad-sewing')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(billsRes.status).toBe(200);
+    const inv101Bills = billsRes.body.filter((b: any) => String(b.billNo).toLowerCase() === 'inv-101');
+    expect(inv101Bills).toHaveLength(1);
+
+    // Verify Statement (/api/ledger/:partyId) & Collections (/api/collections/:partyId):
+    // - No contra lines, no split Receipt duplication, no Delivery Note credit, no c2 C2-99 leak
+    const ledgerRes = await request(app)
+      .get('/api/ledger/p-c1-ad-sewing')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(ledgerRes.status).toBe(200);
+    const txnRows = ledgerRes.body.filter((r: any) => r.voucherType !== 'Opening Balance');
+    expect(txnRows).toHaveLength(2);
+    expect(txnRows[0]).toMatchObject({ voucherType: 'Sales', voucherNo: 'INV-101', debit: 118000, credit: 0 });
+    expect(txnRows[1]).toMatchObject({ voucherType: 'Receipt', voucherNo: '430', debit: 0, credit: 100000, particulars: 'Cash' });
+
+    const collRes = await request(app)
+      .get('/api/collections/p-c1-ad-sewing')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(collRes.status).toBe(200);
+    expect(collRes.body.ledgerLines).toHaveLength(2);
+    expect(collRes.body.ledgerLines[1]).toMatchObject({ voucherNo: '430', debit: 0, credit: 100000, particulars: 'Cash' });
+
+    // Verify Challans: legacy ch-c1-10 upgraded cleanly into ch-tally-c1-M-201 without creating duplicates
+    const chRes = await request(app)
+      .get('/api/challans?companyId=c1&partyId=p-c1-ad-sewing')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(chRes.status).toBe(200);
+    const ch10 = chRes.body.filter((c: any) => c.number === '10');
+    expect(ch10).toHaveLength(1);
+    expect(ch10[0].id).toBe('ch-tally-c1-M-201');
+  });
 });
