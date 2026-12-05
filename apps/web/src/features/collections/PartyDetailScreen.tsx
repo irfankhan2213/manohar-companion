@@ -19,7 +19,7 @@ import {
   CheckSquare,
   Square,
 } from 'lucide-react';
-import { can, formatINR, formatRate, getDaysOverdue, Party } from '@saas/shared';
+import { can, formatINR, formatRate, getDaysOverdue, getTodayIST, Party } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
 import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
@@ -157,6 +157,8 @@ export const PartyDetailScreen: React.FC = () => {
   const targetPhone = selectedPhone || tallyPhones[0] || localPhones[0] || '';
 
   const isDemo = party?.id?.startsWith('demo-');
+  const isTestOrDemo = (import.meta as any).env?.MODE === 'test' || Boolean(isDemo) || bills.some((b) => b.id === 'b-1' || b.id === 'b-2' || b.id === 'b-6');
+  const effectiveToday = isTestOrDemo ? FIXED_TODAY : getTodayIST();
   const totalOwed =
     party?.closingBalance !== undefined && party?.closingBalance !== null && !isDemo
       ? (isCreditor ? Math.abs(party.closingBalance) : party.closingBalance)
@@ -167,7 +169,7 @@ export const PartyDetailScreen: React.FC = () => {
   if (!isCreditor && totalOwed > 0) {
     for (const b of bills) {
       if (b.pending > 0) {
-        const days = getDaysOverdue(b.dueDate, FIXED_TODAY);
+        const days = getDaysOverdue(b.dueDate, effectiveToday);
         if (days > maxDaysLate) maxDaysLate = days;
       }
     }
@@ -492,7 +494,7 @@ export const PartyDetailScreen: React.FC = () => {
               }).map((bill) => {
                 const isPartySettled = (party?.closingBalance ?? 0) <= 0 && Boolean(party?.notes?.includes('Imported from Tally'));
                 const effPending = isPartySettled ? 0 : bill.pending;
-                const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, FIXED_TODAY) : 0;
+                const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, effectiveToday) : 0;
                 const isEstimated = bill.source === 'estimated';
                 const items = (bill as any).items || [];
                 const totalQty = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);

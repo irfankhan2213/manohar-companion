@@ -32,6 +32,8 @@ describe('Tally XML Templates', () => {
   it('generates bills query XML', () => {
     const xml = buildBillsQuery();
     expect(xml).toContain('<TYPE>Bills</TYPE>');
+    expect(xml).toContain('NAME, PARENT');
+    expect(xml).toContain('$Name');
     expect(xml).toContain('BILLREF');
   });
 

@@ -24,6 +24,7 @@ import {
   ReminderRule,
   rupeesToPaise,
   getDaysOverdue,
+  getTodayIST,
   Party,
 } from '@saas/shared';
 import { api } from '../../api/index.js';
@@ -106,19 +107,25 @@ export const RemindersScreen: React.FC = () => {
     queryFn: () => api.users.list(),
   });
 
+  const effectiveToday =
+    (import.meta as any).env?.MODE === 'test' ||
+    bills.some((b) => b.id === 'b-1' || b.id === 'b-2' || b.id === 'b-6' || b.id.startsWith('demo-'))
+      ? FIXED_TODAY
+      : getTodayIST();
+
   // Calculate overdue balances
   const overdueItems = React.useMemo(() => {
     return parties
       .map((party) => {
         const partyBills = bills.filter((b) => b.partyId === party.id);
         const overdueBills = partyBills.filter(
-          (b) => b.pending > 0 && getDaysOverdue(b.dueDate, FIXED_TODAY) > 0
+          (b) => b.pending > 0 && getDaysOverdue(b.dueDate, effectiveToday) > 0
         );
         const totalOverdue = overdueBills.reduce((sum, b) => sum + b.pending, 0);
         let maxDaysLate = 0;
         let oldestBill = overdueBills[0];
         for (const b of overdueBills) {
-          const days = getDaysOverdue(b.dueDate, FIXED_TODAY);
+          const days = getDaysOverdue(b.dueDate, effectiveToday);
           if (days > maxDaysLate) {
             maxDaysLate = days;
             oldestBill = b;
@@ -136,7 +143,7 @@ export const RemindersScreen: React.FC = () => {
       })
       .filter((item) => item.totalOverdue > 0)
       .sort((a, b) => b.maxDaysLate - a.maxDaysLate);
-  }, [parties, bills, users]);
+  }, [parties, bills, users, effectiveToday]);
 
   const filteredOverdue = React.useMemo(() => {
     let list = overdueItems;

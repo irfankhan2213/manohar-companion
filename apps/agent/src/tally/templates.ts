@@ -227,10 +227,10 @@ export function buildBillsQuery(companyName?: string): string {
         <TDLMESSAGE>
           <COLLECTION NAME="BillsCollection" ISMODIFY="No">
             <TYPE>Bills</TYPE>
-            <FETCH>PARENT, BILLDATE, BILLREF, BILLDUE, OPENINGBALANCE, CLOSINGBALANCE, ISDEBIT</FETCH>
+            <FETCH>NAME, PARENT, BILLDATE, BILLREF, BILLDUE, OPENINGBALANCE, CLOSINGBALANCE, ISDEBIT</FETCH>
             <FILTER>ActiveBillsFilter</FILTER>
           </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="ActiveBillsFilter">NOT $$IsEmpty:$BILLREF</SYSTEM>
+          <SYSTEM TYPE="Formulae" NAME="ActiveBillsFilter">NOT $$IsEmpty:$Name OR NOT $$IsEmpty:$BILLREF</SYSTEM>
         </TDLMESSAGE>
       </TDL>
     </DESC>

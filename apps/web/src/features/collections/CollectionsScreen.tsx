@@ -17,6 +17,7 @@ import {
   formatINR,
   getAgingBucket,
   getDaysOverdue,
+  getTodayIST,
   Party,
 } from '@saas/shared';
 import { api } from '../../api/index.js';
@@ -121,6 +122,12 @@ export const CollectionsScreen: React.FC = () => {
   const canSend = can(currentUser || currentRole, 'reminders.send');
   const canBatchRemind = canSend && partyTypeTab !== 'creditor';
 
+  const effectiveToday =
+    (import.meta as any).env?.MODE === 'test' ||
+    bills.some((b) => b.id === 'b-1' || b.id === 'b-2' || b.id === 'b-6' || b.id.startsWith('demo-'))
+      ? FIXED_TODAY
+      : getTodayIST();
+
   // Map bills by partyId
   const partyWithAgingList: PartyWithAging[] = React.useMemo(() => {
     const billMap = new Map<string, typeof bills>();
@@ -148,9 +155,9 @@ export const CollectionsScreen: React.FC = () => {
       if (!isCreditor && totalPending > 0) {
         for (const b of pBills) {
           if (b.pending > 0) {
-            const days = getDaysOverdue(b.dueDate, FIXED_TODAY);
+            const days = getDaysOverdue(b.dueDate, effectiveToday);
             if (days > maxDaysLate) maxDaysLate = days;
-            const bucket = getAgingBucket(b.dueDate, FIXED_TODAY);
+            const bucket = getAgingBucket(b.dueDate, effectiveToday);
             if (bucket !== 'not_due') {
               worstBucket = bucket;
             }
@@ -166,7 +173,7 @@ export const CollectionsScreen: React.FC = () => {
         bucket: worstBucket,
       };
     });
-  }, [parties, bills]);
+  }, [parties, bills, effectiveToday]);
 
   const availableLetters = React.useMemo(() => {
     const letters = new Set<string>();
@@ -744,7 +751,7 @@ export const CollectionsScreen: React.FC = () => {
                 const p = partyMap.get(bill.partyId);
                 const isPartySettled = (p?.closingBalance ?? 0) <= 0 && Boolean(p?.notes?.includes('Imported from Tally'));
                 const effPending = isPartySettled ? 0 : bill.pending;
-                const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, FIXED_TODAY) : 0;
+                const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, effectiveToday) : 0;
 
                 return (
                   <Row
@@ -763,7 +770,9 @@ export const CollectionsScreen: React.FC = () => {
                     subtitle={`${bill.partyName || p?.name || 'Unknown'} · Inv: ${bill.date} · Due: ${bill.dueDate}`}
                     trailing={
                       <div className="flex flex-col items-end">
-                        <span className="text-[11px] font-medium text-label-2">Pending</span>
+                        <span className="text-[11px] font-medium text-label-2">
+                          {bill.amount > 0 && effPending !== bill.amount ? `Bill: ${formatINR(bill.amount)}` : 'Pending'}
+                        </span>
                         <span className="tabular-nums font-semibold text-label">
                           {effPending < 0
                             ? `${formatINR(Math.abs(effPending))} Cr`

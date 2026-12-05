@@ -1640,4 +1640,73 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(bill918.gstAmount).toBe(117000);
     expect(bill918.taxEntries).toEqual([{ ledger: 'GST', amount: 117000, isDebit: false }]);
   });
+
+  it('preserves Tally per-bill pending balances and merges newer unbilled Sales invoices into /api/bills', async () => {
+    // Reproduces Mamta Silae Machine: open older bill #867 (₹69,000) + newer On-Account Sales #1004 (₹1,42,000) = ₹2,11,500 owed
+    const syncRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        companyId: 'c1',
+        companyName: 'Manohar Traders',
+        parties: [
+          {
+            id: 'p-c1-mamta-bill-parity',
+            name: 'Mamta Bill Parity Test',
+            partyType: 'debtor',
+            closingBalance: 21150000,
+            notes: 'Imported from Tally (Sundry Debtors)',
+          },
+        ],
+        bills: [
+          {
+            id: 'b-c1-mamta-867',
+            partyId: 'p-c1-mamta-bill-parity',
+            partyName: 'Mamta Bill Parity Test',
+            billNo: '867',
+            date: '2026-10-31',
+            dueDate: '2026-10-31',
+            amount: 6900000,
+            pending: 6900000,
+            source: 'tally_bill',
+          },
+          {
+            id: 'b-c1-mamta-293',
+            partyId: 'p-c1-mamta-bill-parity',
+            partyName: 'Mamta Bill Parity Test',
+            billNo: '293',
+            date: '2026-06-20',
+            dueDate: '2026-06-20',
+            amount: 16250000,
+            pending: 0,
+            source: 'tally_bill',
+          },
+        ],
+        vouchers: [
+          {
+            id: 'vch-mamta-1004',
+            masterId: 'M-1004',
+            voucherType: 'Sales',
+            voucherNumber: '1004',
+            date: '2026-11-25',
+            partyName: 'Mamta Bill Parity Test',
+            amount: 14200000,
+            ledgerEntries: [{ ledger: 'Mamta Bill Parity Test', amount: 14200000, isDebit: true }],
+          },
+        ],
+      });
+    expect(syncRes.status).toBe(200);
+
+    const billsRes = await request(app)
+      .get('/api/bills?companyId=c1&partyId=p-c1-mamta-bill-parity')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(billsRes.status).toBe(200);
+    const b1004 = billsRes.body.find((b: any) => b.billNo === '1004');
+    const b867 = billsRes.body.find((b: any) => b.billNo === '867');
+    const b293 = billsRes.body.find((b: any) => b.billNo === '293');
+    expect(b1004).toBeDefined();
+    expect(b1004.pending).toBe(14200000);
+    expect(b867.pending).toBe(6900000);
+    expect(b293.pending).toBe(0);
+  });
 });

@@ -1273,9 +1273,10 @@ export function createApp(dbPath?: string): express.Express {
       return b;
     });
 
-    // Reconcile pending dues against party closingBalance:
-    // If party owes money (closingBalance > 0) but bills were marked pending = 0,
-    // allocate the closingBalance to the newest bills in FIFO order so pending matches what is owed.
+    // Reconcile pending dues against party closingBalance only when needed:
+    // - If Tally bill pending sums match closingBalance (or sumPending <= closing), preserve Tally's per-bill pending values.
+    // - If sumPending > closing (unadjusted advance/credit note), reduce oldest bills first (FIFO) to match /api/home/summary.
+    // - Only if sumPending === 0 && closing > 0 (non bill-by-bill party), allocate newest bills first.
     const partyMap = new Map<string, any[]>();
     for (const b of rows) {
       if (!partyMap.has(b.partyId)) partyMap.set(b.partyId, []);
@@ -1295,6 +1296,19 @@ export function createApp(dbPath?: string): express.Express {
               rem -= alloc;
             } else {
               b.pending = 0;
+            }
+          }
+        } else if (sumPending > closing) {
+          let reductionPool = sumPending - closing;
+          const oldestFirst = [...pBills].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+          for (const b of oldestFirst) {
+            if (b.pending <= 0) continue;
+            if (reductionPool >= b.pending) {
+              reductionPool -= b.pending;
+              b.pending = 0;
+            } else if (reductionPool > 0) {
+              b.pending -= reductionPool;
+              reductionPool = 0;
             }
           }
         }
@@ -1338,10 +1352,13 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
-    // Synthesize bills from tally_vouchers if requested for a specific party and no bills were found in bills table
-    if (req.query.partyId && rows.length === 0) {
+    // Merge missing Sales invoices from tally_vouchers when viewing a specific party:
+    // Covers parties with 0 bills as well as recent On-Account Sales invoices created after the latest synced bill ref.
+    if (req.query.partyId) {
       const partyObj = db.prepare('SELECT id, name, companyId, closingBalance, creditDays FROM parties WHERE id = ?').get(req.query.partyId) as any;
       if (partyObj) {
+        const existingBillNos = new Set(rows.map((r) => String(r.billNo || '').trim().toLowerCase()).filter(Boolean));
+        const latestSyncedBillDate = rows.reduce((max, r) => (r.date && r.date > max ? r.date : max), '');
         const vBills = partyObj.companyId
           ? (db.prepare(
               `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, ledgerEntries, voucherType 
@@ -1356,10 +1373,25 @@ export function createApp(dbPath?: string): express.Express {
                ORDER BY date DESC`
             ).all(partyObj.id, partyObj.name) as any[]);
 
-        if (vBills.length > 0) {
+        const qFilter = req.query.q ? String(req.query.q).toLowerCase().trim() : '';
+        const startFilter = req.query.startDate ? String(req.query.startDate) : '';
+        const endFilter = req.query.endDate ? String(req.query.endDate) : '';
+
+        const unbilledSales = vBills.filter((vb) => {
+          const bNo = String(vb.billNo || '').trim().toLowerCase();
+          if (!bNo || existingBillNos.has(bNo)) return false;
+          if (rows.length > 0 && latestSyncedBillDate && vb.date < latestSyncedBillDate) return false;
+          if (startFilter && vb.date < startFilter) return false;
+          if (endFilter && vb.date > endFilter) return false;
+          if (qFilter && !bNo.includes(qFilter) && !String(vb.partyName || partyObj.name || '').toLowerCase().includes(qFilter)) return false;
+          return true;
+        });
+
+        if (unbilledSales.length > 0) {
           const closing = partyObj.closingBalance ?? 0;
-          let rem = closing;
-          for (const vb of vBills) {
+          const existingPendingSum = rows.reduce((acc, r) => acc + (r.pending > 0 ? r.pending : 0), 0);
+          let rem = rows.length === 0 ? Math.max(0, closing) : Math.max(0, closing - existingPendingSum);
+          for (const vb of unbilledSales) {
             const alloc = rem > 0 ? Math.min(vb.amount, rem) : 0;
             rem = Math.max(0, rem - alloc);
             let items: any[] = [];
@@ -1385,6 +1417,7 @@ export function createApp(dbPath?: string): express.Express {
               voucherType: vb.voucherType,
             });
           }
+          rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
         }
       }
     }
@@ -3321,21 +3354,23 @@ export function createApp(dbPath?: string): express.Express {
     const isPartySettled = Boolean(p.notes && p.notes.includes('Imported from Tally')) && (p.closingBalance ?? 0) <= 0;
     let bills = rawBills.map(b => isPartySettled ? { ...b, pending: 0 } : b);
 
-    // For Tally debtors with positive closingBalance, ensure paid older bills are marked pending: 0 up to closingBalance
+    // Reconcile pending dues FIFO when positive bills exceed Tally closingBalance
     if (!isPartySettled && Boolean(p.notes && p.notes.includes('Imported from Tally')) && (p.closingBalance ?? 0) > 0) {
       const positiveBills = bills.filter(b => b.pending > 0);
       const sumPos = positiveBills.reduce((acc, b) => acc + b.pending, 0);
       if (sumPos > (p.closingBalance ?? 0)) {
-        let remainingOwed = p.closingBalance ?? 0;
-        const sortedDesc = [...positiveBills].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        let reductionPool = sumPos - (p.closingBalance ?? 0);
+        const sortedAsc = [...positiveBills].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
         const billPendingMap = new Map<string, number>();
-        for (const b of sortedDesc) {
-          if (remainingOwed > 0) {
-            const assigned = Math.min(b.pending, remainingOwed);
-            billPendingMap.set(b.id, assigned);
-            remainingOwed -= assigned;
-          } else {
+        for (const b of sortedAsc) {
+          if (reductionPool >= b.pending) {
             billPendingMap.set(b.id, 0);
+            reductionPool -= b.pending;
+          } else if (reductionPool > 0) {
+            billPendingMap.set(b.id, b.pending - reductionPool);
+            reductionPool = 0;
+          } else {
+            billPendingMap.set(b.id, b.pending);
           }
         }
         bills = bills.map(b => billPendingMap.has(b.id) ? { ...b, pending: billPendingMap.get(b.id)! } : b);
@@ -6150,22 +6185,41 @@ export function createApp(dbPath?: string): express.Express {
           db.prepare('UPDATE bills SET pending = 0 WHERE companyId = ? AND partyId = ? AND pending < 0').run(resolvedCompanyId, dp.id);
 
           const pBills = db.prepare(
-            'SELECT id, date, amount, pending FROM bills WHERE companyId = ? AND partyId = ? ORDER BY date DESC'
+            'SELECT id, date, amount, pending FROM bills WHERE companyId = ? AND partyId = ? ORDER BY date ASC'
           ).all(resolvedCompanyId, dp.id) as any[];
 
           if (pBills.length === 0) continue;
 
-          let remainingOwed = closing;
-          for (const b of pBills) {
-            if (remainingOwed > 0) {
-              const billAmt = b.amount > 0 ? b.amount : remainingOwed;
-              const assigned = Math.min(billAmt, remainingOwed);
-              if (b.pending !== assigned) {
-                updatePendingStmt.run(assigned, b.id);
+          const sumPos = pBills.reduce((acc, b) => acc + (b.pending > 0 ? b.pending : 0), 0);
+          if (sumPos > closing) {
+            // Unadjusted advances or credit notes: reduce oldest open bills first (FIFO, matching Tally & Home Summary)
+            let reductionPool = sumPos - closing;
+            for (const b of pBills) {
+              if (b.pending <= 0) continue;
+              const nextPending =
+                reductionPool >= b.pending
+                  ? 0
+                  : reductionPool > 0
+                    ? b.pending - reductionPool
+                    : b.pending;
+              reductionPool = Math.max(0, reductionPool - b.pending);
+              if (b.pending !== nextPending) {
+                updatePendingStmt.run(nextPending, b.id);
               }
-              remainingOwed -= assigned;
-            } else {
-              if (b.pending !== 0) {
+            }
+          } else if (sumPos === 0 && closing > 0) {
+            // Non bill-by-bill party fallback: allocate closing balance newest-first
+            const newestFirst = [...pBills].reverse();
+            let remainingOwed = closing;
+            for (const b of newestFirst) {
+              if (remainingOwed > 0) {
+                const billAmt = b.amount > 0 ? b.amount : remainingOwed;
+                const assigned = Math.min(billAmt, remainingOwed);
+                if (b.pending !== assigned) {
+                  updatePendingStmt.run(assigned, b.id);
+                }
+                remainingOwed -= assigned;
+              } else if (b.pending !== 0) {
                 updatePendingStmt.run(0, b.id);
               }
             }

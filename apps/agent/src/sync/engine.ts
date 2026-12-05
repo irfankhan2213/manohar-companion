@@ -298,7 +298,7 @@ export class SyncEngine {
         if (lastAlterId > 0) {
           allVchRes =
             typesFromManifest.length > 0
-              ? await this.client.getAllVouchersChunked(lastAlterId, queryTarget, typesFromManifest)
+              ? await this.client.getAllVouchersChunked(lastAlterId, queryTarget, typesFromManifest, manifestMonthChunks)
               : await this.client.getAllVouchers(lastAlterId, queryTarget);
         } else {
           // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
