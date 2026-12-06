@@ -5268,7 +5268,7 @@ export function createApp(dbPath?: string): express.Express {
     }
     let rows = db.prepare(query).all(...params) as any[];
 
-    if (rows.length === 0) {
+    if (rows.length === 0 && req.query.starter !== '0' && hasPermission(user, 'notebook.edit')) {
       let targetCompanyId = req.query.companyId && req.query.companyId !== 'all' ? (req.query.companyId as string) : '';
       if (!targetCompanyId) {
         if (user && user.tenantId && user.role !== 'dev') {

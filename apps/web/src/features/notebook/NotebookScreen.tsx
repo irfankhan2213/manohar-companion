@@ -1,33 +1,13 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import React, { useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Download,
-  Plus,
-  Trash2,
-  Undo2,
-  Redo2,
-  Settings2,
-  Check,
-  FileSpreadsheet,
-  FileText,
-  Sigma,
-  Calculator,
-  ListChecks,
-  List,
-  Calendar,
-  Table as TableIcon,
-  Search,
-  Sparkles,
+  BookOpen, Calculator, ChevronDown, Download, FileText, MoreHorizontal,
+  Plus, Redo2, Search, Table2, Trash2, Undo2,
 } from 'lucide-react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  Notebook,
-  NotebookColumn,
-  NotebookRow,
-  NotebookTable,
-  computeRowCells,
-  computeColumnTotal,
-  exportNotebookToCSV,
-  evaluateExpression,
+  can, computeRowCells, evaluateExpression, exportNotebookToCSV,
+  type Notebook, type NotebookColumn, type NotebookRow, type NotebookTable,
 } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
@@ -35,1396 +15,636 @@ import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { Button } from '../../components/ui/Button.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { useToast } from '../../components/ui/Toast.js';
-import { Badge } from '../../components/ui/badge.js';
+import { displayNotebookNumber, NotebookTableView } from './NotebookTableView.js';
+import { useNotebookDrafts } from './useNotebookDrafts.js';
 
-function createDefaultColumns(): NotebookColumn[] {
+const field = 'min-h-11 w-full min-w-0 rounded-lg border border-separator bg-surface px-3 text-base text-label';
+const menuItem = 'flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-3 text-subhead font-medium text-label outline-none data-[highlighted]:bg-fill';
+const editTypes = [
+  ['text', 'Text'], ['number', 'Number'], ['date', 'Date'], ['party', 'Customer'],
+  ['item', 'Stock item'], ['computed', 'Formula'],
+] as const;
+
+function defaultColumns(): NotebookColumn[] {
   return [
-    { id: `c-desc-${Date.now()}`, key: 'desc', title: 'Description', type: 'text' },
-    { id: `c-qty-${Date.now() + 1}`, key: 'qty', title: 'Qty', type: 'number', total: 'sum' },
-    { id: `c-rate-${Date.now() + 2}`, key: 'rate', title: 'Rate (₹)', type: 'number' },
-    {
-      id: `c-total-${Date.now() + 3}`,
-      key: 'total',
-      title: 'Total (₹)',
-      type: 'computed',
-      formula: '{qty} * {rate}',
-      total: 'sum',
-    },
+    { id: 'desc', key: 'desc', title: 'Description', type: 'text' },
+    { id: 'qty', key: 'qty', title: 'Qty', type: 'number', total: 'sum' },
+    { id: 'rate', key: 'rate', title: 'Rate (₹)', type: 'number' },
+    { id: 'total', key: 'total', title: 'Total (₹)', type: 'computed', formula: '{qty} * {rate}', total: 'sum' },
   ];
 }
 
-export const NotebookScreen: React.FC = () => {
+function noteTables(note: Notebook): NotebookTable[] {
+  return [
+    ...(note.columns.length ? [{ id: 'primary', title: 'Calculation table', columns: note.columns, rows: note.rows }] : []),
+    ...(note.tables ?? []),
+  ];
+}
+
+function insertLine(content: string, line: string) {
+  return content ? `${content.trimEnd()}\n${line}` : line;
+}
+
+export function NotebookScreen() {
+  const { currentCompanyId, currentUser, currentTenant, currentRole } = useAppStore();
+  return <NotebookWorkspace
+    key={JSON.stringify([currentTenant?.id, currentUser?.id, currentCompanyId])}
+    companyId={currentCompanyId}
+    tenantId={currentTenant?.id}
+    userId={currentUser?.id}
+    canEdit={can(currentUser || currentRole, 'notebook.edit')}
+  />;
+}
+
+type WorkspaceProps = { companyId: string; tenantId?: string; userId?: string; canEdit: boolean };
+type RowDraft = { tableId: string; rowId?: string; focusKey?: string; values: Record<string, string> };
+type ColumnDraft = { tableId: string; column?: NotebookColumn; title: string; type: NotebookColumn['type']; formula: string; total: NotebookColumn['total'] };
+
+function NotebookWorkspace({ companyId, tenantId, userId, canEdit }: WorkspaceProps) {
   const queryClient = useQueryClient();
-  const { currentCompanyId, currentUser } = useAppStore();
   const { showToast } = useToast();
+  const { queryKey, drafts, save, flush, removeDraft } = useNotebookDrafts(companyId, userId, tenantId);
+  const notesQuery = useQuery({ queryKey, queryFn: () => api.notebooks.list(companyId) });
+  const { data: companies = [] } = useQuery({ queryKey: ['companies'], queryFn: api.companies.list });
+  const companyNames = new Map(companies.map(company => [company.id, company.name]));
 
-  // Fetch companies
-  const { data: companies = [] } = useQuery({
-    queryKey: ['companies'],
-    queryFn: () => api.companies.list(),
-  });
-
-  // Fetch list of notebooks (scoped per user and company)
-  const { data: notebooks = [], isLoading } = useQuery({
-    queryKey: ['notebooks', currentCompanyId, currentUser?.id],
-    queryFn: () => api.notebooks.list(currentCompanyId),
-  });
-
-  // Current active notebook state
-  const [activeNotebookId, setActiveNotebookId] = useState<string>('');
-  const [notebook, setNotebook] = useState<Notebook | null>(null);
-  const [noteSearch, setNoteSearch] = useState<string>('');
-  const [quickCalcExpr, setQuickCalcExpr] = useState<string>('');
-  const [quickCalcResult, setQuickCalcResult] = useState<string>('');
-
-  // Undo / Redo history
+  const [selectedId, setSelectedId] = useState('');
+  const [search, setSearch] = useState('');
+  const [browse, setBrowse] = useState(false);
+  const [view, setView] = useState<'notes' | 'tables' | null>(null);
+  const typing = useRef(false);
   const [history, setHistory] = useState<Notebook[]>([]);
   const [future, setFuture] = useState<Notebook[]>([]);
+  const [newNote, setNewNote] = useState<{ title: string; withTable: boolean; companyId: string }>();
+  const [rowDraft, setRowDraft] = useState<RowDraft>();
+  const [tableSettings, setTableSettings] = useState('');
+  const [columnDraft, setColumnDraft] = useState<ColumnDraft>();
+  const [calculator, setCalculator] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [expression, setExpression] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState<Notebook>();
 
-  // Cell editing state (supports primary table with tableId = 'primary' or extra tables in notebook.tables)
-  const [editingCell, setEditingCell] = useState<{
-    tableId: string;
-    rowId: string;
-    colKey: string;
-  } | null>(null);
-  const [cellInput, setCellInput] = useState<string>('');
-  const activeInputRef = useRef<HTMLInputElement>(null);
-  const noteTextareaRef = useRef<HTMLTextAreaElement>(null);
-
-  // Column config sheet state
-  const [columnSheetOpen, setColumnSheetOpen] = useState(false);
-  const [activeTableForCol, setActiveTableForCol] = useState<string>('primary');
-  const [editingColumn, setEditingColumn] = useState<NotebookColumn | null>(null);
-  const [colTitle, setColTitle] = useState('');
-  const [colType, setColType] = useState<NotebookColumn['type']>('number');
-  const [colFormula, setColFormula] = useState('');
-  const [colTotal, setColTotal] = useState<'sum' | 'avg' | 'count' | 'min' | 'max' | null>(null);
-
-  // New note / worksheet sheet state
-  const [newSheetOpen, setNewSheetOpen] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [newNoteWithTable, setNewNoteWithTable] = useState(true);
-
-  // Sync loaded notebook to local state
-  useEffect(() => {
-    if (notebooks.length > 0) {
-      const found = notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0]!;
-      setNotebook(found);
-      setActiveNotebookId(found.id);
-    } else if (!isLoading && notebooks.length === 0 && !notebook) {
-      const targetCompanyId =
-        currentCompanyId === 'all' || !currentCompanyId ? companies[0]?.id || '' : currentCompanyId;
-      const ownerId = currentUser?.id || 'staff';
-      const initialNb: Notebook = {
-        id: `nb-${ownerId}-${Date.now()}`,
-        companyId: targetCompanyId,
-        userId: ownerId,
-        title: 'Material & Delivery Calculation Notebook',
-        content: '',
-        tables: [],
-        updatedAt: new Date().toISOString(),
-        updatedBy: ownerId,
-        columns: [
-          { id: 'c-desc', key: 'desc', title: 'Description', type: 'text' },
-          { id: 'c-qty', key: 'qty', title: 'Qty', type: 'number', total: 'sum' },
-          { id: 'c-rate', key: 'rate', title: 'Rate (₹)', type: 'number' },
-          {
-            id: 'c-total',
-            key: 'total',
-            title: 'Total (₹)',
-            type: 'computed',
-            formula: '{qty} * {rate}',
-            total: 'sum',
-          },
-        ],
-        rows: [
-          {
-            id: 'r-new-1',
-            cells: {
-              desc: { raw: 'Servo Motor 550W (Batch A)', value: 'Servo Motor 550W (Batch A)' },
-              qty: { raw: '10*2', value: '20' },
-              rate: { raw: '4200', value: '4200' },
-              total: { raw: '{qty} * {rate}', value: '84000' },
-            },
-          },
-        ],
-      };
-      setNotebook(initialNb);
-      setActiveNotebookId(initialNb.id);
-      saveMutation.mutate(initialNb);
-    }
-  }, [notebooks, activeNotebookId, isLoading, notebook, companies, currentCompanyId, currentUser]);
-
-  // Focus input when editing starts
-  useEffect(() => {
-    if (editingCell && activeInputRef.current) {
-      activeInputRef.current.focus();
-      activeInputRef.current.select();
-    }
-  }, [editingCell]);
-
-  // Mutation to persist notebook
-  const saveMutation = useMutation({
-    mutationFn: (nb: Notebook) => api.notebooks.save(nb),
-    onSuccess: (res: any) => {
-      const saved: Notebook = res?.notebook || res;
-      if (!saved || !saved.id) return;
-      queryClient.setQueryData(
-        ['notebooks', currentCompanyId, currentUser?.id],
-        (old: Notebook[] | undefined) => {
-          if (!old) return [saved];
-          const exists = old.some((n) => n.id === saved.id);
-          return exists ? old.map((n) => (n.id === saved.id ? saved : n)) : [saved, ...old];
-        }
-      );
-    },
-  });
+  const notes = new Map((notesQuery.data ?? []).map(note => [note.id, note]));
+  for (const [id, draft] of drafts) notes.set(id, draft.note);
+  const list = [...notes.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+  const note = notes.get(selectedId) ?? list[0];
+  const tables = note ? noteTables(note) : [];
+  const activeView = view ?? (tables.length > 0 && !note?.content ? 'tables' : 'notes');
+  const draft = note && drafts.get(note.id);
+  const filtered = list.filter(item => `${item.title}\n${item.content ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()));
+  const rowTable = tables.find(table => table.id === rowDraft?.tableId);
+  const settingsTable = tables.find(table => table.id === tableSettings);
+  const columnTable = tables.find(table => table.id === columnDraft?.tableId);
+  const result = expression.trim() ? evaluateExpression(expression.replace(/,/g, ''), { decimals: 2 }) : null;
+  const cashResult = result?.ok ? Number(result.value).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '';
 
   const deleteMutation = useMutation({
+    scope: { id: `notebook-saves:${userId}` },
     mutationFn: async (id: string) => {
-      if (api.notebooks.delete) {
-        return api.notebooks.delete(id);
+      const session = useAppStore.getState();
+      if (session.currentUser?.id !== userId || session.currentTenant?.id !== tenantId || !api.notebooks.delete) {
+        throw new Error('The notebook session changed');
       }
-      return { success: true };
+      return api.notebooks.delete(id);
     },
-    onSuccess: (_res, deletedId) => {
-      queryClient.setQueryData(
-        ['notebooks', currentCompanyId, currentUser?.id],
-        (old: Notebook[] | undefined) => {
-          const next = (old || []).filter((n) => n.id !== deletedId);
-          if (next.length > 0) {
-            setActiveNotebookId(next[0]!.id);
-            setNotebook(next[0]!);
-          } else {
-            setNotebook(null);
-            setActiveNotebookId('');
-          }
-          return next;
-        }
-      );
+    onMutate: () => queryClient.cancelQueries({ queryKey, exact: true }),
+    onSuccess: (_response, id) => {
+      queryClient.setQueryData<Notebook[]>(queryKey, old => (old ?? []).filter(item => item.id !== id));
+      removeDraft(id);
+      setConfirmDelete(undefined);
+      setSelectedId('');
+      setView(null);
+      setHistory([]);
+      setFuture([]);
       showToast({ message: 'Note deleted' });
     },
+    onError: () => showToast({ message: 'Could not delete the note', variant: 'danger' }),
   });
 
-  // Update notebook with undo tracking
-  const updateNotebookState = (updated: Notebook) => {
-    if (notebook) {
-      setHistory((prev) => [...prev.slice(-15), notebook]);
+  function selectNote(next: Notebook) {
+    if (note) flush(note.id);
+    typing.current = false;
+    setSelectedId(next.id);
+    setView(null);
+    setHistory([]);
+    setFuture([]);
+    setBrowse(false);
+  }
+
+  function update(next: Notebook, options: { typing?: boolean } = {}) {
+    if (!canEdit || !note) return;
+    setSelectedId(note.id);
+    if (!options.typing || !typing.current) {
+      setHistory(old => [...old.slice(-19), note]);
       setFuture([]);
     }
-    setNotebook(updated);
-    saveMutation.mutate(updated);
-  };
+    typing.current = Boolean(options.typing);
+    save({ ...next, updatedAt: new Date().toISOString() }, options.typing);
+  }
 
-  const handleUndo = () => {
-    if (history.length === 0 || !notebook) return;
-    const prev = history[history.length - 1]!;
-    setHistory((h) => h.slice(0, -1));
-    setFuture((f) => [notebook, ...f]);
-    setNotebook(prev);
-    saveMutation.mutate(prev);
-    showToast({ message: 'Undone' });
-  };
+  function finishTyping(id: string) {
+    typing.current = false;
+    flush(id);
+  }
 
-  const handleRedo = () => {
-    if (future.length === 0 || !notebook) return;
-    const next = future[0]!;
-    setFuture((f) => f.slice(1));
-    setHistory((h) => [...h, notebook]);
-    setNotebook(next);
-    saveMutation.mutate(next);
-    showToast({ message: 'Redone' });
-  };
+  function restore(direction: 'undo' | 'redo') {
+    const next = (direction === 'undo' ? history : future).at(-1);
+    if (!note || !next || next.id !== note.id) return;
+    if (direction === 'undo') {
+      setHistory(old => old.slice(0, -1));
+      setFuture(old => [...old, note]);
+    } else {
+      setFuture(old => old.slice(0, -1));
+      setHistory(old => [...old, note]);
+    }
+    save({ ...next, updatedAt: new Date().toISOString() });
+    showToast({ message: direction === 'undo' ? 'Undone' : 'Redone' });
+  }
 
-  // Freeform Note Writing Handlers
-  const handleNoteTitleChange = (title: string) => {
-    if (!notebook) return;
-    const updated: Notebook = {
-      ...notebook,
-      title,
-      updatedAt: new Date().toISOString(),
+  function startNote() {
+    const target = companyId === 'all' ? (note?.companyId ?? companies[0]?.id ?? '') : companyId;
+    setNewNote({ title: '', withTable: false, companyId: target });
+  }
+
+  function createNote() {
+    if (!newNote?.title.trim() || !newNote.companyId || !userId) return;
+    const next: Notebook = {
+      id: `nb-${crypto.randomUUID()}`, companyId: newNote.companyId, userId,
+      title: newNote.title.trim(), content: '', tables: [],
+      columns: newNote.withTable ? defaultColumns() : [], rows: [],
+      updatedAt: new Date().toISOString(), updatedBy: userId,
     };
-    setNotebook(updated);
-  };
+    selectNote(next);
+    setView(newNote.withTable ? 'tables' : 'notes');
+    save(next);
+    setNewNote(undefined);
+  }
 
-  const handleNoteTitleBlur = () => {
-    if (!notebook) return;
-    saveMutation.mutate(notebook);
-  };
+  function updateTable(table: NotebookTable) {
+    if (!note) return;
+    update(table.id === 'primary' ? { ...note, columns: table.columns, rows: table.rows } :
+      { ...note, tables: (note.tables ?? []).map(existing => existing.id === table.id ? table : existing) });
+  }
 
-  const handleNoteContentChange = (content: string) => {
-    if (!notebook) return;
-    const updated: Notebook = {
-      ...notebook,
-      content,
-      updatedAt: new Date().toISOString(),
+  function addTable() {
+    if (!note) return;
+    const columns = defaultColumns();
+    if (!note.columns.length) update({ ...note, columns, rows: [] });
+    else update({
+      ...note, tables: [...(note.tables ?? []), {
+        id: crypto.randomUUID(), title: `Calculation table ${tables.length + 1}`, columns, rows: [],
+      }],
+    });
+    setView('tables');
+  }
+
+  function openRow(table: NotebookTable, row?: NotebookRow, column?: string) {
+    setRowDraft({
+      tableId: table.id, rowId: row?.id,
+      focusKey: column ?? table.columns.find(col => col.type !== 'computed')?.key,
+      values: Object.fromEntries(table.columns.filter(col => col.type !== 'computed').map(col => [col.key, row?.cells[col.key]?.raw ?? ''])),
+    });
+  }
+
+  function buildRow(table: NotebookTable, current: RowDraft) {
+    const existing = table.rows.find(row => row.id === current.rowId);
+    const row = { ...existing, id: existing?.id ?? '', cells: { ...existing?.cells } };
+    const errors: Record<string, string> = {};
+    for (const column of table.columns) {
+      if (column.type === 'computed') continue;
+      const raw = (current.values[column.key] ?? '').trim();
+      const evaluated = column.type === 'number' && raw ? evaluateExpression(raw, { decimals: column.decimals ?? 2 }) : null;
+      if (evaluated && !evaluated.ok) errors[column.key] = 'Enter a number or a calculation such as 12 × 450.';
+      row.cells[column.key] = { raw, value: evaluated?.ok ? evaluated.value : raw };
+    }
+    return { row: computeRowCells(table.columns, row), errors };
+  }
+
+  const rowPreview = rowTable && rowDraft ? buildRow(rowTable, rowDraft) : null;
+
+  function saveRow(event: React.FormEvent) {
+    event.preventDefault();
+    if (!rowTable || !rowDraft || !rowPreview || Object.keys(rowPreview.errors).length) return;
+    const row = { ...rowPreview.row, id: rowDraft.rowId ?? crypto.randomUUID() };
+    updateTable({ ...rowTable, rows: rowDraft.rowId
+      ? rowTable.rows.map(existing => existing.id === row.id ? row : existing)
+      : [...rowTable.rows, row] });
+    setRowDraft(undefined);
+    showToast({ message: rowDraft.rowId ? 'Row updated' : 'Row added' });
+  }
+
+  function openColumn(table: NotebookTable, column?: NotebookColumn) {
+    setTableSettings('');
+    setColumnDraft({
+      tableId: table.id, column, title: column?.title ?? '', type: column?.type ?? 'number',
+      formula: column?.formula ?? '', total: column?.total ?? null,
+    });
+  }
+
+  function saveColumn(event: React.FormEvent) {
+    event.preventDefault();
+    if (!columnDraft || !columnTable || !columnDraft.title.trim() || (columnDraft.type === 'computed' && !columnDraft.formula.trim())) return;
+    const oldColumn = columnDraft.column;
+    const keys = new Set(columnTable.columns.map(column => column.key));
+    const base = columnDraft.title.toLowerCase().replace(/[^a-z0-9]/g, '') || 'column';
+    let key = base;
+    for (let suffix = 2; keys.has(key); suffix++) key = `${base}_${suffix}`;
+    const next = {
+      ...oldColumn, id: oldColumn?.id ?? crypto.randomUUID(), key: oldColumn?.key ?? key,
+      title: columnDraft.title.trim(), type: columnDraft.type, total: columnDraft.total,
+      formula: columnDraft.type === 'computed' ? columnDraft.formula.trim() : undefined,
     };
-    setNotebook(updated);
-    saveMutation.mutate(updated);
-  };
+    const columns = oldColumn ? columnTable.columns.map(column => column.id === next.id ? next : column) : [...columnTable.columns, next];
+    updateTable({ ...columnTable, columns, rows: columnTable.rows.map(row => computeRowCells(columns, row)) });
+    setColumnDraft(undefined);
+    setTableSettings(columnTable.id);
+  }
 
-  // Insert snippet or formatting into the freeform note editor
-  const insertIntoNote = (snippet: string) => {
-    if (!notebook) return;
-    const current = notebook.content || '';
-    const nextContent = current ? `${current}\n${snippet}` : snippet;
-    updateNotebookState({
-      ...notebook,
-      content: nextContent,
-      updatedAt: new Date().toISOString(),
-    });
-    setTimeout(() => {
-      if (noteTextareaRef.current) {
-        noteTextareaRef.current.focus();
-      }
-    }, 20);
-  };
+  function insertIntoNote(line: string) {
+    if (!note) return;
+    update({ ...note, content: insertLine(note.content ?? '', line) });
+    setView('notes');
+  }
 
-  // Evaluate inline math expressions written inside the note text (e.g. "Motors: 12 * 4500 =" or "100 + 250 * 2")
-  const handleEvaluateInlineNoteMath = () => {
-    if (!notebook || !notebook.content) {
-      showToast({ message: 'Write a math expression in your note first (e.g. 25 * 450 =)' });
+  function calculateNote() {
+    if (!note) return;
+    const content = (note.content ?? '').split('\n').map(line => {
+      const match = line.match(/^(.+?)([\d\s.,()+*×÷/-]+)=\s*$/) ?? line.match(/^()([\d\s.,()+*×÷/-]+)\s*=?\s*$/);
+      const expr = match?.[2]?.trim();
+      if (!expr || !/[+*×÷/-]/.test(expr)) return line;
+      const evaluated = evaluateExpression(expr.replace(/,/g, ''), { decimals: 2 });
+      return evaluated.ok ? `${match?.[1] ?? ''}${expr} = ${evaluated.value}` : line;
+    }).join('\n');
+    if (content === (note.content ?? '')) {
+      showToast({ message: 'Try a line such as 12 × 450 =' });
       return;
     }
-    let evaluatedCount = 0;
-    const lines = notebook.content.split('\n').map((line) => {
-      // Match lines ending with "=" or containing a math expression after ":" or on the line
-      const eqMatch = line.match(/^(.*?[:\-]?\s*)([\d.,+\-*×/÷()\s]+)=\s*$/);
-      if (eqMatch && eqMatch[2]) {
-        const expr = eqMatch[2].replace(/,/g, '').trim();
-        if (/[+\-*×/÷]/.test(expr)) {
-          const res = evaluateExpression(expr, { decimals: 2 });
-          if (res.ok) {
-            evaluatedCount++;
-            return `${eqMatch[1]}${eqMatch[2].trim()} = ₹${Number(res.value).toLocaleString('en-IN')}`;
-          }
-        }
-      }
-      // Also match pure math lines without "=" yet
-      const pureMatch = line.match(/^\s*([\d.,]+\s*[+\-*×/÷]\s*[\d.,+\-*×/÷()\s]+)\s*$/);
-      if (pureMatch && pureMatch[1]) {
-        const expr = pureMatch[1].replace(/,/g, '').trim();
-        const res = evaluateExpression(expr, { decimals: 2 });
-        if (res.ok) {
-          evaluatedCount++;
-          return `${line.trim()} = ${Number(res.value).toLocaleString('en-IN')}`;
-        }
-      }
-      return line;
-    });
+    update({ ...note, content });
+  }
 
-    if (evaluatedCount > 0) {
-      updateNotebookState({
-        ...notebook,
-        content: lines.join('\n'),
-        updatedAt: new Date().toISOString(),
-      });
-      showToast({ message: `Calculated ${evaluatedCount} expression${evaluatedCount > 1 ? 's' : ''} in note` });
-    } else {
-      showToast({ message: 'Tip: End any math line with "=" (e.g. 12 * 4200 =) to auto-calculate' });
-    }
-  };
-
-  // Quick scratchpad calculator evaluation
-  const handleQuickCalcChange = (val: string) => {
-    setQuickCalcExpr(val);
-    const clean = val.replace(/,/g, '').trim();
-    if (!clean) {
-      setQuickCalcResult('');
-      return;
-    }
-    const res = evaluateExpression(clean, { decimals: 2 });
-    if (res.ok) {
-      setQuickCalcResult(Number(res.value).toLocaleString('en-IN'));
-    } else {
-      setQuickCalcResult('');
-    }
-  };
-
-  // Add an extra calculation table inside the current note
-  const handleAddTableToNote = () => {
-    if (!notebook) return;
-    // If primary table has 0 columns (pure text note), initialize primary table first
-    if (notebook.columns.length === 0) {
-      const cols = createDefaultColumns();
-      const firstRow = computeRowCells(cols, {
-        id: `r-${Date.now()}`,
-        cells: {
-          desc: { raw: 'Item 1', value: 'Item 1' },
-          qty: { raw: '1', value: '1' },
-          rate: { raw: '0', value: '0' },
-          total: { raw: '{qty} * {rate}', value: '0' },
-        },
-      });
-      updateNotebookState({
-        ...notebook,
-        columns: cols,
-        rows: [firstRow],
-        updatedAt: new Date().toISOString(),
-      });
-      showToast({ message: 'Calculation table added to note' });
-      return;
-    }
-
-    const existingTables = Array.isArray(notebook.tables) ? notebook.tables : [];
-    const cols = createDefaultColumns();
-    const firstRow = computeRowCells(cols, {
-      id: `r-${Date.now()}`,
-      cells: {
-        desc: { raw: 'Item 1', value: 'Item 1' },
-        qty: { raw: '1', value: '1' },
-        rate: { raw: '0', value: '0' },
-        total: { raw: '{qty} * {rate}', value: '0' },
-      },
-    });
-    const newTable: NotebookTable = {
-      id: `tbl-${Date.now()}`,
-      title: `Calculation Table ${existingTables.length + 2}`,
-      columns: cols,
-      rows: [firstRow],
-    };
-    updateNotebookState({
-      ...notebook,
-      tables: [...existingTables, newTable],
-      updatedAt: new Date().toISOString(),
-    });
-    showToast({ message: 'Added new calculation table to note' });
-  };
-
-  const handleRemoveExtraTable = (tableId: string) => {
-    if (!notebook) return;
-    if (tableId === 'primary') {
-      updateNotebookState({
-        ...notebook,
-        columns: [],
-        rows: [],
-        updatedAt: new Date().toISOString(),
-      });
-      showToast({ message: 'Table removed from note' });
-      return;
-    }
-    const existingTables = Array.isArray(notebook.tables) ? notebook.tables : [];
-    updateNotebookState({
-      ...notebook,
-      tables: existingTables.filter((t) => t.id !== tableId),
-      updatedAt: new Date().toISOString(),
-    });
-    showToast({ message: 'Table removed from note' });
-  };
-
-  const getTableById = (tableId: string): { columns: NotebookColumn[]; rows: NotebookRow[] } | null => {
-    if (!notebook) return null;
-    if (tableId === 'primary') {
-      return { columns: notebook.columns, rows: notebook.rows };
-    }
-    const found = (notebook.tables || []).find((t) => t.id === tableId);
-    return found ? { columns: found.columns, rows: found.rows } : null;
-  };
-
-  const updateTableById = (
-    tableId: string,
-    updater: (tbl: { columns: NotebookColumn[]; rows: NotebookRow[] }) => {
-      columns: NotebookColumn[];
-      rows: NotebookRow[];
-    }
-  ) => {
-    if (!notebook) return;
-    if (tableId === 'primary') {
-      const next = updater({ columns: notebook.columns, rows: notebook.rows });
-      updateNotebookState({
-        ...notebook,
-        columns: next.columns,
-        rows: next.rows,
-        updatedAt: new Date().toISOString(),
-      });
-      return;
-    }
-    const updatedTables = (notebook.tables || []).map((t) => {
-      if (t.id !== tableId) return t;
-      const next = updater({ columns: t.columns, rows: t.rows });
-      return { ...t, columns: next.columns, rows: next.rows };
-    });
-    updateNotebookState({
-      ...notebook,
-      tables: updatedTables,
-      updatedAt: new Date().toISOString(),
-    });
-  };
-
-  // Start editing a cell
-  const startEditing = (rowId: string, colKey: string, tableId: string = 'primary') => {
-    const tbl = getTableById(tableId);
-    if (!tbl) return;
-    const col = tbl.columns.find((c) => c.key === colKey);
-    if (col?.type === 'computed') return;
-
-    const row = tbl.rows.find((r) => r.id === rowId);
-    const cell = row?.cells[colKey];
-    setEditingCell({ tableId, rowId, colKey });
-    setCellInput(cell?.raw ?? '');
-  };
-
-  // Commit editing a cell
-  const commitCellEdit = () => {
-    if (!editingCell || !notebook) {
-      setEditingCell(null);
-      return;
-    }
-
-    const { tableId, rowId, colKey } = editingCell;
-    const tbl = getTableById(tableId);
-    if (!tbl) {
-      setEditingCell(null);
-      return;
-    }
-
-    const rawVal = cellInput.trim();
-    let evaluatedVal = rawVal;
-    const col = tbl.columns.find((c) => c.key === colKey);
-
-    if (col?.type === 'number' || /[+\-*×/÷()]/.test(rawVal)) {
-      const res = evaluateExpression(rawVal, { decimals: col?.decimals ?? 2 });
-      if (res.ok) {
-        evaluatedVal = res.value;
-      }
-    }
-
-    updateTableById(tableId, (current) => ({
-      columns: current.columns,
-      rows: current.rows.map((row) => {
-        if (row.id !== rowId) return row;
-        const updatedCells = {
-          ...row.cells,
-          [colKey]: {
-            raw: rawVal,
-            value: evaluatedVal,
-          },
-        };
-        return computeRowCells(current.columns, {
-          ...row,
-          cells: updatedCells,
-        });
-      }),
-    }));
-
-    setEditingCell(null);
-  };
-
-  // Insert math operator into active cell
-  const handleOperatorClick = (op: string) => {
-    if (!editingCell) return;
-    if (op === 'C') {
-      setCellInput('');
-    } else {
-      setCellInput((prev) => prev + op);
-    }
-    if (activeInputRef.current) {
-      activeInputRef.current.focus();
-    }
-  };
-
-  // Add a new row
-  const handleAddRow = (tableId: string = 'primary') => {
-    const tbl = getTableById(tableId);
-    if (!tbl) return;
-    const newRowId = `r-${Date.now()}`;
-    const emptyCells: NotebookRow['cells'] = {};
-
-    tbl.columns.forEach((col) => {
-      emptyCells[col.key] = {
-        raw: col.type === 'number' ? '0' : '',
-        value: col.type === 'number' ? '0' : '',
-      };
-    });
-
-    const newRow = computeRowCells(tbl.columns, {
-      id: newRowId,
-      cells: emptyCells,
-    });
-
-    updateTableById(tableId, (current) => ({
-      columns: current.columns,
-      rows: [...current.rows, newRow],
-    }));
-    showToast({ message: 'Row added' });
-  };
-
-  // Delete a row
-  const handleDeleteRow = (rowId: string, tableId: string = 'primary') => {
-    updateTableById(tableId, (current) => ({
-      columns: current.columns,
-      rows: current.rows.filter((r) => r.id !== rowId),
-    }));
-    showToast({ message: 'Row deleted' });
-  };
-
-  // Open Column Config Sheet
-  const openColumnConfig = (col?: NotebookColumn, tableId: string = 'primary') => {
-    setActiveTableForCol(tableId);
-    if (col) {
-      setEditingColumn(col);
-      setColTitle(col.title);
-      setColType(col.type);
-      setColFormula(col.formula ?? '');
-      setColTotal(col.total ?? null);
-    } else {
-      setEditingColumn(null);
-      setColTitle('');
-      setColType('number');
-      setColFormula('');
-      setColTotal('sum');
-    }
-    setColumnSheetOpen(true);
-  };
-
-  // Save Column Config
-  const handleSaveColumn = () => {
-    const tbl = getTableById(activeTableForCol);
-    if (!tbl || !colTitle.trim()) return;
-
-    let updatedColumns: NotebookColumn[];
-
-    if (editingColumn) {
-      updatedColumns = tbl.columns.map((c) => {
-        if (c.id !== editingColumn.id) return c;
-        return {
-          ...c,
-          title: colTitle.trim(),
-          type: colType,
-          formula: colType === 'computed' ? colFormula.trim() : undefined,
-          total: colTotal,
-        };
-      });
-    } else {
-      const baseKey =
-        colTitle.toLowerCase().replace(/[^a-z0-9]/g, '') || `col_${tbl.columns.length + 1}`;
-      const existingKeys = new Set(tbl.columns.map((c) => c.key));
-      let uniqueKey = baseKey;
-      let suffix = 2;
-      while (existingKeys.has(uniqueKey)) {
-        uniqueKey = `${baseKey}_${suffix}`;
-        suffix += 1;
-      }
-      const newCol: NotebookColumn = {
-        id: `c-${Date.now()}`,
-        key: uniqueKey,
-        title: colTitle.trim(),
-        type: colType,
-        formula: colType === 'computed' ? colFormula.trim() : undefined,
-        total: colTotal,
-        decimals: 2,
-      };
-      updatedColumns = [...tbl.columns, newCol];
-    }
-
-    updateTableById(activeTableForCol, (current) => ({
-      columns: updatedColumns,
-      rows: current.rows.map((row) => computeRowCells(updatedColumns, row)),
-    }));
-
-    setColumnSheetOpen(false);
-    showToast({ message: editingColumn ? 'Column updated' : 'Column added' });
-  };
-
-  // Delete column
-  const handleDeleteColumn = (colId: string) => {
-    const tbl = getTableById(activeTableForCol);
-    if (!tbl) return;
-    const colToDelete = tbl.columns.find((c) => c.id === colId);
-    if (!colToDelete) return;
-
-    const updatedColumns = tbl.columns.filter((c) => c.id !== colId);
-    updateTableById(activeTableForCol, (current) => ({
-      columns: updatedColumns,
-      rows: current.rows.map((row) => {
-        const newCells = { ...row.cells };
-        delete newCells[colToDelete.key];
-        return computeRowCells(updatedColumns, {
-          ...row,
-          cells: newCells,
-        });
-      }),
-    }));
-
-    setColumnSheetOpen(false);
-    showToast({ message: 'Column removed' });
-  };
-
-  // Create new note / worksheet
-  const handleCreateWorksheet = () => {
-    if (!newTitle.trim()) return;
-
-    const targetCompanyId =
-      currentCompanyId === 'all' || !currentCompanyId ? companies[0]?.id || '' : currentCompanyId;
-    const ownerId = currentUser?.id || 'staff';
-    const defaultCols = newNoteWithTable ? createDefaultColumns() : [];
-    const defaultRows = newNoteWithTable
-      ? [
-          computeRowCells(defaultCols, {
-            id: 'r-new-1',
-            cells: {
-              desc: { raw: 'Opening Batch', value: 'Opening Batch' },
-              qty: { raw: '10*5', value: '50' },
-              rate: { raw: '800', value: '800' },
-              total: { raw: '{qty} * {rate}', value: '40000' },
-            },
-          }),
-        ]
-      : [];
-
-    const newNb: Notebook = {
-      id: `nb-${ownerId}-${Date.now()}`,
-      companyId: targetCompanyId,
-      userId: ownerId,
-      title: newTitle.trim(),
-      content: '',
-      tables: [],
-      updatedAt: new Date().toISOString(),
-      updatedBy: ownerId,
-      columns: defaultCols,
-      rows: defaultRows,
-    };
-
-    saveMutation.mutate(newNb);
-    setActiveNotebookId(newNb.id);
-    setNotebook(newNb);
-    setNewSheetOpen(false);
-    setNewTitle('');
-    showToast({ message: 'New note created' });
-  };
-
-  // CSV Export
-  const handleExportCSV = () => {
-    if (!notebook) return;
-    const csvContent = exportNotebookToCSV(notebook);
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+  function exportCSV(table: NotebookTable) {
+    if (!note) return;
+    const url = URL.createObjectURL(new Blob([exportNotebookToCSV({ ...note, columns: table.columns, rows: table.rows })], { type: 'text/csv;charset=utf-8;' }));
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `${notebook.title.replace(/\s+/g, '_')}.csv`);
+    const name = table.id === 'primary' ? note.title : table.title;
+    link.download = `${name.trim().replace(/\s+/g, '_') || 'Notebook'}.csv`;
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
+    link.remove();
     URL.revokeObjectURL(url);
+    setExportOpen(false);
     showToast({ message: 'Exported CSV' });
-  };
-
-  const filteredNotebooks = notebooks.filter(
-    (n) =>
-      n.title.toLowerCase().includes(noteSearch.toLowerCase()) ||
-      (n.content && n.content.toLowerCase().includes(noteSearch.toLowerCase()))
-  );
-
-  // Render an interactive calculation table block
-  const renderCalculationTable = (
-    tableId: string,
-    tableTitle: string,
-    columns: NotebookColumn[],
-    rows: NotebookRow[],
-    isPrimary: boolean
-  ) => (
-    <div
-      key={tableId}
-      className="bg-surface rounded-ios-card border border-separator/40 shadow-[0_1px_3px_rgba(0,0,0,0.04)] overflow-hidden flex flex-col"
-    >
-      {/* Table Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-fill/25 border-b border-separator/40">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
-            <FileSpreadsheet className="w-4 h-4" />
-          </div>
-          {isPrimary ? (
-            <span className="text-footnote font-bold text-label">Calculation Table</span>
-          ) : (
-            <input
-              type="text"
-              value={tableTitle}
-              onChange={(e) => {
-                const nextTitle = e.target.value;
-                const updatedTables = (notebook?.tables || []).map((t) =>
-                  t.id === tableId ? { ...t, title: nextTitle } : t
-                );
-                if (notebook) {
-                  setNotebook({ ...notebook, tables: updatedTables });
-                }
-              }}
-              onBlur={() => notebook && saveMutation.mutate(notebook)}
-              className="bg-transparent text-footnote font-bold text-label focus:outline-none focus:underline"
-            />
-          )}
-          <span className="text-caption text-label-3 tabular-nums">
-            ({rows.length} {rows.length === 1 ? 'row' : 'rows'})
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant="tinted"
-            size="small"
-            onClick={() => handleAddRow(tableId)}
-            className="flex items-center gap-1 h-7 px-2.5 text-caption font-semibold"
-          >
-            <Plus className="w-3.5 h-3.5 stroke-[2.2]" />
-            <span>{isPrimary ? 'Add Row' : 'Row'}</span>
-          </Button>
-
-          <Button
-            variant="tinted"
-            size="small"
-            onClick={() => openColumnConfig(undefined, tableId)}
-            className="flex items-center gap-1 h-7 px-2.5 text-caption font-semibold"
-          >
-            <Plus className="w-3.5 h-3.5 stroke-[2.2]" />
-            <span>{isPrimary ? 'Add Column' : 'Column'}</span>
-          </Button>
-
-          <button
-            type="button"
-            onClick={() => handleRemoveExtraTable(tableId)}
-            className="p-1.5 text-label-3 hover:text-danger hover:bg-danger/10 active:opacity-60 rounded-lg transition-colors"
-            title="Remove Table from Note"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Interactive Calculation Grid */}
-      <div className="overflow-x-auto max-w-full">
-        <table className="w-full border-collapse text-left text-subhead">
-          <thead>
-            <tr className="bg-fill/25 border-b border-separator/40 text-footnote font-semibold text-label-2">
-              <th className="py-2.5 px-3 w-10 text-center border-r border-separator/30">#</th>
-              {columns.map((col) => {
-                const isComputed = col.type === 'computed';
-                return (
-                  <th
-                    key={col.id}
-                    onClick={() => openColumnConfig(col, tableId)}
-                    className="py-2.5 px-3 border-r border-separator/30 hover:bg-fill/40 cursor-pointer select-none transition-colors whitespace-nowrap"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-label font-semibold">{col.title}</span>
-                      <div className="flex items-center gap-1">
-                        {isComputed && (
-                          <Badge variant="secondary" size="sm" className="font-mono text-[10px] px-1.5 py-0">
-                            fx
-                          </Badge>
-                        )}
-                        <Settings2 className="w-3.5 h-3.5 text-label-3 hover:text-label" />
-                      </div>
-                    </div>
-                  </th>
-                );
-              })}
-              <th className="w-10 text-center py-2.5 px-2"></th>
-            </tr>
-          </thead>
-
-          <tbody className="divide-y divide-separator/30 text-body">
-            {rows.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={columns.length + 2}
-                  className="p-8 text-center text-label-2 text-subhead"
-                >
-                  No calculation rows yet. Tap "+ Add Row" above to start.
-                </td>
-              </tr>
-            ) : (
-              rows.map((row, rowIdx) => (
-                <tr key={row.id} className="hover:bg-fill/10 transition-colors group">
-                  <td className="py-2.5 px-3 text-center text-footnote font-mono text-label-3 border-r border-separator/30 select-none bg-fill/5 tabular-nums">
-                    {rowIdx + 1}
-                  </td>
-
-                  {columns.map((col) => {
-                    const isEditing =
-                      editingCell?.tableId === tableId &&
-                      editingCell?.rowId === row.id &&
-                      editingCell?.colKey === col.key;
-                    const cell = row.cells[col.key];
-                    const isComputed = col.type === 'computed';
-                    const isNumber = col.type === 'number';
-
-                    if (isEditing) {
-                      return (
-                        <td
-                          key={col.id}
-                          className="p-0 border-r border-separator/30 bg-accent-soft/20"
-                        >
-                          <div className="flex items-center h-full px-2 py-1.5">
-                            <input
-                              ref={activeInputRef}
-                              type="text"
-                              value={cellInput}
-                              onChange={(e) => setCellInput(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') commitCellEdit();
-                                if (e.key === 'Escape') setEditingCell(null);
-                              }}
-                              onBlur={commitCellEdit}
-                              className="w-full bg-surface border border-accent rounded-lg px-2 py-1 text-subhead font-mono text-label focus:outline-none shadow-xs"
-                            />
-                          </div>
-                        </td>
-                      );
-                    }
-
-                    return (
-                      <td
-                        key={col.id}
-                        onClick={() => startEditing(row.id, col.key, tableId)}
-                        className={`py-2.5 px-3 border-r border-separator/30 transition-colors cursor-pointer select-none whitespace-nowrap ${
-                          isComputed
-                            ? 'bg-fill/10 font-mono text-label font-semibold cursor-default'
-                            : 'hover:bg-fill/25 text-label'
-                        } ${isNumber ? 'text-right font-mono' : ''}`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate tabular-nums font-medium">
-                            {cell?.value || cell?.raw || '—'}
-                          </span>
-                          {cell?.raw && cell.raw !== cell.value && !isComputed && (
-                            <span className="text-[10px] text-label-3 font-mono">
-                              ({cell.raw})
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                    );
-                  })}
-
-                  <td className="py-2 px-2 text-center">
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteRow(row.id, tableId)}
-                      className="opacity-0 group-hover:opacity-100 p-1 text-label-3 hover:text-danger hover:bg-danger/10 rounded transition-all"
-                      title="Delete Row"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-
-          {rows.length > 0 && (
-            <tfoot>
-              <tr className="bg-fill/25 border-t border-separator/40 font-semibold text-footnote">
-                <td className="py-3 px-3 text-center text-label-2 border-r border-separator/30">
-                  <Sigma className="w-4 h-4 mx-auto text-accent" />
-                </td>
-                {columns.map((col) => {
-                  const totalVal = computeColumnTotal(col, rows);
-                  const isNumber = col.type === 'number' || col.type === 'computed';
-
-                  return (
-                    <td
-                      key={col.id}
-                      className={`py-3 px-3 border-r border-separator/30 text-label whitespace-nowrap ${
-                        isNumber ? 'text-right font-mono' : ''
-                      }`}
-                    >
-                      {totalVal ? (
-                        <div className="flex items-center justify-end gap-1.5">
-                          <Badge variant="secondary" size="sm" className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0">
-                            {col.total}
-                          </Badge>
-                          <span className="tabular-nums font-bold text-headline">
-                            {totalVal}
-                          </span>
-                        </div>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                  );
-                })}
-                <td></td>
-              </tr>
-            </tfoot>
-          )}
-        </table>
-      </div>
-    </div>
-  );
-
-  if (isLoading && !notebook) {
-    return (
-      <LargeTitleScreen title="Notebook">
-        <div className="p-8 text-center text-label-2 text-subhead">
-          Loading calculation notebook...
-        </div>
-      </LargeTitleScreen>
-    );
   }
 
-  if (!notebook) {
+  function renderLibrary() {
     return (
-      <LargeTitleScreen
-        title="Notebook"
-        headerAction={
-          <Button variant="primary" size="small" onClick={() => setNewSheetOpen(true)}>
-            <Plus className="w-4 h-4 mr-1" />
-            New Note
-          </Button>
-        }
-      >
-        <div className="p-12 text-center text-label-2 text-subhead">
-          <p className="mb-4">No notes or calculation worksheets found.</p>
-          <Button variant="primary" size="default" onClick={() => setNewSheetOpen(true)}>
-            <Plus className="w-4 h-4 mr-1.5" />
-            Create First Note
-          </Button>
+      <div className="min-w-0">
+        <div className="relative">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-label-3" />
+          <input className={`${field} pl-9`} type="search" aria-label="Search notes" placeholder="Search notes"
+            value={search} onChange={event => setSearch(event.target.value)} />
         </div>
-      </LargeTitleScreen>
+        <div className="mt-3 grid gap-1">
+          {notesQuery.isLoading && !list.length ? (
+            <p role="status" className="px-2 py-3 text-footnote text-label-2">Loading notes…</p>
+          ) : filtered.length ? filtered.map(item => {
+            const hasTable = item.columns.length || (item.tables?.length ?? 0);
+            const Icon = hasTable ? Table2 : FileText;
+            return (
+              <button key={item.id} type="button" onClick={() => selectNote(item)} aria-current={item.id === note?.id || undefined}
+                className={`flex min-h-12 min-w-0 items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${item.id === note?.id ? 'bg-accent-soft text-accent' : 'text-label hover:bg-fill'}`}>
+                <Icon aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
+                <span className="min-w-0">
+                  <span className="line-clamp-2 text-subhead font-semibold [overflow-wrap:anywhere]">{item.title || 'Untitled note'}</span>
+                  {companyId === 'all' && companyNames.get(item.companyId) && (
+                    <span className="block truncate text-footnote text-label-2">{companyNames.get(item.companyId)}</span>
+                  )}
+                  {companyId !== 'all' && item.content && <span className="block truncate text-footnote text-label-2">{item.content}</span>}
+                  {drafts.get(item.id)?.status === 'error' && <span className="block text-footnote text-danger">Unsaved changes</span>}
+                </span>
+              </button>
+            );
+          }) : <p className="px-2 py-3 text-footnote text-label-2">{search.trim() ? 'No matching notes.' : 'No notes yet.'}</p>}
+        </div>
+      </div>
     );
   }
-
-  const activeColTable = getTableById(activeTableForCol) || {
-    columns: notebook.columns,
-    rows: notebook.rows,
-  };
 
   return (
-    <LargeTitleScreen
-      title="Notebook"
-      contentClassName="max-w-5xl"
-      headerAction={
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant="tinted"
-            size="small"
-            disabled={history.length === 0}
-            onClick={handleUndo}
-            aria-label="Undo"
-            className="w-9 h-9 p-0 flex items-center justify-center"
-          >
-            <Undo2 className="w-4 h-4" />
+    <LargeTitleScreen title="Notebook" contentClassName="max-w-[90rem]" headerAction={canEdit && (
+      <Button size="small" type="button" onClick={startNote} className="min-h-10 gap-1.5">
+        <Plus aria-hidden="true" className="h-4 w-4" /> New note
+      </Button>
+    )}>
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(12rem,16.5rem)_minmax(0,1fr)]">
+        <aside aria-label="Notes" className="workspace-panel hidden min-w-0 p-3 lg:block">
+          <h2 className="mb-3 px-1 text-headline font-semibold">Notes</h2>
+          {renderLibrary()}
+        </aside>
+        <div className="grid min-w-0 gap-4">
+          <Button variant="tinted" onClick={() => setBrowse(true)} type="button"
+            className="min-h-11 w-full justify-between gap-2 lg:hidden">
+            <span className="flex min-w-0 items-center gap-2"><BookOpen aria-hidden="true" className="h-4 w-4 shrink-0" /> Browse notes</span>
+            <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0" />
           </Button>
 
-          <Button
-            variant="tinted"
-            size="small"
-            disabled={future.length === 0}
-            onClick={handleRedo}
-            aria-label="Redo"
-            className="w-9 h-9 p-0 flex items-center justify-center"
-          >
-            <Redo2 className="w-4 h-4" />
-          </Button>
-
-          <Button size="small" onClick={handleExportCSV} className="flex items-center gap-1">
-            <Download className="w-4 h-4 stroke-[2.2]" />
-            <span className="hidden sm:inline">CSV</span>
-          </Button>
-        </div>
-      }
-    >
-      {/* Top Notes Strip (Google Keep / Google Docs Note Switcher + Search + New Note) */}
-      <div className="flex flex-col gap-3 bg-surface p-4 rounded-ios-card border border-separator/40 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-label-3 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              placeholder="Search notes, party calculations, or items..."
-              value={noteSearch}
-              onChange={(e) => setNoteSearch(e.target.value)}
-              className="w-full h-9 pl-9 pr-3 bg-fill/30 border border-separator/40 rounded-xl text-footnote text-label placeholder:text-label-3 focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent"
-            />
-          </div>
-
-          <div className="flex items-center gap-2">
-            <select
-              value={activeNotebookId}
-              onChange={(e) => setActiveNotebookId(e.target.value)}
-              className="bg-fill/40 border border-separator/40 rounded-xl px-3 py-1.5 text-footnote font-semibold text-label focus:outline-none cursor-pointer max-w-[220px] truncate"
-            >
-              {notebooks.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.title}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setNewSheetOpen(true)}
-              className="h-9 px-3 rounded-xl bg-accent text-white flex items-center gap-1.5 font-semibold text-footnote hover:opacity-90 active:scale-[0.98] transition-all shrink-0 shadow-xs"
-              title="New Note"
-            >
-              <Plus className="w-4 h-4 stroke-[2.5]" />
-              <span>New Note</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Horizontal Note Cards Strip */}
-        {filteredNotebooks.length > 1 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-            {filteredNotebooks.map((n) => {
-              const isSelected = n.id === notebook.id;
-              return (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveNotebookId(n.id);
-                    setNotebook(n);
-                  }}
-                  className={`px-3 py-2 rounded-xl border text-left transition-all shrink-0 max-w-[210px] flex flex-col gap-0.5 ${
-                    isSelected
-                      ? 'bg-accent-soft/60 border-accent/40 text-label shadow-xs'
-                      : 'bg-fill/25 border-separator/40 text-label-2 hover:bg-fill/50 hover:text-label'
-                  }`}
-                >
-                  <span className="text-footnote font-bold truncate">{n.title}</span>
-                  <span className="text-[11px] text-label-3 truncate tabular-nums">
-                    {n.content
-                      ? n.content.slice(0, 35)
-                      : `${n.rows.length} rows · ${n.columns.length} cols`}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Main Google Docs / Keep Note Canvas */}
-      <div className="bg-surface rounded-ios-card border border-separator/40 shadow-[0_1px_3px_rgba(0,0,0,0.04)] p-4 sm:p-5 flex flex-col gap-3.5">
-        {/* Editable Note Title Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-separator/40 pb-3">
-          <div className="flex items-center gap-2.5 flex-1 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
-              <FileText className="w-4 h-4" />
+          {notesQuery.isError && !note ? (
+            <div role="alert" className="workspace-panel p-6 text-center text-subhead">
+              <p>Could not load notes.</p>
+              <Button variant="tinted" size="small" className="mt-3" onClick={() => void notesQuery.refetch()}>Try again</Button>
             </div>
-            <div className="flex flex-col flex-1 min-w-0">
-              <input
-                type="text"
-                value={notebook.title}
-                onChange={(e) => handleNoteTitleChange(e.target.value)}
-                onBlur={handleNoteTitleBlur}
-                placeholder="Note Title..."
-                className="text-headline font-bold text-label bg-transparent focus:outline-none w-full truncate"
-              />
-              <span className="text-caption text-label-3">
-                Auto-saved · Private to your account ·{' '}
-                <span className="hidden sm:inline">{notebook.title}</span>
-              </span>
+          ) : !note ? (
+            <div className="workspace-panel grid justify-items-center gap-3 px-5 py-16 text-center">
+              <BookOpen aria-hidden="true" className="h-6 w-6 text-accent" />
+              <h2 className="text-title font-semibold">{notesQuery.isLoading ? 'Loading notes…' : 'No notes yet'}</h2>
+              {!notesQuery.isLoading && canEdit && <Button onClick={startNote}>Create a note</Button>}
             </div>
-          </div>
-
-          {notebooks.length > 1 && (
-            <button
-              type="button"
-              onClick={() => deleteMutation.mutate(notebook.id)}
-              className="p-2 text-label-3 hover:text-danger hover:bg-danger/10 rounded-xl transition-colors"
-              title="Delete Note"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Rich Note Formatting & Calculation Action Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-fill/25 p-2 rounded-xl border border-separator/30">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <button
-              type="button"
-              onClick={() => insertIntoNote('• ')}
-              className="px-2.5 py-1.5 rounded-lg bg-surface border border-separator/40 text-caption font-semibold text-label hover:border-accent hover:text-accent flex items-center gap-1 shadow-xs"
-            >
-              <List className="w-3.5 h-3.5 text-accent" />
-              <span>Bullet</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => insertIntoNote('☐ ')}
-              className="px-2.5 py-1.5 rounded-lg bg-surface border border-separator/40 text-caption font-semibold text-label hover:border-accent hover:text-accent flex items-center gap-1 shadow-xs"
-            >
-              <ListChecks className="w-3.5 h-3.5 text-accent" />
-              <span>Checklist</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                insertIntoNote(`📅 ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}: `)
-              }
-              className="px-2.5 py-1.5 rounded-lg bg-surface border border-separator/40 text-caption font-semibold text-label hover:border-accent hover:text-accent flex items-center gap-1 shadow-xs"
-            >
-              <Calendar className="w-3.5 h-3.5 text-accent" />
-              <span>Date</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleEvaluateInlineNoteMath}
-              className="px-2.5 py-1.5 rounded-lg bg-accent-soft text-accent border border-accent/20 text-caption font-bold hover:bg-accent hover:text-white transition-colors flex items-center gap-1 shadow-xs"
-              title="Calculate any math expression ending with = inside your note"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Calculate Note Math (=)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleAddTableToNote}
-              className="px-2.5 py-1.5 rounded-lg bg-accent text-white text-caption font-semibold hover:opacity-90 active:scale-[0.98] flex items-center gap-1 shadow-xs"
-            >
-              <TableIcon className="w-3.5 h-3.5" />
-              <span>+ Add Calculation Table</span>
-            </button>
-          </div>
-
-          {/* Inline Instant Calculator Scratchpad */}
-          <div className="flex items-center gap-1.5 bg-surface px-2.5 py-1 rounded-lg border border-separator/40 shadow-xs w-full sm:w-auto">
-            <Calculator className="w-3.5 h-3.5 text-accent shrink-0" />
-            <input
-              type="text"
-              value={quickCalcExpr}
-              onChange={(e) => handleQuickCalcChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && quickCalcResult) {
-                  insertIntoNote(`${quickCalcExpr.trim()} = ₹${quickCalcResult}`);
-                  setQuickCalcExpr('');
-                  setQuickCalcResult('');
-                }
-              }}
-              placeholder="Quick calc: e.g. 4500*12"
-              className="text-caption font-mono text-label bg-transparent focus:outline-none w-36 sm:w-40"
-            />
-            {quickCalcResult && (
-              <button
-                type="button"
-                onClick={() => {
-                  insertIntoNote(`${quickCalcExpr.trim()} = ₹${quickCalcResult}`);
-                  setQuickCalcExpr('');
-                  setQuickCalcResult('');
-                }}
-                className="text-caption font-mono font-bold text-accent bg-accent-soft px-1.5 py-0.5 rounded hover:opacity-80"
-                title="Click to insert into note"
-              >
-                = {quickCalcResult} ↵
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Freeform Note Writing Area (Google Keep / Docs style) */}
-        <textarea
-          ref={noteTextareaRef}
-          rows={5}
-          value={notebook.content ?? ''}
-          onChange={(e) => handleNoteContentChange(e.target.value)}
-          placeholder="Write notes here..."
-          className="w-full p-3.5 bg-fill/15 border border-separator/40 rounded-xl text-body text-label placeholder:text-label-3 leading-relaxed focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent focus:bg-surface transition-all resize-y min-h-[120px]"
-        />
-      </div>
-
-      {/* Primary Calculation Table (if present) */}
-      {notebook.columns.length > 0 &&
-        renderCalculationTable('primary', notebook.title, notebook.columns, notebook.rows, true)}
-
-      {/* Additional Calculation Tables Added to Note */}
-      {Array.isArray(notebook.tables) &&
-        notebook.tables.map((tbl) =>
-          renderCalculationTable(tbl.id, tbl.title, tbl.columns, tbl.rows, false)
-        )}
-
-      {/* Touch-Friendly Math Operator Quick Bar */}
-      <div className="sticky bottom-20 md:bottom-6 z-30 bg-surface/90 backdrop-blur-md p-2 rounded-ios-card border border-separator/40 shadow-[0_4px_16px_rgba(0,0,0,0.08)] flex items-center justify-between gap-1.5 max-w-lg mx-auto w-full">
-        <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
-          {['+', '-', '×', '÷', '(', ')', '.', 'C'].map((op) => (
-            <button
-              key={op}
-              type="button"
-              onClick={() => handleOperatorClick(op)}
-              className={`h-10 min-w-10 px-2.5 rounded-xl font-bold font-mono text-headline transition-all active:scale-95 shadow-xs border ${
-                op === 'C'
-                  ? 'bg-danger/10 text-danger border-danger/20 hover:bg-danger/20'
-                  : 'bg-fill/40 text-label border-separator/40 hover:bg-fill/80'
-              }`}
-            >
-              {op}
-            </button>
-          ))}
-        </div>
-
-        {editingCell ? (
-          <Button
-            size="small"
-            onClick={commitCellEdit}
-            className="h-10 px-3 shrink-0 flex items-center gap-1 font-semibold"
-          >
-            <Check className="w-4 h-4 stroke-[2.5]" />
-            <span>Apply</span>
-          </Button>
-        ) : (
-          <span className="text-caption text-label-3 px-2 hidden sm:inline">
-            Tap any cell to calculate
-          </span>
-        )}
-      </div>
-
-      {/* Column Config Sheet */}
-      <Sheet
-        open={columnSheetOpen}
-        onOpenChange={setColumnSheetOpen}
-        title={editingColumn ? 'Edit Column' : 'Add Column'}
-        description="Configure column data type and formulas"
-      >
-        <div className="flex flex-col gap-4 pt-2">
-          <div>
-            <label className="text-caption font-semibold uppercase text-label-2 mb-1 block">
-              Column Title
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. Total Amount"
-              value={colTitle}
-              onChange={(e) => setColTitle(e.target.value)}
-              className="w-full h-11 px-3 bg-surface border border-separator/40 rounded-xl text-subhead text-label focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
-            />
-          </div>
-
-          <div>
-            <label className="text-caption font-semibold uppercase text-label-2 mb-1 block">
-              Column Type
-            </label>
-            <select
-              value={colType}
-              onChange={(e) => setColType(e.target.value as NotebookColumn['type'])}
-              className="w-full h-11 px-3 bg-surface border border-separator/40 rounded-xl text-subhead text-label focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
-            >
-              <option value="number">Number (supports math like 10*2)</option>
-              <option value="computed">Computed Formula (e.g. {'{qty} * {rate}'})</option>
-              <option value="text">Text</option>
-              <option value="date">Date</option>
-              <option value="party">Party / Customer</option>
-              <option value="item">Stock Item</option>
-            </select>
-          </div>
-
-          {colType === 'computed' && (
-            <div className="flex flex-col gap-2">
-              <label className="text-caption font-semibold uppercase text-label-2 block">
-                Formula Expression
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. {qty} * {rate}"
-                value={colFormula}
-                onChange={(e) => setColFormula(e.target.value)}
-                className="w-full h-11 px-3 bg-surface border border-separator/40 rounded-xl font-mono text-subhead text-label focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
-              />
-              <span className="text-caption text-label-3">Insert column variables:</span>
-              <div className="flex flex-wrap gap-1.5">
-                {activeColTable.columns
-                  .filter((c) => c.id !== editingColumn?.id && c.type !== 'computed')
-                  .map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setColFormula((f) => f + `{${c.key}}`)}
-                      className="text-caption font-mono font-semibold bg-fill px-2 py-1 rounded-md text-accent hover:bg-accent-soft transition-colors"
-                    >
-                      {`{${c.key}}`} ({c.title})
-                    </button>
-                  ))}
+          ) : (
+            <>
+              <div className="workspace-panel min-w-0 px-4 pt-4 sm:px-5">
+                <div className="flex min-w-0 items-start justify-between gap-2">
+                  {canEdit ? (
+                    <input type="text" aria-label="Note title" value={note.title} placeholder="Untitled note"
+                      onChange={event => update({ ...note, title: event.target.value }, { typing: true })}
+                      onBlur={() => finishTyping(note.id)}
+                      className="min-h-11 min-w-0 flex-1 rounded-md bg-transparent px-0.5 text-[1.35rem] font-semibold tracking-tight text-label" />
+                  ) : <h2 className="min-w-0 py-2 text-title font-semibold [overflow-wrap:anywhere]">{note.title}</h2>}
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger asChild>
+                      <button type="button" aria-label="Note actions" className="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-label-2 hover:bg-fill">
+                        <MoreHorizontal aria-hidden="true" className="h-5 w-5" />
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content align="end" sideOffset={6} className="workspace-panel z-50 min-w-44 p-1">
+                        <DropdownMenu.Item onSelect={() => tables.length === 1 && tables[0] ? exportCSV(tables[0]) : setExportOpen(true)} disabled={tables.length === 0} className={`${menuItem} data-[disabled]:opacity-40`}>
+                          <Download aria-hidden="true" className="h-4 w-4" /> Export CSV
+                        </DropdownMenu.Item>
+                        {canEdit && api.notebooks.delete && (
+                          <DropdownMenu.Item disabled={draft?.status === 'saving'} onSelect={() => setConfirmDelete(note)} className={`${menuItem} text-danger data-[disabled]:opacity-40`}>
+                            <Trash2 aria-hidden="true" className="h-4 w-4" /> Delete note
+                          </DropdownMenu.Item>
+                        )}
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                </div>
+                <div className="mb-2 flex min-h-6 items-center text-footnote text-label-2">
+                  <div className="flex items-center gap-2" role="status">
+                    {canEdit ? <span className={draft?.status === 'error' ? 'text-danger' : ''}>
+                      {draft?.status === 'error' ? 'Changes not saved' : draft ? 'Saving…' : 'Saved'}
+                    </span> : <span>View only</span>}
+                    {draft?.status === 'error' && <button type="button" className="font-semibold text-accent underline" onClick={() => save(draft.note)}>Retry</button>}
+                  </div>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 border-t border-separator">
+                  <div role="group" aria-label="Note view" className="flex min-w-0 gap-4">
+                    {([['notes', 'Note'], ['tables', 'Tables']] as const).map(([id, label]) => (
+                      <button key={id} type="button" onClick={() => setView(id)} aria-pressed={activeView === id}
+                        className={`min-h-11 border-b-2 px-1 text-subhead font-semibold transition-colors ${activeView === id ? 'border-accent text-accent' : 'border-transparent text-label-2 hover:text-label'}`}>
+                        {label}{id === 'tables' && tables.length > 0 && <span className="ml-1.5 text-footnote font-medium">{tables.length}</span>}
+                      </button>
+                    ))}
+                  </div>
+                  {canEdit && (
+                    <div className="flex">
+                      <button type="button" aria-label="Undo" disabled={!history.length} onClick={() => restore('undo')}
+                        className="grid h-11 w-11 place-items-center rounded-lg hover:bg-fill disabled:opacity-30"><Undo2 className="h-4 w-4" /></button>
+                      <button type="button" aria-label="Redo" disabled={!future.length} onClick={() => restore('redo')}
+                        className="grid h-11 w-11 place-items-center rounded-lg hover:bg-fill disabled:opacity-30"><Redo2 className="h-4 w-4" /></button>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+
+              {activeView === 'notes' ? (
+                <section aria-label="Note content" className="workspace-panel min-w-0">
+                  {canEdit ? (
+                    <>
+                      <textarea aria-label="Note text" value={note.content ?? ''} placeholder="Write a note…"
+                        onChange={event => update({ ...note, content: event.target.value }, { typing: true })}
+                        onBlur={() => finishTyping(note.id)}
+                        className="block min-h-52 w-full resize-y rounded-t-[14px] bg-transparent px-4 py-4 text-base leading-relaxed text-label sm:px-5" />
+                      <div className="flex flex-wrap items-center gap-2 border-t border-separator px-4 py-3 sm:px-5">
+                        <DropdownMenu.Root>
+                          <DropdownMenu.Trigger asChild>
+                            <Button variant="tinted" size="small" type="button" className="min-h-10 gap-1.5">
+                              Insert <ChevronDown aria-hidden="true" className="h-4 w-4" />
+                            </Button>
+                          </DropdownMenu.Trigger>
+                          <DropdownMenu.Portal>
+                            <DropdownMenu.Content align="start" sideOffset={6} className="workspace-panel z-50 min-w-40 p-1">
+                              <DropdownMenu.Item className={menuItem} onSelect={() => insertIntoNote('• ')}>Bullet</DropdownMenu.Item>
+                              <DropdownMenu.Item className={menuItem} onSelect={() => insertIntoNote('☐ ')}>Checklist</DropdownMenu.Item>
+                              <DropdownMenu.Item className={menuItem} onSelect={() => insertIntoNote(new Date().toLocaleDateString('en-IN', { dateStyle: 'medium', timeZone: 'Asia/Kolkata' }))}>Today’s date</DropdownMenu.Item>
+                              <DropdownMenu.Item className={menuItem} onSelect={calculateNote}>Calculate expressions in note</DropdownMenu.Item>
+                            </DropdownMenu.Content>
+                          </DropdownMenu.Portal>
+                        </DropdownMenu.Root>
+                        <Button variant="tinted" size="small" type="button" className="min-h-10 gap-1.5" onClick={() => setCalculator(true)}>
+                          <Calculator aria-hidden="true" className="h-4 w-4" /> Calculator
+                        </Button>
+                      </div>
+                    </>
+                  ) : <p className="whitespace-pre-wrap break-words p-5 text-base">{note.content || 'No text in this note.'}</p>}
+                </section>
+              ) : (
+                <div className="grid min-w-0 gap-4">
+                  {!tables.length && <div className="workspace-panel px-5 py-9 text-center text-subhead text-label-2">No tables yet.</div>}
+                  {tables.map(table => (
+                    <NotebookTableView key={table.id} table={table} canEdit={canEdit}
+                      onAddRow={() => openRow(table)} onColumns={() => setTableSettings(table.id)}
+                      onOpenRow={(id, col) => openRow(table, table.rows.find(row => row.id === id), col)} />
+                  ))}
+                  {canEdit && (
+                    <Button type="button" variant="tinted" onClick={addTable} className="justify-self-start gap-1.5">
+                      <Plus aria-hidden="true" className="h-4 w-4" /> Add table
+                    </Button>
+                  )}
+                </div>
+              )}
+            </>
           )}
+        </div>
+      </div>
 
-          <div>
-            <label className="text-caption font-semibold uppercase text-label-2 mb-1 block">
-              Column Total Aggregation
+      <Sheet open={browse} onOpenChange={setBrowse} title="Browse notes">
+        {renderLibrary()}
+      </Sheet>
+
+      <Sheet open={Boolean(newNote)} onOpenChange={open => { if (!open) setNewNote(undefined); }} title="New note">
+        {newNote && <form className="grid gap-4" onSubmit={event => { event.preventDefault(); createNote(); }}>
+          <label className="grid gap-1 text-subhead font-medium">Title
+            <input className={field} autoFocus value={newNote.title} onChange={event => setNewNote({ ...newNote, title: event.target.value })} placeholder="e.g. December orders" />
+          </label>
+          {companyId === 'all' && (
+            <label className="grid gap-1 text-subhead font-medium">Company
+              <select className={field} value={newNote.companyId} onChange={event => setNewNote({ ...newNote, companyId: event.target.value })}>
+                <option value="" disabled>Choose a company</option>
+                {companies.map(company => <option key={company.id} value={company.id}>{company.name}</option>)}
+              </select>
             </label>
-            <select
-              value={colTotal ?? ''}
-              onChange={(e) =>
-                setColTotal(
-                  e.target.value === ''
-                    ? null
-                    : (e.target.value as 'sum' | 'avg' | 'count' | 'min' | 'max')
-                )
-              }
-              className="w-full h-11 px-3 bg-surface border border-separator/40 rounded-xl text-subhead text-label focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
-            >
-              <option value="">None (Don't total this column)</option>
-              <option value="sum">Sum (Total)</option>
-              <option value="avg">Average</option>
-              <option value="count">Count (Non-empty cells)</option>
-              <option value="min">Minimum</option>
-              <option value="max">Maximum</option>
-            </select>
-          </div>
+          )}
+          <fieldset className="grid grid-cols-2 gap-2">
+            <legend className="mb-2 text-subhead font-medium">Start with</legend>
+            {([['Blank note', false], ['Qty × Rate table', true]] as const).map(([label, withTable]) => (
+              <label key={label} className={`flex min-h-12 items-center gap-2 rounded-lg border p-2.5 text-subhead ${newNote.withTable === withTable ? 'border-accent bg-accent-soft' : 'border-separator'}`}>
+                <input type="radio" name="note-format" className="accent-accent" checked={newNote.withTable === withTable}
+                  onChange={() => setNewNote({ ...newNote, withTable })} /> {label}
+              </label>
+            ))}
+          </fieldset>
+          <Button type="submit" disabled={!newNote.title.trim() || !newNote.companyId}>Create note</Button>
+        </form>}
+      </Sheet>
 
-          <div className="flex gap-3 pt-3 border-t border-separator/30">
-            {editingColumn && (
-              <Button
-                variant="tinted"
-                onClick={() => handleDeleteColumn(editingColumn.id)}
-                className="text-danger border-danger/30 hover:bg-danger/10"
-              >
-                Delete Column
-              </Button>
+      <Sheet open={Boolean(rowDraft)} onOpenChange={open => { if (!open) setRowDraft(undefined); }}
+        title={rowDraft?.rowId ? 'Edit row' : 'Add row'} description={rowTable?.title}>
+        {rowDraft && rowTable && rowPreview && (
+          <form onSubmit={saveRow} className="grid gap-3">
+            {rowTable.columns.filter(column => column.type !== 'computed').map(column => (
+              <label key={column.id} className="grid gap-1 text-subhead font-medium">
+                {column.title}
+                <input className={`${field} ${column.type === 'date' ? 'appearance-none' : ''}`} autoFocus={column.key === rowDraft.focusKey} spellCheck={column.type !== 'number'}
+                  type={column.type === 'date' && /^\d{4}-\d{2}-\d{2}$|^$/.test(rowDraft.values[column.key] ?? '') ? 'date' : 'text'}
+                  value={rowDraft.values[column.key] ?? ''} aria-invalid={Boolean(rowPreview.errors[column.key])}
+                  placeholder={column.type === 'number' ? 'e.g. 12 × 450' : undefined}
+                  onFocus={event => { if (event.currentTarget.type === 'text') event.currentTarget.select(); }}
+                  onChange={event => setRowDraft({ ...rowDraft, values: { ...rowDraft.values, [column.key]: event.target.value } })} />
+                {rowPreview.errors[column.key] && <span className="text-footnote text-danger">{rowPreview.errors[column.key]}</span>}
+              </label>
+            ))}
+            {rowTable.columns.some(column => column.type === 'computed') && (
+              <dl className="divide-y divide-separator rounded-lg bg-accent-soft px-3">
+                {rowTable.columns.filter(column => column.type === 'computed').map(column => {
+                  const result = rowPreview.row.cells[column.key];
+                  return <div key={column.id} className="flex justify-between gap-3 py-2 text-subhead">
+                    <dt className="min-w-0 [overflow-wrap:anywhere]">{column.title}</dt>
+                    <dd className="min-w-0 text-right font-semibold tabular-nums [overflow-wrap:anywhere]">{result?.error ? 'Check formula' : displayNotebookNumber(result?.value || '—', column.decimals)}</dd>
+                  </div>;
+                })}
+              </dl>
             )}
-            <Button fullWidth onClick={handleSaveColumn}>
-              {editingColumn ? 'Save Changes' : 'Add Column'}
-            </Button>
+            <Button type="submit" disabled={Object.keys(rowPreview.errors).length > 0}>Save row</Button>
+            {rowDraft.rowId && (
+              <button type="button" className="min-h-10 justify-self-center text-subhead font-medium text-danger" onClick={() => {
+                updateTable({ ...rowTable, rows: rowTable.rows.filter(row => row.id !== rowDraft.rowId) });
+                setRowDraft(undefined);
+                showToast({ message: 'Row removed' });
+              }}>Remove row</button>
+            )}
+          </form>
+        )}
+      </Sheet>
+
+      <Sheet open={Boolean(settingsTable)} onOpenChange={open => { if (!open) setTableSettings(''); }}
+        title="Table settings">
+        {settingsTable && <div className="grid gap-4">
+          {settingsTable.id !== 'primary' && <label className="grid gap-1 text-subhead font-medium">Table name
+            <input className={field} defaultValue={settingsTable.title} onBlur={event => {
+              const title = event.currentTarget.value.trim();
+              if (title && title !== settingsTable.title) updateTable({ ...settingsTable, title });
+            }} />
+          </label>}
+          <div className="grid gap-1">
+            {settingsTable.columns.map(column => <button type="button" key={column.id}
+              className="flex min-h-11 flex-wrap items-center justify-between gap-1 rounded-lg border border-separator px-3 text-left text-subhead hover:bg-fill"
+              onClick={() => openColumn(settingsTable, column)}>
+              <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{column.title}</span>
+              <span className="text-footnote text-label-2">{editTypes.find(([id]) => id === column.type)?.[1]}</span>
+            </button>)}
           </div>
+          <Button type="button" variant="tinted" onClick={() => openColumn(settingsTable)}>Add column</Button>
+          <button type="button" className="min-h-10 justify-self-center text-subhead font-medium text-danger" onClick={() => {
+            if (!note) return;
+            update(settingsTable.id === 'primary' ? { ...note, columns: [], rows: [] } :
+              { ...note, tables: (note.tables ?? []).filter(table => table.id !== settingsTable.id) });
+            setTableSettings('');
+            showToast({ message: 'Table removed' });
+          }}>Remove table</button>
+        </div>}
+      </Sheet>
+
+      <Sheet open={Boolean(columnDraft)} onOpenChange={open => { if (!open) {
+        setColumnDraft(undefined);
+        setTableSettings(columnDraft?.tableId ?? '');
+      } }} title={columnDraft?.column ? 'Edit column' : 'Add column'}>
+        {columnDraft && columnTable && <form className="grid gap-3" onSubmit={saveColumn}>
+          <label className="grid gap-1 text-subhead font-medium">Name
+            <input className={field} autoFocus value={columnDraft.title} onChange={event => setColumnDraft({ ...columnDraft, title: event.target.value })} />
+          </label>
+          <label className="grid gap-1 text-subhead font-medium">Type
+            <select className={field} value={columnDraft.type} onChange={event => setColumnDraft({ ...columnDraft, type: event.target.value as NotebookColumn['type'] })}>
+              {editTypes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+          {columnDraft.type === 'computed' && <div className="grid gap-2">
+            <label className="grid gap-1 text-subhead font-medium">Formula
+              <input className={field} value={columnDraft.formula} onChange={event => setColumnDraft({ ...columnDraft, formula: event.target.value })}
+                placeholder="{qty} * {rate}" />
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {columnTable.columns.filter(column => column.id !== columnDraft.column?.id).map(column => (
+                <Button type="button" size="small" variant="tinted" key={column.id}
+                  onClick={() => setColumnDraft({ ...columnDraft, formula: columnDraft.formula + `{${column.key}}` })}>{column.title}</Button>
+              ))}
+            </div>
+          </div>}
+          <label className="grid gap-1 text-subhead font-medium">Summary
+            <select className={field} value={columnDraft.total ?? ''} onChange={event => setColumnDraft({ ...columnDraft, total: (event.target.value || null) as NotebookColumn['total'] })}>
+              <option value="">None</option><option value="sum">Total</option><option value="avg">Average</option>
+              <option value="count">Count</option><option value="min">Minimum</option><option value="max">Maximum</option>
+            </select>
+          </label>
+          <Button type="submit" disabled={!columnDraft.title.trim() || (columnDraft.type === 'computed' && !columnDraft.formula.trim())}>Save column</Button>
+          {columnDraft.column && columnTable.columns.length > 1 && (
+            <button type="button" className="min-h-10 justify-self-center text-subhead font-medium text-danger" onClick={() => {
+              const removed = columnDraft.column!;
+              const columns = columnTable.columns.filter(column => column.id !== removed.id);
+              updateTable({ ...columnTable, columns, rows: columnTable.rows.map(row => {
+                const cells = { ...row.cells };
+                delete cells[removed.key];
+                return computeRowCells(columns, { ...row, cells });
+              }) });
+              setColumnDraft(undefined);
+              setTableSettings(columnTable.id);
+            }}>Remove column</button>
+          )}
+        </form>}
+      </Sheet>
+
+      <Sheet open={exportOpen} onOpenChange={setExportOpen} title="Export table as CSV">
+        <div className="grid gap-2">
+          {tables.map(table => (
+            <Button variant="tinted" key={table.id} onClick={() => exportCSV(table)}>{table.title}</Button>
+          ))}
         </div>
       </Sheet>
 
-      {/* New Note / Worksheet Sheet */}
-      <Sheet
-        open={newSheetOpen}
-        onOpenChange={setNewSheetOpen}
-        title="Create New Note"
-        description="Write freeform notes and embed calculation tables"
-      >
-        <div className="flex flex-col gap-4 pt-2">
-          <div>
-            <label className="text-caption font-semibold uppercase text-label-2 mb-1 block">
-              Note Title
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. November Party Rates & Dispatch Notes"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              className="w-full h-11 px-3 bg-surface border border-separator/40 rounded-xl text-subhead text-label focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent"
-            />
-          </div>
-
-          <label className="flex items-center justify-between p-3 bg-fill/40 rounded-xl border border-separator/40 cursor-pointer">
-            <div className="flex flex-col">
-              <span className="text-subhead font-semibold text-label">
-                Include Calculation Table
-              </span>
-              <span className="text-caption text-label-2">
-                Start with a ready-to-use Qty × Rate table (you can also add tables anytime)
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={newNoteWithTable}
-              onChange={(e) => setNewNoteWithTable(e.target.checked)}
-              className="w-5 h-5 accent-accent rounded"
-            />
+      <Sheet open={calculator} onOpenChange={setCalculator} title="Calculator">
+        <div className="grid gap-3">
+          <label className="grid gap-1 text-subhead font-medium">Expression
+            <input autoFocus className={field} value={expression} onChange={event => setExpression(event.target.value)} placeholder="e.g. 12 × 450" />
           </label>
-
-          <Button fullWidth disabled={!newTitle.trim()} onClick={handleCreateWorksheet}>
-            Create Note
-          </Button>
+          <output className="rounded-lg bg-accent-soft p-3 text-title font-semibold text-accent tabular-nums">{cashResult || '—'}</output>
+          <Button type="button" disabled={!cashResult} onClick={() => {
+            insertIntoNote(`${expression.trim()} = ${cashResult}`);
+            setCalculator(false);
+            setExpression('');
+          }}>Insert result</Button>
         </div>
+      </Sheet>
+
+      <Sheet open={Boolean(confirmDelete)} onOpenChange={open => { if (!open && !deleteMutation.isPending) setConfirmDelete(undefined); }}
+        title="Delete note?" description={confirmDelete?.title}>
+        {confirmDelete && <div className="grid grid-cols-2 gap-2">
+          <Button type="button" variant="tinted" disabled={deleteMutation.isPending} onClick={() => setConfirmDelete(undefined)}>Cancel</Button>
+          <Button type="button" disabled={deleteMutation.isPending} className="!bg-danger" onClick={() => deleteMutation.mutate(confirmDelete.id)}>
+            {deleteMutation.isPending ? 'Deleting…' : 'Delete note'}
+          </Button>
+        </div>}
       </Sheet>
     </LargeTitleScreen>
   );
-};
+}

@@ -278,7 +278,7 @@ export const httpApiClient: ApiClient = {
       fetchJSON<void>('/notifications/read-all', { method: 'POST', body: JSON.stringify({ userId }) }),
   },
   notebooks: {
-    list: (companyId: Id | 'all') => fetchJSON<Notebook[]>(`/notebooks?companyId=${companyId}`),
+    list: (companyId: Id | 'all') => fetchJSON<Notebook[]>(`/notebooks?companyId=${encodeURIComponent(companyId)}&starter=0`),
     get: (id: Id) => fetchJSON<Notebook>(`/notebooks/${id}`),
     save: (notebook: Notebook) =>
       fetchJSON<Notebook>('/notebook', { method: 'PUT', body: JSON.stringify(notebook) }),

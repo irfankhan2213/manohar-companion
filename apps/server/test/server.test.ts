@@ -34,6 +34,20 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(res.body.some((c: any) => c.name === 'Manohar Traders')).toBe(true);
   });
 
+  it('lists an empty company notebook without creating a starter note on request', async () => {
+    const empty = await request(app).get('/api/notebooks?companyId=c2&starter=0')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual([]);
+    expect(getDB().prepare("SELECT COUNT(*) AS total FROM notebooks WHERE companyId = 'c2'").get()).toEqual({ total: 0 });
+
+    const legacy = await request(app).get('/api/notebooks?companyId=c2')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(legacy.status).toBe(200);
+    expect(legacy.body).toHaveLength(1);
+    expect(legacy.body[0].companyId).toBe('c2');
+  });
+
   it('returns stock items with machinery like TAI MACHINE and SV MACHINE', async () => {
     const res = await request(app)
       .get('/api/stock')

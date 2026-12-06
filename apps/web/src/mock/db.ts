@@ -944,38 +944,6 @@ export const mockApiClient: ApiClient = {
         );
       }
 
-      if (matched.length === 0) {
-        const targetCompanyId = companyId === 'all' ? (db.companies[0]?.id || 'c1') : companyId;
-        const ownerUserId = currentUser?.id || 'u1';
-        const defaultNb: Notebook = {
-          id: `nb-${ownerUserId}-${Date.now()}`,
-          companyId: targetCompanyId,
-          userId: ownerUserId,
-          title: 'Material & Delivery Calculation Notebook',
-          updatedAt: new Date().toISOString(),
-          updatedBy: ownerUserId,
-          columns: [
-            { id: 'c-desc', key: 'desc', title: 'Description', type: 'text' },
-            { id: 'c-qty', key: 'qty', title: 'Qty', type: 'number', total: 'sum' },
-            { id: 'c-rate', key: 'rate', title: 'Rate (₹)', type: 'number' },
-            { id: 'c-total', key: 'total', title: 'Total (₹)', type: 'computed', formula: '{qty} * {rate}', total: 'sum' },
-          ],
-          rows: [
-            {
-              id: 'r-1',
-              cells: {
-                desc: { raw: 'Servo Motor 550W (Batch A)', value: 'Servo Motor 550W (Batch A)' },
-                qty: { raw: '10*2', value: '20' },
-                rate: { raw: '4200', value: '4200' },
-                total: { raw: '{qty} * {rate}', value: '84000' },
-              },
-            },
-          ],
-        };
-        db.notebooks.push(defaultNb);
-        saveDB();
-        matched = [defaultNb];
-      }
       return matched;
     },
     get: async (id) => {
@@ -1007,6 +975,11 @@ export const mockApiClient: ApiClient = {
       }
       saveDB();
       return withOwner;
+    },
+    delete: async (id) => {
+      db.notebooks = db.notebooks.filter(note => note.id !== id);
+      saveDB();
+      return { success: true };
     },
   },
   activity: {
