@@ -140,7 +140,7 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
         open={Boolean(selectedVoucherId)}
         onOpenChange={open => { if (!open) setSelectedVoucherId(null); }}
         title={voucherDetail?.voucherType || 'Voucher'}
-        description={voucherDetail ? `Voucher #${String(voucherDetail.voucherNumber).slice(0, 40)}` : undefined}
+        description="Voucher details"
       >
             <div className="min-w-0 max-h-[65dvh] overflow-y-auto flex flex-col gap-4 text-footnote">
               {isDetailError ? (
@@ -149,6 +149,10 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
                 <div className="p-8 text-center text-label-3 animate-pulse">Loading voucher detail...</div>
               ) : (
                 <>
+                  <div className="flex justify-between gap-3 py-1 border-b border-separator/20">
+                    <span className="shrink-0 text-label-3">Voucher number</span>
+                    <span className="min-w-0 break-all text-right font-medium text-label">{voucherDetail.voucherNumber}</span>
+                  </div>
                   <div className="flex justify-between gap-3 py-1 border-b border-separator/20">
                     <span className="text-label-3">Date:</span>
                     <span className="font-mono font-medium text-label">{voucherDetail.date}</span>
