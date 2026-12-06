@@ -1,6 +1,5 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
 import {
   Home,
   Wallet,
@@ -18,50 +17,35 @@ import {
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { can } from '@saas/shared';
-import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
 import { PRODUCT_CONFIG } from '../../config/product.js';
 
 export const Sidebar: React.FC = () => {
   const { t } = useTranslation();
-  const { currentRole, currentUser, currentCompanyId } = useAppStore();
+  const { currentRole, currentUser } = useAppStore();
   const actor = currentUser || currentRole;
-
-  const { data: companies = [] } = useQuery({
-    queryKey: ['companies'],
-    queryFn: () => api.companies.list(),
-  });
-
-  const isAgentOnline = React.useMemo(() => {
-    if (companies.length === 0) return true;
-    if (currentCompanyId === 'all') {
-      return companies.some((c) => c.agentStatus === 'online');
-    }
-    const active = companies.find((c) => c.id === currentCompanyId) ?? companies[0];
-    return active?.agentStatus === 'online';
-  }, [companies, currentCompanyId]);
 
   const links = [
     ...(currentRole === 'dev'
       ? [{ to: '/dev/clients', label: 'Client Orgs', icon: ShieldCheck }]
       : []),
-    { to: '/', label: t('nav.home', 'Home'), icon: Home, end: true },
+    { to: '/', label: t('home.title', 'Overview'), icon: Home, end: true },
     ...(can(actor, 'ledgers.view')
       ? [{ to: '/collections', label: t('nav.collections', 'Collections'), icon: Wallet }]
       : []),
     ...(can(actor, 'stock.view')
       ? [{ to: '/stock', label: t('nav.stock', 'Stock'), icon: Package }]
       : []),
-    ...(can(actor, 'ledgers.view')
-      ? [
-          { to: '/reports/daybook', label: 'Daybook', icon: Calendar },
-          { to: '/reports/balance-sheet', label: 'Balance Sheet', icon: Scale },
-        ]
-      : []),
     ...(can(actor, 'challan.view')
       ? [{ to: '/challans', label: t('nav.challans', 'Challans'), icon: FileSpreadsheet }]
       : []),
     { to: '/tasks', label: t('nav.tasks', 'Tasks'), icon: CheckSquare },
+    ...(can(actor, 'ledgers.view')
+      ? [
+          { to: '/reports/daybook', label: t('home.daybook', 'Daybook'), icon: Calendar },
+          { to: '/reports/balance-sheet', label: t('home.balanceSheet', 'Balance sheet'), icon: Scale },
+        ]
+      : []),
     ...(can(actor, 'notebook.view')
       ? [{ to: '/notebook', label: t('nav.notebook', 'Notebook'), icon: BookOpen }]
       : []),
@@ -75,20 +59,19 @@ export const Sidebar: React.FC = () => {
   ];
 
   return (
-    <aside className="hidden md:flex print:hidden no-print flex-col w-60 border-r border-separator bg-surface h-screen sticky top-0 shrink-0 select-none">
-      <div className="h-16 px-5 flex items-center border-b border-separator/40 gap-3">
-        <div className="w-8 h-8 rounded-lg bg-accent text-white flex items-center justify-center font-bold text-headline shadow-sm">
+    <aside className="hidden md:flex print:hidden no-print flex-col w-[210px] xl:w-[224px] border-r border-separator bg-[#f0f3ed] h-dvh sticky top-0 shrink-0 select-none">
+      <div className="h-16 shrink-0 px-5 flex items-center gap-2.5 border-b border-separator">
+        <div aria-hidden="true" className="grid h-8 w-8 place-items-center rounded-[8px] bg-[#163b30] text-sm font-semibold text-[#f4faf6]">
           M
         </div>
         <div className="flex flex-col">
-          <span className="text-headline font-bold text-label leading-tight">
+          <span className="text-[17px] font-semibold tracking-tight text-label leading-tight">
             {PRODUCT_CONFIG.shortName}
           </span>
-          <span className="text-caption text-label-2">Tally Companion</span>
         </div>
       </div>
 
-      <nav className="flex-1 px-3 py-4 flex flex-col gap-1 overflow-y-auto">
+      <nav aria-label="Main navigation" className="flex-1 px-3 py-4 flex flex-col gap-0.5 overflow-y-auto">
         {links.map((link) => {
           const Icon = link.icon;
           return (
@@ -98,27 +81,20 @@ export const Sidebar: React.FC = () => {
               end={link.end}
               className={({ isActive }) =>
                 clsx(
-                  'flex items-center gap-3 px-3 py-2.5 rounded-lg text-subhead font-semibold transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none',
+                  'flex min-h-10 items-center gap-2.5 px-3 rounded-lg text-sm font-medium transition-colors duration-150 motion-reduce:transition-none',
                   isActive
-                    ? 'bg-accent-soft text-accent'
-                    : 'text-label-2 hover:bg-fill/50 hover:text-label'
+                    ? 'bg-[#dfece3] text-[#184a37] font-semibold'
+                    : 'text-label-2 hover:bg-[#e7eee6] hover:text-label'
                 )
               }
             >
-              <Icon className="w-5 h-5 stroke-[1.8]" />
+              <Icon aria-hidden="true" className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
               <span>{link.label}</span>
             </NavLink>
           );
         })}
       </nav>
 
-      <div className="p-4 border-t border-separator/40 flex items-center justify-between text-footnote text-label-2">
-        <div className="flex items-center gap-1.5">
-          <span className={`w-2 h-2 rounded-full ${isAgentOnline ? 'bg-ok' : 'bg-label-3/60'}`} />
-          <span>{isAgentOnline ? 'Office PC Online' : 'Office PC Offline'}</span>
-        </div>
-        <span>v1.4.2</span>
-      </div>
     </aside>
   );
 };

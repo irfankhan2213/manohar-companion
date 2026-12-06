@@ -292,56 +292,27 @@ export const PartyDetailScreen: React.FC = () => {
         </button>
       }
     >
-      {/* Hero Card: Total Owed / Payable */}
-      <div className="bg-surface rounded-ios-card p-5 border border-separator/40 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex flex-col gap-3">
-        <div className="flex flex-col">
-          <div className="flex items-center justify-between">
-            <span className="text-subhead text-label-2 font-medium">
-              {totalOwed < 0 ? 'Ledger advance' : isCreditor ? 'Payable (You owe)' : 'Currently owes'}
-            </span>
-            <span
-              className={`px-2 py-0.5 rounded-full text-caption font-semibold uppercase tracking-wider ${
-                isCreditor
-                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/20'
-                  : 'bg-accent-soft text-accent border border-accent/20'
-              }`}
-            >
-              {isCreditor ? 'Sundry Creditor (Supplier)' : 'Sundry Debtor (Customer)'}
-            </span>
-          </div>
-          <div className="text-hero-num text-label font-semibold tracking-tight tabular-nums mt-0.5">
+      <div className="workspace-panel grid items-end gap-x-5 gap-y-4 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:p-6">
+        <div className="min-w-0">
+          <p className="text-subhead font-medium text-label-2">
+            {totalOwed < 0 ? 'Ledger advance' : isCreditor ? 'Payable (You owe)' : 'Currently owes'}
+          </p>
+          <p className="balance-value mt-1 font-semibold text-label tabular-nums">
             {formatINR(Math.abs(totalOwed))}
-          </div>
-          {isCreditor ? (
-            <div className="text-subhead text-label-2 font-medium mt-1">
-              Supplier account · Reminders disabled
-            </div>
-          ) : maxDaysLate > 0 ? (
-            <div className="text-subhead text-danger font-medium mt-1">
-              Oldest bill is {maxDaysLate} days late.
-            </div>
-          ) : (
-            <div className="text-subhead text-label-2 font-medium mt-1">
-              Net balance across all ledger transactions.
-            </div>
+          </p>
+          {!isCreditor && maxDaysLate > 0 && (
+            <p className="mt-2 text-footnote font-medium text-danger">Oldest bill is {maxDaysLate} days late</p>
           )}
         </div>
 
-        {/* Reminders enabled strictly for Customer Debtors who owe money */}
         {!isCreditor && canSend && (
-          <div className="pt-2">
-            <Button
-              fullWidth
-              onClick={() => setReminderSheetOpen(true)}
-              disabled={party.remindersPaused}
-            >
-              <Send className="w-5 h-5 mr-2 stroke-[2.2]" />
-              <span>Send reminder</span>
+          <div className="grid gap-1.5 sm:justify-items-end">
+            <Button onClick={() => setReminderSheetOpen(true)} disabled={party.remindersPaused}>
+              <Send className="mr-2 h-4 w-4" strokeWidth={1.85} />
+              Send reminder
             </Button>
             {party.remindersPaused && (
-              <p className="text-footnote text-warn text-center mt-1.5 font-medium">
-                Reminders are currently paused for this customer.
-              </p>
+              <p className="text-footnote text-warn">Reminders paused</p>
             )}
           </div>
         )}
@@ -349,11 +320,8 @@ export const PartyDetailScreen: React.FC = () => {
 
       {/* Quick Contact Bar */}
       {allPhones.length > 0 && (
-        <div className="bg-surface rounded-ios-card p-3.5 border border-separator/40 shadow-xs flex items-center justify-between gap-3">
+        <div className="workspace-panel p-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-full bg-accent-soft text-accent flex items-center justify-center shrink-0">
-              <Phone className="w-4 h-4" />
-            </div>
             <div className="flex flex-col min-w-0">
               <span className="text-subhead font-semibold text-label truncate">
                 {targetPhone}
@@ -402,25 +370,7 @@ export const PartyDetailScreen: React.FC = () => {
       {activeTab === 'bills' && (
         <div className="flex flex-col gap-3">
           {/* Date Range Filter Bar */}
-          <div className="p-3 bg-surface rounded-xl border border-separator/50 flex flex-col gap-2 shadow-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-caption font-semibold uppercase tracking-wider text-label-2">
-                Filter by Date Range
-              </span>
-              {(billStartDate || billEndDate) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBillStartDate('');
-                    setBillEndDate('');
-                  }}
-                  className="text-caption font-semibold text-accent hover:underline flex items-center gap-1"
-                >
-                  <X className="w-3 h-3" />
-                  <span>Clear Dates</span>
-                </button>
-              )}
-            </div>
+          <div className="workspace-panel flex flex-col gap-2.5 p-3">
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label htmlFor="party-bills-from-date" className="text-[11px] text-label-3 font-medium block mb-1">
@@ -450,13 +400,14 @@ export const PartyDetailScreen: React.FC = () => {
               </div>
             </div>
             {/* Status Segmented Filter */}
-            <div className="flex items-center gap-1.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {(['all', 'pending', 'settled'] as const).map((filter) => (
                 <button
                   key={filter}
                   type="button"
                   onClick={() => setBillStatusFilter(filter)}
-                  className={`px-3 py-1 rounded-lg text-caption font-semibold transition-all ${
+                  aria-pressed={billStatusFilter === filter}
+                  className={`min-h-9 rounded-lg px-3 text-footnote font-semibold transition-all ${
                     billStatusFilter === filter
                       ? 'bg-accent text-accent-contrast shadow-xs'
                       : 'bg-fill/40 text-label-2 hover:bg-fill/60'
@@ -465,11 +416,20 @@ export const PartyDetailScreen: React.FC = () => {
                   {filter === 'all' ? 'All' : filter === 'pending' ? 'Pending Dues' : 'Settled'}
                 </button>
               ))}
+              {(billStartDate || billEndDate) && (
+                <button
+                  type="button"
+                  onClick={() => { setBillStartDate(''); setBillEndDate(''); }}
+                  className="ml-auto inline-flex min-h-9 items-center gap-1 px-1 text-footnote font-medium text-accent"
+                >
+                  <X className="h-3.5 w-3.5" /> Clear dates
+                </button>
+              )}
             </div>
           </div>
 
           <p className="text-footnote text-label-2 px-1">
-            Outstanding amounts reflect bill references. Receipts, credits and invoices on account also affect the net ledger balance.
+            Outstanding amounts come from bill references. On-account transactions are included in the ledger balance.
           </p>
           <InsetGroup>
             {shownBills.length === 0 ? (
@@ -663,7 +623,7 @@ export const PartyDetailScreen: React.FC = () => {
                     : 'bg-fill/40 text-label-2 border-separator/40 hover:bg-fill/60'
                 }`}
               >
-                {statementDetailed ? 'Tally Detailed (Alt+F1)' : 'Compact View'}
+                {statementDetailed ? 'Compact view' : 'Detailed view'}
               </button>
               <button
                 type="button"

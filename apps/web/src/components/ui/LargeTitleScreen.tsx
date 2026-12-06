@@ -66,21 +66,21 @@ export const LargeTitleScreen: React.FC<LargeTitleScreenProps> = ({
       </header>
 
       {/* Main Content Area */}
-      <main className={clsx('flex-1 w-full mx-auto px-4 sm:px-6 pt-3 pb-32', contentClassName ?? 'max-w-xl md:max-w-3xl lg:max-w-4xl')}>
+      <main className={clsx('flex-1 min-w-0 w-full mx-auto px-4 sm:px-6 xl:px-8 pt-5 sm:pt-7 pb-24 md:pb-12', contentClassName ?? 'max-w-xl md:max-w-3xl lg:max-w-4xl')}>
         {/* Large Title Area */}
-        <div className="flex flex-col mb-4">
-          <div className="flex items-center justify-between gap-3">
-            <h1 className="text-large-title tracking-tight text-label font-bold truncate">
+        <div className="mb-4 sm:mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 min-w-0">
+            <h1 className="min-w-0 text-[1.75rem] sm:text-[2.15rem] leading-[1.12] font-semibold tracking-[-0.04em] text-label [overflow-wrap:anywhere]">
               {title}
             </h1>
             {subtitle && (
-              <div className="shrink-0">{subtitle}</div>
+              <div className="min-w-0 max-w-full">{subtitle}</div>
             )}
           </div>
         </div>
 
         {/* Child Views */}
-        <div className="flex flex-col gap-6">{children}</div>
+        <div className="flex min-w-0 flex-col gap-4 sm:gap-5">{children}</div>
       </main>
     </div>
   );

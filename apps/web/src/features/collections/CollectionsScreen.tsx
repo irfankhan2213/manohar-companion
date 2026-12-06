@@ -413,94 +413,43 @@ export const CollectionsScreen: React.FC = () => {
             value={partyTypeTab}
             onChange={(val) => {
               setPartyTypeTab(val as typeof partyTypeTab);
+              setTabFilter('all');
               setSelectedPartyIds(new Set());
               if (val === 'creditor') setIsMultiSelect(false);
             }}
           />
 
-          {/* Quick Filter: All Customers | Debtors | Creditors | Overdue Only */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1 scroll-smooth">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => {
-                setPartyTypeTab('all');
-                setTabFilter('all');
-                setSelectedPartyIds(new Set());
-              }}
-              className={clsx(
-                'px-3.5 py-1.5 rounded-full text-caption font-semibold whitespace-nowrap shrink-0 transition-all active:scale-[0.98]',
-                partyTypeTab === 'all' && tabFilter === 'all'
-                  ? 'bg-surface text-label shadow-xs border border-separator/40 font-bold'
-                  : 'text-label-2 hover:text-label hover:bg-fill/40'
-              )}
-            >
-              All Customers
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPartyTypeTab('debtor');
-                setTabFilter('all');
-                setSelectedPartyIds(new Set());
-              }}
-              className={clsx(
-                'px-3.5 py-1.5 rounded-full text-caption font-semibold whitespace-nowrap shrink-0 transition-all active:scale-[0.98]',
-                partyTypeTab === 'debtor' && tabFilter === 'all'
-                  ? 'bg-surface text-label shadow-xs border border-separator/40 font-bold'
-                  : 'text-label-2 hover:text-label hover:bg-fill/40'
-              )}
-            >
-              Debtors
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPartyTypeTab('creditor');
-                setTabFilter('all');
-                setSelectedPartyIds(new Set());
-                setIsMultiSelect(false);
-              }}
-              className={clsx(
-                'px-3.5 py-1.5 rounded-full text-caption font-semibold whitespace-nowrap shrink-0 transition-all active:scale-[0.98]',
-                partyTypeTab === 'creditor' && tabFilter === 'all'
-                  ? 'bg-surface text-label shadow-xs border border-separator/40 font-bold'
-                  : 'text-label-2 hover:text-label hover:bg-fill/40'
-              )}
-            >
-              Creditors
-            </button>
-            <button
-              type="button"
+              aria-pressed={tabFilter === 'late'}
               onClick={() => {
                 setTabFilter(tabFilter === 'late' ? 'all' : 'late');
                 setSelectedPartyIds(new Set());
               }}
               className={clsx(
-                'px-3.5 py-1.5 rounded-full text-caption font-semibold whitespace-nowrap shrink-0 transition-all active:scale-[0.98]',
-                tabFilter === 'late'
-                  ? 'bg-danger/10 text-danger border border-danger/20 font-bold'
-                  : 'text-label-2 hover:text-label hover:bg-fill/40'
+                'min-h-10 rounded-lg border px-3 text-footnote font-semibold transition-colors',
+                tabFilter === 'late' ? 'border-danger bg-[#f8e9e6] text-danger' : 'border-separator bg-surface text-label-2 hover:bg-fill'
               )}
             >
               Overdue Only
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSortBy((prev) => (prev === 'alpha' ? 'late' : prev === 'late' ? 'amount' : 'alpha'));
-              }}
-              className="px-3 py-1.5 rounded-full text-caption font-semibold whitespace-nowrap shrink-0 transition-all border border-separator/40 bg-surface text-label hover:bg-fill/40 flex items-center gap-1 active:scale-95"
-              title="Toggle Sorting"
-            >
-              <span>⇅ Sort:</span>
-              <span className="font-bold text-accent">
-                {sortBy === 'alpha' ? 'A-Z' : sortBy === 'late' ? 'Overdue' : 'Amount'}
-              </span>
-            </button>
+            <label className="flex min-w-0 items-center gap-2 text-footnote font-medium text-label-2">
+              Sort by
+              <select
+                className="h-10 min-w-0 rounded-lg border border-separator bg-surface px-2.5 text-subhead text-label"
+                value={sortBy}
+                onChange={event => setSortBy(event.target.value as typeof sortBy)}
+              >
+                <option value="alpha">Name</option>
+                <option value="late">Days overdue</option>
+                <option value="amount">Amount</option>
+              </select>
+            </label>
           </div>
 
           {/* Alphabetical A-Z Filter Strip */}
-          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1 scroll-smooth">
+          <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
             {ALPHABET_LETTERS.map((letter) => {
               const isAll = letter === 'All A-Z' || letter === 'A-Z';
               const isSelected = isAll
@@ -522,7 +471,7 @@ export const CollectionsScreen: React.FC = () => {
                     }
                   }}
                   className={clsx(
-                    'min-w-7 h-7 px-1.5 rounded-lg text-caption font-semibold flex items-center justify-center shrink-0 transition-all active:scale-95',
+                    'min-w-8 h-8 px-1.5 rounded-lg text-caption font-semibold flex items-center justify-center shrink-0 transition-colors',
                     isSelected
                       ? 'bg-accent text-white shadow-xs font-bold'
                       : hasItems
@@ -608,30 +557,18 @@ export const CollectionsScreen: React.FC = () => {
                       ) : undefined
                     }
                     title={
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-semibold text-label truncate">{item.party.name}</span>
-                        {currentCompanyId === 'all' && item.party.companyId && (
-                          <Badge
-                            variant="outline"
-                            size="sm"
-                            className="text-[10px] px-1.5 py-0 font-medium shrink-0 bg-fill/40 text-label-2 border-separator/60"
-                          >
-                            {companyMap.get(item.party.companyId) || 'Company'}
-                          </Badge>
-                        )}
-                        <Badge
-                          variant={item.isCreditor ? 'warning' : 'secondary'}
-                          size="sm"
-                          className="font-semibold shrink-0"
-                        >
-                          {item.isCreditor ? 'Supplier' : 'Customer'}
-                        </Badge>
-                      </div>
+                      <span className="line-clamp-2 whitespace-normal font-semibold text-label [overflow-wrap:anywhere]">
+                        {item.party.name}
+                      </span>
                     }
                     subtitle={
-                      <span className="text-subhead text-label-2 truncate block">
-                        {item.party.city} · {item.isCreditor ? 'Sundry Creditor' : `${item.party.creditDays}d terms`}
-                      </span>
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span className="font-medium">{item.isCreditor ? 'Supplier' : 'Customer'}</span>
+                        {item.party.city && <span className="truncate">{item.party.city}</span>}
+                        {currentCompanyId === 'all' && item.party.companyId && (
+                          <span className="w-full truncate">{companyMap.get(item.party.companyId) || 'Company'}</span>
+                        )}
+                      </div>
                     }
                     trailing={
                       <span className="tabular-nums font-semibold text-label">
@@ -639,21 +576,15 @@ export const CollectionsScreen: React.FC = () => {
                       </span>
                     }
                     trailingSubtitle={
-                      <span className="text-footnote font-medium flex items-center gap-1 justify-end">
+                      !item.isCreditor && item.maxDaysLate > 0 ? (
+                        <span className={item.maxDaysLate > 30 ? 'text-danger font-semibold' : 'text-warn font-semibold'}>
+                          {item.maxDaysLate} days late
+                        </span>
+                      ) : (
                         <span className={item.isCreditor ? 'text-warn' : 'text-label-3'}>
                           {item.isCreditor ? 'You owe' : 'Owes you'}
                         </span>
-                        <span className="text-label-3">·</span>
-                        {item.isCreditor ? (
-                          <span className="text-label-3">Creditor</span>
-                        ) : item.maxDaysLate > 0 ? (
-                          <span className={item.maxDaysLate > 30 ? 'text-danger font-semibold' : 'text-warn font-semibold'}>
-                            {item.maxDaysLate} days late
-                          </span>
-                        ) : (
-                          <span className="text-label-2">Not due</span>
-                        )}
-                      </span>
+                      )
                     }
                   />
                 );
@@ -692,7 +623,6 @@ export const CollectionsScreen: React.FC = () => {
           {/* Active Bill Filters Chips Bar */}
           {hasBillFilters && (
             <div className="flex items-center gap-1.5 flex-wrap px-1 text-footnote">
-              <span className="text-label-2 font-medium">History Filters:</span>
               {billPartyId && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-accent-soft text-accent font-semibold text-caption">
                   <span>Party: {partyMap.get(billPartyId)?.name ?? 'Selected'}</span>

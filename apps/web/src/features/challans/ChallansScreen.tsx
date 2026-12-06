@@ -147,11 +147,11 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
   const getStatusBadge = (status: ChallanStatus) => {
     switch (status) {
       case 'synced':
-        return <StatusText text="Updated in Tally" variant="ok" />;
+        return <StatusText text="Synced" variant="ok" />;
       case 'queued':
-        return <StatusText text="Waiting for Tally" variant="warn" />;
+        return <StatusText text="Queued" variant="warn" />;
       case 'failed':
-        return <StatusText text="Couldn't update" variant="danger" />;
+        return <StatusText text="Sync failed" variant="danger" />;
       case 'draft':
         return <StatusText text="Draft" variant="neutral" />;
       case 'cancelled':
@@ -190,8 +190,9 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
       <div className="relative">
         <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-label-2" />
         <input
-          type="text"
-          placeholder="Search voucher #, party, vehicle..."
+          type="search"
+          aria-label="Search challans"
+          placeholder="Voucher, party or vehicle"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           className="w-full h-11 pl-10 pr-4 bg-surface rounded-xl border border-separator/40 text-body text-label placeholder:text-label-3 focus:outline-none focus:ring-1 focus:ring-accent focus:border-accent transition-all shadow-xs"
@@ -213,7 +214,6 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
       {/* Active History Filters Chips Bar */}
       {hasHistoryFilters && (
         <div className="flex items-center gap-1.5 flex-wrap px-1 text-footnote">
-          <span className="text-label-2 font-medium">History Filters:</span>
           {selectedPartyId && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-accent-soft text-accent font-semibold text-caption">
               <span>Party: {partyMap.get(selectedPartyId)?.name ?? 'Selected'}</span>
@@ -258,51 +258,50 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
       )}
 
       {/* Item-Specific Filter Chips (TAI MACHINE, SV MACHINE, 130K MACHINE, etc.) */}
-      <div className="flex flex-col gap-2.5 bg-surface p-4 rounded-ios-card border border-separator/40 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-footnote font-semibold text-label">
-            <Layers className="w-3.5 h-3.5 text-accent" />
-            <span>Filter by Particular Machine / Items</span>
-          </div>
-          {selectedItemIds.length > 0 && (
-            <button
-              type="button"
-              onClick={clearItemFilter}
-              className="text-caption font-semibold text-accent hover:underline flex items-center gap-1"
-            >
-              <X className="w-3 h-3" />
-              <span>Clear ({selectedItemIds.length})</span>
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
-          {machineItems.map((item) => {
-            const isSelected = selectedItemIds.includes(item.id);
-            return (
+      {machineItems.length > 0 && (
+        <div className="workspace-panel flex min-w-0 flex-col gap-1.5 p-3 sm:px-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-footnote font-semibold text-label">
+              <Layers className="w-3.5 h-3.5 text-accent" />
+              <span>Machines</span>
+            </div>
+            {selectedItemIds.length > 0 && (
               <button
-                key={item.id}
                 type="button"
-                onClick={() => toggleItemFilter(item.id)}
-                className={`px-2.5 py-1.5 rounded-lg text-footnote font-semibold transition-all flex items-center gap-1.5 shrink-0 whitespace-nowrap active:scale-[0.98] ${
-                  isSelected
-                    ? 'bg-accent text-white shadow-xs'
-                    : 'bg-fill/30 text-label hover:bg-fill/60 border border-separator/40'
-                }`}
+                onClick={clearItemFilter}
+                aria-label={`Clear ${selectedItemIds.length} selected machine filters`}
+                className="text-caption font-semibold text-accent hover:underline flex items-center gap-1"
               >
-                {isSelected && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
-                <span>{item.name}</span>
+                <X className="w-3 h-3" />
+                <span>Clear ({selectedItemIds.length})</span>
               </button>
-            );
-          })}
-        </div>
+            )}
+          </div>
 
-        {selectedItemIds.length > 0 && (
-          <span className="text-caption text-label-2 italic">
-            Showing challans containing any of the {selectedItemIds.length} selected items
-          </span>
-        )}
-      </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
+            {machineItems.map((item) => {
+              const isSelected = selectedItemIds.includes(item.id);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => toggleItemFilter(item.id)}
+                  aria-pressed={isSelected}
+                  className={`px-2.5 py-1.5 rounded-lg text-footnote font-semibold transition-all flex items-center gap-1.5 min-h-9 shrink-0 whitespace-nowrap active:scale-[0.98] ${
+                    isSelected
+                      ? 'bg-accent text-white shadow-xs'
+                      : 'bg-fill/30 text-label hover:bg-fill/60 border border-separator/40'
+                  }`}
+                >
+                  {isSelected && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+                  <span>{item.name}</span>
+                </button>
+              );
+            })}
+          </div>
+
+        </div>
+      )}
 
       {/* Challan List */}
       <InsetGroup>
@@ -371,36 +370,20 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
                 }
                 subtitle={
                   <div className="flex flex-col gap-0.5 text-footnote text-label-2 min-w-0">
-                    <div className="font-medium text-label truncate max-w-[200px] sm:max-w-md">
-                      {party?.name ?? 'Unknown Party'}
-                      {currentCompanyId === 'all' && companyNames.get(challan.companyId) && (
-                        <div className="text-caption font-normal text-label-2 truncate">{companyNames.get(challan.companyId)}</div>
-                      )}
+                    <span className="line-clamp-2 whitespace-normal font-medium text-label [overflow-wrap:anywhere]">
+                      {party?.name ?? 'Party unavailable'}
+                    </span>
+                    {currentCompanyId === 'all' && companyNames.get(challan.companyId) && (
+                      <span className="truncate text-label-2">{companyNames.get(challan.companyId)}</span>
+                    )}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-label-3">
+                      <span className="whitespace-nowrap tabular-nums">{challan.date}</span>
+                      <span className="whitespace-nowrap tabular-nums">{totalQty} {totalQty === 1 ? 'unit' : 'units'}</span>
+                      {challan.vehicleNo && <span className="break-all uppercase">{challan.vehicleNo}</span>}
                     </div>
-                    <div className="flex items-center gap-1.5 text-footnote text-label-2 truncate">
-                      <span className="text-label-3 shrink-0 tabular-nums">{challan.date}</span>
-                      <span className="text-label-3">·</span>
-                      <span className="truncate" title={challan.lines.map((l) => l.description).join(', ')}>
-                        {primaryDesc}
-                      </span>
-                      {extraCount > 0 && (
-                        <Badge variant="muted" size="sm" className="text-[10px] shrink-0">
-                          +{extraCount} more
-                        </Badge>
-                      )}
-                      <span className="text-label-3">·</span>
-                      <span className="shrink-0 font-mono tabular-nums">
-                        ({totalQty} {totalQty === 1 ? 'unit' : 'units'})
-                      </span>
-                      {challan.vehicleNo && (
-                        <>
-                          <span className="text-label-3">·</span>
-                          <Badge variant="muted" size="sm" className="font-mono text-caption uppercase px-1.5 py-0 border-separator/30 text-label-2 shrink-0">
-                            {challan.vehicleNo}
-                          </Badge>
-                        </>
-                      )}
-                    </div>
+                    <span className="truncate" title={challan.lines.map(line => line.description).join(', ')}>
+                      {primaryDesc}{extraCount > 0 ? ` +${extraCount} more` : ''}
+                    </span>
                   </div>
                 }
                 trailing={
@@ -428,13 +411,12 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
         open={filterSheetOpen}
         onOpenChange={setFilterSheetOpen}
         title="Filter Challans"
-        description="Filter past challans by party (person) and date range"
       >
         <div className="flex flex-col gap-4 pt-2">
           {/* Party (Person) Selector */}
           <div>
             <label htmlFor="challan-filter-party" className="text-caption font-semibold text-label-2 uppercase tracking-wide block mb-1.5">
-              Party (Customer / Vendor)
+              Party
             </label>
             <select
               id="challan-filter-party"

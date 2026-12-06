@@ -108,7 +108,7 @@ describe('Milestone 4 Adversarial Empirical Stress Test Suite', () => {
 
       // Verify customer row badges and semantic labels
       expect(screen.getAllByText('Customer').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText('Owes you').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText(/\d+ days late/).length).toBeGreaterThanOrEqual(1);
 
       // Switch to "Suppliers" tab
       fireEvent.click(screen.getByText('Suppliers'));
@@ -280,8 +280,7 @@ describe('Milestone 4 Adversarial Empirical Stress Test Suite', () => {
         expect(screen.getByText('Apex Dyes & Chemicals')).toBeInTheDocument();
         expect(screen.getByText('Ahmedabad')).toBeInTheDocument();
         expect(screen.getByText('Payable (You owe)')).toBeInTheDocument();
-        expect(screen.getByText('Sundry Creditor (Supplier)')).toBeInTheDocument();
-        expect(screen.getByText('Supplier account · Reminders disabled')).toBeInTheDocument();
+        expect(screen.getByText('Supplier')).toBeInTheDocument();
       });
 
       // Send reminder button MUST be completely absent
@@ -548,7 +547,7 @@ describe('Milestone 4 Adversarial Empirical Stress Test Suite', () => {
         // Receivables MUST remain exactly the customer debt figure (₹18,42,300)
         expect(screen.getByText('₹18,42,300')).toBeInTheDocument();
         expect(screen.getByText('Customers owe you')).toBeInTheDocument();
-        expect(screen.getByText('₹6,10,200 is overdue')).toBeInTheDocument();
+        expect(screen.getByText('₹6,10,200')).toBeInTheDocument();
       });
 
       // Most overdue list MUST NOT contain either creditor
@@ -612,13 +611,13 @@ describe('Milestone 4 Adversarial Empirical Stress Test Suite', () => {
       renderHome();
 
       await waitFor(() => {
-        expect(screen.getByText('Warehouse Operations Active')).toBeInTheDocument();
-        expect(screen.getByText('Machinery & Dispatch Hub')).toBeInTheDocument();
+        expect(screen.getByRole('navigation', { name: 'Shortcuts' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Stock' })).toBeInTheDocument();
       });
 
       // Hero receivables card and overdue metrics MUST NOT be rendered
       expect(screen.queryByText('Customers owe you')).not.toBeInTheDocument();
-      expect(screen.queryByText('is overdue')).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Receivables aging' })).not.toBeInTheDocument();
       expect(screen.queryByText('Most overdue')).not.toBeInTheDocument();
     });
   });

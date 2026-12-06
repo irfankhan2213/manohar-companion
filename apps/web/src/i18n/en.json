@@ -11,14 +11,14 @@
     "settings": "Settings"
   },
   "home": {
-    "title": "Home",
+    "title": "Overview",
     "updatedMinutesAgo": "Updated {{count}} min ago",
     "updatedHoursAgo": "Last updated {{count}} hours ago",
     "officePcOffline": "Office PC is offline. Showing data from {{time}}.",
     "customersOweYou": "Customers owe you",
     "isOverdue": "{{amount}} is overdue",
     "notDue": "Not due",
-    "late": "Late",
+    "late": "1–30 days late",
     "over30Days": "Over 30 days",
     "sendReminders": "Send reminders",
     "viewDues": "View dues",
@@ -30,7 +30,19 @@
     "byCompany": "By company",
     "vouchersSynced": "Vouchers synced automatically from Tally ERP",
     "preparingQueue": "Preparing queue...",
-    "remindersQueued": "{{count}} reminders queued"
+    "remindersQueued": "{{count}} reminders queued",
+    "daybook": "Daybook",
+    "notSyncedYet": "Sync pending",
+    "overdue": "Overdue",
+    "balanceSheet": "Balance sheet",
+    "dueToSuppliers": "Due to suppliers",
+    "aging": "Receivables aging",
+    "noAging": "No receivables to age.",
+    "shortcuts": "Shortcuts",
+    "loadingBalances": "Loading balances",
+    "loadError": "Could not load balances.",
+    "retry": "Retry",
+    "advanceCredit": "Customer advances {{amount}}"
   },
   "activity": {
     "title": "Activity Log",

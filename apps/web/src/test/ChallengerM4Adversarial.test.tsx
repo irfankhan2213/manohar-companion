@@ -415,8 +415,7 @@ describe('Milestone 4 Adversarial Stress Test Suite', () => {
       await waitFor(() => {
         expect(screen.getByText('Vardhman Thread Mills (Creditor)')).toBeInTheDocument();
         expect(screen.getByText('Payable (You owe)')).toBeInTheDocument();
-        expect(screen.getByText('Sundry Creditor (Supplier)')).toBeInTheDocument();
-        expect(screen.getByText('Supplier account · Reminders disabled')).toBeInTheDocument();
+        expect(screen.getByText('Supplier')).toBeInTheDocument();
       });
       // Send reminder button is completely omitted
       expect(screen.queryByRole('button', { name: /Send reminder/i })).not.toBeInTheDocument();

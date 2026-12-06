@@ -36,10 +36,10 @@ export const Sheet: React.FC<SheetProps> = ({
       shouldScaleBackground
     >
       <Drawer.Portal>
-        <Drawer.Overlay className="fixed inset-0 bg-black/40 z-50 transition-opacity duration-200 ease-out backdrop-blur-[2px] motion-reduce:transition-none" />
+        <Drawer.Overlay className="fixed inset-0 bg-black/40 z-50 transition-opacity duration-200 ease-out backdrop-blur-[1px] motion-reduce:transition-none" />
         <Drawer.Content
           className={clsx(
-            'fixed bottom-0 inset-x-0 z-50 bg-surface rounded-t-ios-sheet outline-none flex flex-col max-h-[92vh] max-w-lg mx-auto shadow-2xl',
+            'fixed bottom-0 inset-x-0 z-50 bg-surface rounded-t-ios-sheet outline-none flex flex-col max-h-[92dvh] max-w-lg mx-auto shadow-[0_-12px_40px_rgba(19,39,29,0.14)]',
             className
           )}
         >
@@ -50,10 +50,10 @@ export const Sheet: React.FC<SheetProps> = ({
 
           {/* Header */}
           {(title || description) && (
-            <div className="px-5 pb-3 flex items-start justify-between shrink-0 border-b border-separator/40">
-              <div className="flex flex-col">
+            <div className="px-5 pb-3 flex items-start justify-between gap-4 shrink-0 border-b border-separator">
+              <div className="flex min-w-0 flex-col">
                 {title && (
-                  <Drawer.Title className="text-title font-semibold text-label">
+                  <Drawer.Title className="text-title font-semibold text-label [overflow-wrap:anywhere]">
                     {title}
                   </Drawer.Title>
                 )}
@@ -66,7 +66,7 @@ export const Sheet: React.FC<SheetProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                className="w-8 h-8 rounded-full bg-fill/60 flex items-center justify-center text-label-2 hover:text-label active:scale-95 transition-[transform,color,background-color] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none"
+                className="w-10 h-10 shrink-0 rounded-lg bg-fill/60 flex items-center justify-center text-label-2 hover:text-label active:scale-95 transition-[transform,color,background-color] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none"
                 aria-label="Close"
               >
                 <X className="w-4 h-4 stroke-[2.2]" />

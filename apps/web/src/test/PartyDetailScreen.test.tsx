@@ -198,8 +198,7 @@ describe('PartyDetailScreen Component', () => {
     await waitFor(() => {
       expect(screen.getByText('Shree Krishna Yarns (Supplier)')).toBeInTheDocument();
       expect(screen.getByText('Payable (You owe)')).toBeInTheDocument();
-      expect(screen.getByText('Sundry Creditor (Supplier)')).toBeInTheDocument();
-      expect(screen.getByText('Supplier account · Reminders disabled')).toBeInTheDocument();
+      expect(screen.getByText('Supplier')).toBeInTheDocument();
     });
 
     // Send reminder button MUST be disabled / completely hidden for suppliers

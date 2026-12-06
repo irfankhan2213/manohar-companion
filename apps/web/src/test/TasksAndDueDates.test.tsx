@@ -76,11 +76,10 @@ describe('Tasks, Challan Item Filters & Due Date System', () => {
     const taiChip = screen.getByRole('button', { name: /^TAI MACHINE$/i });
     fireEvent.click(taiChip);
 
-    // Check active filter text and that DC/045/26-27 is still visible
+    // Check the selected control and matching challan.
     await waitFor(() => {
-      expect(
-        screen.getByText(/Showing challans containing any of the 1 selected items/i)
-      ).toBeInTheDocument();
+      expect(taiChip).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByRole('button', { name: /Clear 1 selected machine filters/i })).toBeInTheDocument();
       expect(screen.getByText('DC/045/26-27')).toBeInTheDocument();
     });
   });

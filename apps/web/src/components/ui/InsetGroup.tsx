@@ -20,11 +20,11 @@ export const InsetGroup: React.FC<InsetGroupProps> = ({
   return (
     <div className={clsx('flex flex-col w-full', className)}>
       {(title || actionText) && (
-        <div className="flex items-center justify-between px-1 mb-2">
+        <div className="flex items-center justify-between gap-3 px-0.5 mb-2.5">
           {title && (
-            <span className="text-footnote font-semibold uppercase tracking-wider text-label-2">
+            <h2 className="text-headline font-semibold tracking-tight text-label">
               {title}
-            </span>
+            </h2>
           )}
           {actionText && (
             <button
@@ -37,7 +37,7 @@ export const InsetGroup: React.FC<InsetGroupProps> = ({
           )}
         </div>
       )}
-      <div className="bg-surface rounded-ios-card border border-separator/40 shadow-[0_1px_3px_rgba(0,0,0,0.04)] overflow-hidden divide-y divide-separator/40">
+      <div className="workspace-panel overflow-hidden divide-y divide-separator/60">
         {children}
       </div>
     </div>
@@ -80,29 +80,29 @@ export const Row: React.FC<RowProps> = ({
       }}
       className={clsx(
         'w-full min-h-[58px] px-3.5 py-3 flex items-center justify-between text-left transition-[background-color,transform] duration-150 ease-out select-none gap-3 motion-reduce:transition-none motion-reduce:transform-none',
-        isClickable && 'hover:bg-fill/40 active:bg-fill active:scale-[0.99] cursor-pointer',
+        isClickable && 'hover:bg-fill/40 active:bg-fill cursor-pointer focus-visible:-outline-offset-2',
         className
       )}
     >
       <div className="flex items-center gap-3 min-w-0 flex-1">
         {leading && <div className="shrink-0">{leading}</div>}
         <div className="flex flex-col min-w-0 flex-1">
-          <div className="text-headline text-label font-semibold leading-snug truncate">
+          <div className="text-subhead text-label font-semibold leading-snug truncate">
             {title}
           </div>
           {subtitle && (
-            <div className="text-subhead text-label-2 leading-tight mt-0.5 line-clamp-2 text-pretty">
+            <div className="text-footnote text-label-2 leading-tight mt-1 line-clamp-2 text-pretty">
               {subtitle}
             </div>
           )}
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5 shrink-0 ml-2">
+      <div className="flex items-center gap-1.5 shrink-0 max-w-[48%]">
         {(trailing || trailingSubtitle) && (
-          <div className="flex flex-col items-end text-right">
+          <div className="flex min-w-0 flex-col items-end text-right">
             {trailing && (
-              <div className="text-headline font-semibold text-label tabular-nums">
+              <div className="text-subhead font-semibold text-label tabular-nums [overflow-wrap:anywhere]">
                 {trailing}
               </div>
             )}

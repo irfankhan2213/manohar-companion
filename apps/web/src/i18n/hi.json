@@ -11,14 +11,14 @@
     "settings": "सेटिंग्स"
   },
   "home": {
-    "title": "होम",
+    "title": "अवलोकन",
     "updatedMinutesAgo": "{{count}} मिनट पहले अपडेट हुआ",
     "updatedHoursAgo": "{{count}} घंटे पहले अपडेट हुआ",
     "officePcOffline": "ऑफिस पीसी ऑफलाइन है। {{time}} का डेटा दिख रहा है।",
     "customersOweYou": "ग्राहकों पर कुल बकाया",
     "isOverdue": "{{amount}} ओवरड्यू है",
     "notDue": "समय बाकी",
-    "late": "देर से",
+    "late": "1–30 दिन की देरी",
     "over30Days": "30 दिन से अधिक",
     "sendReminders": "रिमाइंडर भेजें",
     "viewDues": "बकाया देखें",
@@ -30,7 +30,19 @@
     "byCompany": "कंपनी अनुसार",
     "vouchersSynced": "टैली ईआरपी से स्वचालित सिंक",
     "preparingQueue": "कतार तैयार हो रही है...",
-    "remindersQueued": "{{count}} रिमाइंडर कतार में हैं"
+    "remindersQueued": "{{count}} रिमाइंडर कतार में हैं",
+    "daybook": "दैनिक बही",
+    "notSyncedYet": "सिंक बाकी है",
+    "overdue": "समय से अधिक बकाया",
+    "balanceSheet": "बैलेंस शीट",
+    "dueToSuppliers": "आपूर्तिकर्ताओं को देय",
+    "aging": "बकाया की अवधि",
+    "noAging": "कोई बकाया नहीं है।",
+    "shortcuts": "शॉर्टकट",
+    "loadingBalances": "बकाया लोड हो रहा है",
+    "loadError": "बकाया लोड नहीं हो सका।",
+    "retry": "फिर कोशिश करें",
+    "advanceCredit": "ग्राहकों का अग्रिम {{amount}}"
   },
   "activity": {
     "title": "गतिविधि लॉग",

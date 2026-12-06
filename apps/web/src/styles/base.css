@@ -17,6 +17,11 @@
     touch-action: manipulation;
   }
 
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
   /* Support for tabular numerals on currencies, counts, dates */
   .tabular-nums {
     font-variant-numeric: tabular-nums;
@@ -31,19 +36,40 @@
   }
 }
 
-/* Translucent iOS blurred navigation and tab bars */
-.ios-nav-blur {
-  background-color: rgba(255, 255, 255, 0.85);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
-  border-bottom: 0.5px solid var(--separator);
+/* The app bars share the same surface and divider. */
+.ios-nav-blur,
+.ios-tab-blur {
+  background-color: rgb(255 255 255 / 96%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
-.ios-tab-blur {
-  background-color: rgba(255, 255, 255, 0.85);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
-  border-top: 0.5px solid var(--separator);
+.ios-nav-blur { border-bottom: 1px solid var(--separator); }
+.ios-tab-blur { border-top: 1px solid var(--separator); }
+
+.workspace-panel {
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  background-color: var(--surface);
+  box-shadow: 0 2px 4px rgb(31 49 39 / 4%);
+}
+
+.balance-panel {
+  border-radius: 14px;
+  background: linear-gradient(105deg, #143e33, var(--balance) 75%);
+  color: var(--balance-ink);
+  box-shadow: 0 2px 5px rgb(18 59 48 / 14%);
+}
+
+.balance-value {
+  overflow-wrap: anywhere;
+  font-size: clamp(1.8rem, 8vw, 3.55rem);
+  line-height: 1.06;
+  letter-spacing: -0.055em;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.workspace-panel:hover { border-color: #a6c4b4; }
 }
 
 /* Inset grouped container */

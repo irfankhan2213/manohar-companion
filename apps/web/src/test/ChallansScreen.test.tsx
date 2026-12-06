@@ -38,9 +38,9 @@ describe('ChallansScreen Component', () => {
     });
 
     // Check status badges
-    expect(screen.getAllByText('Updated in Tally').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Waiting for Tally').length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Couldn't update").length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Synced').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Queued').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Sync failed').length).toBeGreaterThan(0);
   });
 
   it('filters challans by type when tab is clicked', async () => {
@@ -68,7 +68,7 @@ describe('ChallansScreen Component', () => {
       expect(screen.getByText('DC/042/26-27')).toBeInTheDocument();
     });
 
-    const searchInput = screen.getByPlaceholderText('Search voucher #, party, vehicle...');
+    const searchInput = screen.getByRole('searchbox', { name: 'Search challans' });
     fireEvent.change(searchInput, { target: { value: 'Bharat' } });
 
     await waitFor(() => {

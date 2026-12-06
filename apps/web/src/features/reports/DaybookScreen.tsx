@@ -39,7 +39,7 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
   });
 
   const voucherTypes = ['Sales', 'Purchase', 'Payment', 'Receipt', 'Journal', 'Contra', 'Credit Note', 'Debit Note', 'Delivery Note', 'Receipt Note'];
-  const filterClass = 'h-11 min-w-0 w-full rounded-xl border border-separator/50 bg-surface px-3 text-base text-label focus:outline-none focus:ring-2 focus:ring-accent/40';
+  const filterClass = 'h-11 min-w-0 w-full rounded-xl border border-separator/50 bg-bg px-3 text-base text-label focus:outline-none focus:ring-2 focus:ring-accent/40';
 
   return (
     <LargeTitleScreen title="Daybook" showBack contentClassName="min-w-0 max-w-4xl"
@@ -50,8 +50,8 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
         </button>
       }
     >
-      <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
-        <label className="col-span-2 grid min-w-0 gap-1 md:col-span-1">
+      <div className="workspace-panel grid min-w-0 grid-cols-2 gap-3 p-3 sm:p-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+        <label className="col-span-2 grid min-w-0 gap-1 lg:col-span-1">
           <span className="text-footnote font-semibold text-label-2">Search</span>
           <span className="relative min-w-0">
             <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-label-3" />
@@ -97,22 +97,17 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
               key={v.id}
               type="button"
               onClick={() => setSelectedVoucherId(v.id)}
-              className="w-full bg-surface rounded-ios-card p-3 sm:p-4 border border-separator/40 shadow-sm hover:border-accent/40 transition-all text-left grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2"
+              className="workspace-panel w-full min-h-[74px] p-3 sm:px-4 transition-colors hover:bg-accent-soft/40 text-left grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2"
             >
               <div className="flex flex-col gap-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider bg-fill text-label-2">
-                    {v.voucherType}
-                  </span>
-                  <span className="min-w-0 break-all text-footnote text-label-3">
-                    #{v.voucherNumber}
-                  </span>
-                  <span className="text-footnote text-label-3 whitespace-nowrap">
-                    {v.date}
-                  </span>
-                </div>
                 <div className="font-semibold text-label text-subhead break-words">
-                  {v.partyName || 'Ledger Transaction'}
+                  {v.partyName || 'Ledger transaction'}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-footnote text-label-2">
+                  <span className="font-medium">{v.voucherType}</span>
+                  {v.voucherNumber && <span className="min-w-0 break-all">#{v.voucherNumber}</span>}
+                  <span className="whitespace-nowrap">{v.date}</span>
+                  {v.isCancelled ? <span className="font-medium text-danger">Cancelled</span> : v.isOptional ? <span className="font-medium text-warn">Optional</span> : null}
                 </div>
                 {v.narration && (
                   <div className="text-caption text-label-3 truncate">
@@ -127,7 +122,7 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
                 </span>
                 {v.itemCount > 0 && (
                   <span className="text-[11px] text-label-3 mt-0.5">
-                    {v.itemCount} items
+                    {v.itemCount} {v.itemCount === 1 ? 'item' : 'items'}
                   </span>
                 )}
               </div>
@@ -154,21 +149,21 @@ const CompanyDaybook: React.FC<{ companyId: string }> = ({ companyId: currentCom
                     <span className="min-w-0 break-all text-right font-medium text-label">{voucherDetail.voucherNumber}</span>
                   </div>
                   <div className="flex justify-between gap-3 py-1 border-b border-separator/20">
-                    <span className="text-label-3">Date:</span>
+                    <span className="text-label-3">Date</span>
                     <span className="font-mono font-medium text-label">{voucherDetail.date}</span>
                   </div>
                   <div className="flex justify-between gap-3 py-1 border-b border-separator/20">
-                    <span className="text-label-3">Party:</span>
+                    <span className="text-label-3">Party</span>
                     <span className="min-w-0 break-words text-right font-semibold text-label">{voucherDetail.partyName || '—'}</span>
                   </div>
                   <div className="flex justify-between gap-3 py-1 border-b border-separator/20">
-                    <span className="text-label-3">Amount:</span>
+                    <span className="text-label-3">Amount</span>
                     <span className="font-mono font-bold text-label text-subhead">{formatINR(voucherDetail.amount || 0)}</span>
                   </div>
 
                   {voucherDetail.narration && (
                     <div className="p-3 break-words bg-fill/40 rounded-xl text-caption text-label-2">
-                      <span className="font-semibold text-label-3 block mb-0.5">Narration:</span>
+                      <span className="font-semibold text-label-3 block mb-0.5">Narration</span>
                       {voucherDetail.narration}
                     </div>
                   )}

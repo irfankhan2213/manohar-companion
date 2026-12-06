@@ -208,7 +208,7 @@ describe('R4: Past Challans and Bills History Filtering by Party & Date Range', 
     });
 
     // Clear dates
-    const clearDatesBtn = screen.getByText('Clear Dates');
+    const clearDatesBtn = screen.getByRole('button', { name: 'Clear dates' });
     fireEvent.click(clearDatesBtn);
 
     // Bill restored

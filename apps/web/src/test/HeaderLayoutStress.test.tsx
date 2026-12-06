@@ -93,8 +93,8 @@ describe('Milestone 1 Header Layout Adversarial Stress Tests', () => {
     const nameSpan = topRow?.querySelector('span');
     expect(nameSpan?.className).toContain('truncate');
     expect(nameSpan?.className).toContain('min-w-0');
-    expect(nameSpan?.className).toContain('max-w-[115px]');
-    expect(nameSpan?.className).toContain('sm:max-w-[200px]');
+    expect(nameSpan?.className).toContain('max-w-[160px]');
+    expect(nameSpan?.className).toContain('sm:max-w-[240px]');
   });
 
   it('Stress-tests adversarial company name of 300 characters without breaking flex bounds', async () => {
@@ -126,8 +126,8 @@ describe('Milestone 1 Header Layout Adversarial Stress Tests', () => {
     const nameSpan = triggerButton.querySelector('span');
     expect(nameSpan?.className).toContain('truncate');
     expect(nameSpan?.className).toContain('min-w-0');
-    expect(nameSpan?.className).toContain('max-w-[115px]');
-    expect(nameSpan?.className).toContain('sm:max-w-[200px]');
+    expect(nameSpan?.className).toContain('max-w-[160px]');
+    expect(nameSpan?.className).toContain('sm:max-w-[240px]');
   });
 
   it('CompanyMenu dropdown content includes collisionPadding and mobile max-width guardrails', async () => {

@@ -5,9 +5,12 @@ import { useTranslation } from 'react-i18next';
 import {
   Send,
   AlertTriangle,
+  Clock3,
   MessageSquare,
-  CheckCircle2,
-  TrendingUp,
+  ArrowRight,
+  ArrowUpRight,
+  CalendarDays,
+  Scale,
   FileSpreadsheet,
   CheckSquare,
   Package,
@@ -24,7 +27,7 @@ import { StatusText } from '../../components/ui/StatusText.js';
 export const HomeScreen: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { currentCompanyId, setCompanyId, currentRole, currentUser, currentTenant } = useAppStore();
+  const { currentCompanyId, currentRole, currentUser, currentTenant } = useAppStore();
   const actor = currentUser || currentRole;
   const canViewLedgers = can(actor, 'ledgers.view');
   const canSend = can(actor, 'reminders.send');
@@ -34,7 +37,7 @@ export const HomeScreen: React.FC = () => {
     queryFn: () => api.companies.list(),
   });
 
-  const { data: summary, isLoading } = useQuery({
+  const { data: summary, isLoading, isError, refetch } = useQuery({
     queryKey: ['home-summary', currentTenant?.id || 'default', currentCompanyId],
     queryFn: () => api.home.summary(currentCompanyId),
   });
@@ -94,315 +97,192 @@ export const HomeScreen: React.FC = () => {
     return { label, online: anyOnline && diffMin < 15 };
   }, [companies, currentCompanyId, t]);
 
+  const shortcuts = [
+    { label: t('nav.stock', 'Stock'), path: '/stock', icon: Package, allowed: can(actor, 'stock.view') },
+    { label: t('nav.challans', 'Challans'), path: '/challans', icon: FileSpreadsheet, allowed: can(actor, 'challan.view') },
+    { label: t('nav.tasks', 'Tasks'), path: '/tasks', icon: CheckSquare, allowed: true },
+    { label: t('home.daybook', 'Daybook'), path: '/reports/daybook', icon: CalendarDays, allowed: canViewLedgers },
+    { label: t('nav.notebook', 'Notebook'), path: '/notebook', icon: BookOpen, allowed: can(actor, 'notebook.view') },
+  ].filter(item => item.allowed);
+  const aging = [
+    { label: t('home.notDue', 'Not due'), value: summary?.notDuePercentage ?? 0, color: 'bg-accent' },
+    { label: t('home.late', '1–30 days late'), value: summary?.latePercentage ?? 0, color: 'bg-[#b57436]' },
+    { label: t('home.over30Days', 'Over 30 days'), value: summary?.over30Percentage ?? 0, color: 'bg-danger' },
+  ];
+  const hasAging = (summary?.totalReceivables ?? 0) > 0;
+  const showReminders = isWhatsAppAttached && canSend;
+
   return (
     <LargeTitleScreen
-      title={t('home.title', 'Home')}
+      title={t('home.title', 'Overview')}
+      contentClassName="max-w-6xl"
       subtitle={
-        <div className="flex items-center gap-1.5 bg-surface/80 border border-separator/40 px-3 py-1.5 rounded-full shadow-sm">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              syncStatus.online ? 'bg-ok animate-pulse' : 'bg-label-3'
-            }`}
-          />
-          <span className="text-footnote text-label-2 font-medium">
-            {syncStatus.label}
-          </span>
-        </div>
+        <span className="inline-flex items-center gap-2 text-footnote font-medium text-label-2">
+          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${syncStatus.online ? 'bg-ok' : 'bg-label-3'}`} />
+          {syncStatus.label}
+        </span>
       }
     >
-      {/* Active Company Context Switcher Bar */}
-      <div className="flex items-center justify-between pb-1.5 px-0.5 gap-2">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <span className="text-[11px] font-bold text-label-3 uppercase tracking-wider shrink-0">Company:</span>
-          <select
-            value={currentCompanyId}
-            onChange={(e) => {
-              const nextId = e.target.value as any;
-              setCompanyId(nextId);
-              if (nextId !== 'all') {
-                void api.agent?.triggerSync?.(nextId).catch(() => {});
-              }
-            }}
-            className="bg-surface text-label text-subhead font-semibold px-2.5 py-1 rounded-lg border border-separator/50 shadow-sm focus:outline-none focus:ring-1 focus:ring-accent max-w-[200px] sm:max-w-xs truncate"
-          >
-            {(!currentUser || currentUser.companyIds === 'all' || companies.length > 1) && (
-              <option value="all">All Companies (Consolidated)</option>
-            )}
-            {companies.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
-        {canViewLedgers && (
-          <button
-            type="button"
-            onClick={() => navigate('/reports/balance-sheet')}
-            className="text-footnote font-semibold text-accent hover:underline flex items-center gap-1 shrink-0 whitespace-nowrap"
-          >
-            <span>Balance Sheet ↗</span>
-          </button>
-        )}
-      </div>
-
-      {/* Hero Metric Card: Apple Calm Inset Card */}
-      {!canViewLedgers ? (
-        <div className="bg-surface rounded-ios-card p-5 border border-separator/40 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <span className="text-subhead text-label-2 font-medium">
-              Warehouse Operations Active
-            </span>
-            <span className="px-2.5 py-0.5 rounded-full text-caption font-bold bg-amber-500/10 text-amber-600 capitalize">
-              {currentRole.replace('_', ' ')}
-            </span>
+      {canViewLedgers && (
+        isError && !summary ? (
+          <div role="alert" className="workspace-panel flex flex-wrap items-center justify-between gap-3 p-5">
+            <span className="text-subhead text-label-2">{t('home.loadError', 'Could not load balances.')}</span>
+            <Button variant="tinted" size="small" onClick={() => void refetch()}>{t('home.retry', 'Retry')}</Button>
           </div>
-          <div className="flex flex-col">
-            <span className="text-title-1 font-bold text-label tracking-tight">
-              Machinery &amp; Dispatch Hub
-            </span>
-            <span className="text-caption text-label-2 mt-1">
-              Real-time access to stock inventory, delivery challans, and inspection tasks.
-            </span>
-          </div>
-          <div className="pt-2">
-            <Button
-              fullWidth
-              variant="primary"
-              onClick={() => navigate('/stock')}
-              className="h-[48px]"
-            >
-              Open Stock Inventory
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <div className="bg-surface rounded-ios-card p-5 border border-separator/40 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex flex-col gap-4">
-          <div className="flex flex-col">
-            <div className="flex items-center justify-between">
-              <span className="text-subhead text-label-2 font-medium">
-                {t('home.customersOweYou', 'Customers owe you')}
-              </span>
-              <TrendingUp className="w-4 h-4 text-label-3" />
-            </div>
-
-            {/* Total Debit (Above) */}
-            <div className="mt-2 flex flex-col">
-              <span className="text-caption text-label-3 uppercase tracking-wider font-semibold">
-                Total Debit (Customers owe you)
-              </span>
-              <div className="flex items-baseline mt-0.5 font-bold text-hero-num text-label tracking-tight tabular-nums">
+        ) : (
+          <div className="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-[minmax(0,1.42fr)_minmax(0,1fr)]">
+            <section aria-labelledby="receivables-total" className="balance-panel flex min-w-0 flex-col px-5 py-5 sm:px-7 sm:py-6">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <h2 id="receivables-total" className="min-w-0 text-subhead font-medium text-[#d0e6de]">
+                  {t('home.customersOweYou', 'Customers owe you')}
+                </h2>
+                <button
+                  type="button"
+                  aria-label={t('home.balanceSheet', 'Balance sheet')}
+                  onClick={() => navigate('/reports/balance-sheet')}
+                  className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 text-footnote font-medium text-[#e0f0eb] transition-colors hover:bg-white/10 active:bg-white/20 focus-visible:outline-white"
+                >
+                  <Scale aria-hidden="true" className="h-4 w-4" strokeWidth={1.7} />
+                  {t('home.balanceSheet', 'Balance sheet')}
+                </button>
+              </div>
+              <p className="balance-value mt-1 min-w-0 font-semibold tabular-nums">
                 {isLoading ? (
-                  <span className="animate-pulse bg-fill h-12 w-48 rounded-lg" />
+                  <span role="status" aria-label={t('home.loadingBalances', 'Loading balances')} className="block h-12 w-32 animate-pulse rounded-md bg-white/15" />
                 ) : (
                   <>
                     <span>{formatINR(summary?.totalDebit ?? summary?.totalReceivables ?? 0)}</span>
-                    <span className="ml-1.5 text-headline text-label-3 font-medium">Dr</span>
+                    <span className="ml-2 whitespace-nowrap text-subhead font-medium tracking-normal text-[#bfdfd3]">Dr</span>
                   </>
                 )}
-              </div>
-              {!isLoading && (summary as any)?.advanceCredit > 0 && (
-                <span className="text-[11px] text-label-3 mt-0.5">
-                  Gross: {formatINR((summary as any)?.grossDebit ?? 0)} · Advances: {formatINR((summary as any)?.advanceCredit ?? 0)} Cr
-                </span>
+              </p>
+              {!isLoading && Boolean(summary?.advanceCredit) && (
+                <p className="mt-2 text-footnote text-[#d0e6de]">
+                  {t('home.advanceCredit', { amount: formatINR(summary?.advanceCredit ?? 0) })}
+                </p>
               )}
-            </div>
-
-            {/* Total Credit (Below) */}
-            <button
-              type="button"
-              onClick={() => navigate('/collections')}
-              className="mt-2.5 flex items-center justify-between py-2 px-3 rounded-xl bg-fill/50 border border-separator/30 hover:bg-fill/70 transition-all text-left"
-            >
-              <span className="text-footnote text-label-2 font-medium">
-                Total Credit (You owe suppliers)
-              </span>
-              <span className="text-subhead font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {isLoading ? (
-                  <span className="animate-pulse bg-fill h-4 w-16 rounded inline-block" />
-                ) : (
-                  `${formatINR(summary?.totalCredit ?? 0)} Cr`
-                )}
-              </span>
-            </button>
-
-            <div className="flex items-center gap-2 mt-2.5 flex-wrap">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-danger/10 border border-danger/15 w-fit">
-                <span className="w-1.5 h-1.5 rounded-full bg-danger" />
-                <span className="text-footnote text-danger font-semibold tabular-nums">
-                  {t('home.isOverdue', {
-                    amount: formatINR(summary?.totalOverdue ?? 0),
-                    defaultValue: `${formatINR(summary?.totalOverdue ?? 0)} is overdue`,
-                  })}
-                </span>
+              <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-white/20 pt-4">
+                <div className="min-w-0">
+                  <dt className="text-footnote font-medium text-[#d0e6de]">{t('home.overdue', 'Overdue')}</dt>
+                  <dd className="mt-1 break-words text-headline font-semibold tabular-nums text-[#ffd7bf]">{isLoading ? '—' : formatINR(summary?.totalOverdue ?? 0)}</dd>
+                </div>
+                <div className="min-w-0 pl-3 border-l border-white/20 sm:pl-5">
+                  <dt className="text-footnote font-medium text-[#d0e6de]">{t('home.dueToSuppliers', 'Due to suppliers')}</dt>
+                  <dd className="mt-1 break-words text-headline font-semibold tabular-nums">{isLoading ? '—' : `${formatINR(summary?.totalCredit ?? 0)} Cr`}</dd>
+                </div>
+              </dl>
+              <div className="mt-auto pt-5">
+                <button
+                  type="button"
+                  onClick={() => navigate(showReminders ? '/reminders' : '/collections')}
+                  className="inline-flex min-h-11 items-center gap-2.5 rounded-lg bg-[#e6f0eb] px-4 text-subhead font-semibold text-[#153d32] transition-[background-color,transform] hover:bg-white active:scale-[0.98] focus-visible:outline-white"
+                >
+                  {showReminders && <Send className="h-4 w-4" strokeWidth={1.8} />}
+                  {showReminders ? t('home.sendReminders', 'Send reminders') : t('home.viewDues', 'View dues')}
+                  <ArrowRight className="h-4 w-4" strokeWidth={1.8} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => navigate('/reports/balance-sheet')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-surface border border-separator/40 hover:bg-fill/50 text-[11px] font-medium text-label-2 transition-all"
-              >
-                <CheckCircle2 className="w-3 h-3 text-ok" />
-                <span>Tally Balance Sheet Match</span>
-              </button>
-            </div>
+            </section>
+            <section aria-labelledby="receivables-aging" className="workspace-panel min-w-0 p-5 sm:px-6 sm:py-6">
+              <h2 id="receivables-aging" className="text-headline font-semibold">{t('home.aging', 'Receivables aging')}</h2>
+              {isLoading || hasAging ? (
+                <>
+                  <div aria-hidden="true" className="mt-4 flex h-2 overflow-hidden rounded-full bg-fill">
+                    {aging.map(bucket => <div key={bucket.label} className={`${bucket.color} h-full`} style={{ width: `${bucket.value}%` }} />)}
+                  </div>
+                  <dl className="mt-3 grid grid-cols-3 gap-2 lg:block lg:divide-y lg:divide-separator/70">
+                    {aging.map(bucket => (
+                      <div key={bucket.label} className="flex min-w-0 flex-col gap-1 text-footnote lg:flex-row lg:items-center lg:justify-between lg:gap-2 lg:py-2.5 lg:text-subhead">
+                        <dt className="flex items-baseline gap-1.5 text-label-2 lg:items-center lg:gap-2.5">
+                          <span aria-hidden="true" className={`${bucket.color} h-2 w-2 shrink-0 rounded-sm`} />
+                          {bucket.label}
+                        </dt>
+                        <dd className="pl-[14px] text-subhead font-semibold tabular-nums lg:pl-0">{isLoading ? '—' : `${bucket.value}%`}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </>
+              ) : (
+                <p className="mt-3 text-subhead text-label-2">{t('home.noAging', 'No receivables to age.')}</p>
+              )}
+            </section>
           </div>
-
-          {/* Visual Aging Distribution Bar */}
-          <div className="flex flex-col gap-2 pt-1">
-            <div className="w-full h-2.5 bg-fill p-0.5 rounded-full flex overflow-hidden gap-0.5">
-              <div
-                className="bg-accent h-full rounded-l-full transition-all duration-500"
-                style={{ width: `${summary?.notDuePercentage ?? 67}%` }}
-                title={`Not due: ${summary?.notDuePercentage ?? 67}%`}
-              />
-              <div
-                className="bg-warn h-full transition-all duration-500"
-                style={{ width: `${summary?.latePercentage ?? 20}%` }}
-                title={`Late: ${summary?.latePercentage ?? 20}%`}
-              />
-              <div
-                className="bg-danger h-full rounded-r-full transition-all duration-500"
-                style={{ width: `${summary?.over30Percentage ?? 13}%` }}
-                title={`Over 30 days: ${summary?.over30Percentage ?? 13}%`}
-              />
-            </div>
-
-            <div className="flex items-center justify-between pt-0.5 text-footnote text-label-2 font-medium">
-              <div className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-accent" />
-                <span>{t('home.notDue', 'Not due')} ({summary?.notDuePercentage ?? 67}%)</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-warn" />
-                <span>{t('home.late', 'Late')} ({summary?.latePercentage ?? 20}%)</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-danger" />
-                <span>{t('home.over30Days', 'Over 30 days')} ({summary?.over30Percentage ?? 13}%)</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Primary Action Button: Send Reminders if WhatsApp is attached; View Dues otherwise */}
-          <div className="pt-2">
-            {isWhatsAppAttached && canSend ? (
-              <Button
-                fullWidth
-                onClick={() => navigate('/reminders')}
-                className="h-[52px]"
-              >
-                <Send className="w-5 h-5 mr-2 stroke-[2.2]" />
-                <span>{t('home.sendReminders', 'Send reminders')}</span>
-              </Button>
-            ) : (
-              <Button
-                fullWidth
-                variant="primary"
-                onClick={() => navigate('/collections')}
-                className="h-[52px]"
-              >
-                <TrendingUp className="w-5 h-5 mr-2 stroke-[2.2]" />
-                <span>{t('home.viewDues', 'View dues')}</span>
-              </Button>
-            )}
-          </div>
-        </div>
+        )
       )}
 
-      {/* Quick Operations Links */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <button
-          type="button"
-          onClick={() => navigate('/stock')}
-          className="p-3.5 bg-surface rounded-ios-card border border-separator/40 shadow-xs flex flex-col gap-1 text-left hover:border-accent active:scale-[0.98] transition-all"
-        >
-          <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent flex items-center justify-center mb-1">
-            <Package className="w-4 h-4 stroke-[2]" />
-          </div>
-          <span className="text-subhead font-bold text-label">Stock Inventory</span>
-          <span className="text-caption text-label-2 truncate">
-            Available units &amp; reorders
-          </span>
-        </button>
+      <nav aria-label={t('home.shortcuts', 'Shortcuts')} className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(108px,1fr))] sm:gap-3">
+        {shortcuts.map(({ label, path, icon: Icon }) => (
+          <button
+            key={path}
+            type="button"
+            onClick={() => navigate(path)}
+            className="workspace-panel group flex min-h-[62px] min-w-0 items-center gap-2.5 px-3 text-left text-subhead font-semibold text-label transition-[background-color,border-color,transform] hover:border-accent/40 hover:bg-accent-soft/30 active:scale-[0.98] sm:px-3.5"
+          >
+            <Icon aria-hidden="true" className="h-[19px] w-[19px] shrink-0 text-accent" strokeWidth={1.8} />
+            <span className="min-w-0 flex-1 break-words">{label}</span>
+            <ArrowUpRight aria-hidden="true" className="hidden h-3.5 w-3.5 shrink-0 text-label-3 transition-colors group-hover:text-accent xl:block" />
+          </button>
+        ))}
+      </nav>
 
-        <button
-          type="button"
-          onClick={() => navigate('/challans')}
-          className="p-3.5 bg-surface rounded-ios-card border border-separator/40 shadow-xs flex flex-col gap-1 text-left hover:border-accent active:scale-[0.98] transition-all"
-        >
-          <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent flex items-center justify-center mb-1">
-            <FileSpreadsheet className="w-4 h-4 stroke-[2]" />
-          </div>
-          <span className="text-subhead font-bold text-label">Delivery Challans</span>
-          <span className="text-caption text-label-2 truncate">
-            Material &amp; dispatch vouchers
-          </span>
-        </button>
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.42fr)_minmax(0,1fr)]">
+        {/* Section: Most Overdue */}
+        {canViewLedgers && visibleMostOverdue.length > 0 && (
+          <InsetGroup
+            title={t('home.mostOverdue', 'Most overdue')}
+            actionText={t('home.seeAll', 'See all')}
+            onActionClick={() => navigate('/collections')}
+          >
+            {visibleMostOverdue.map((item) => (
+              <Row
+                key={item.party.id}
+                onClick={() => navigate(`/collections/${item.party.id}`)}
+                title={item.party.name}
+                subtitle={[item.party.city, item.invoiceRef].filter(Boolean).join(' · ')}
+                trailing={<span className="tabular-nums">{formatINR(item.amount)}</span>}
+                trailingSubtitle={
+                  <StatusText
+                    text={t('home.daysLate', {
+                      days: item.daysLate,
+                      defaultValue: `${item.daysLate} days late`,
+                    })}
+                    variant={item.daysLate > 30 ? 'danger' : 'warn'}
+                    dot={false}
+                  />
+                }
+              />
+            ))}
+          </InsetGroup>
+        )}
 
-        <button
-          type="button"
-          onClick={() => navigate('/tasks')}
-          className="p-3.5 bg-surface rounded-ios-card border border-separator/40 shadow-xs flex flex-col gap-1 text-left hover:border-accent active:scale-[0.98] transition-all"
-        >
-          <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent flex items-center justify-center mb-1">
-            <CheckSquare className="w-4 h-4 stroke-[2]" />
-          </div>
-          <span className="text-subhead font-bold text-label">Company Tasks</span>
-          <span className="text-caption text-label-2 truncate">
-            Team assignments &amp; photos
-          </span>
-        </button>
+        {/* Section: Needs Attention */}
+        {summary && summary.needsAttention.length > 0 && (
+          <InsetGroup title={t('home.needsAttention', 'Needs attention')}>
+            {summary.needsAttention.map((item) => (
+              <Row
+                key={item.id}
+                onClick={() => navigate(item.actionPath)}
+                leading={
+                  <div className="grid h-9 w-9 place-items-center rounded-lg bg-fill text-label-2">
+                    {item.type === 'overdue' ? <AlertTriangle className="h-4 w-4 text-danger" /> :
+                      item.type === 'stock' ? <Package className="h-4 w-4" /> :
+                      item.type === 'outbox' ? <Clock3 className="h-4 w-4" /> :
+                      <MessageSquare className="h-4 w-4" />}
+                  </div>
+                }
+                title={item.title}
+                subtitle={item.subtitle}
+                chevron
+              />
+            ))}
+          </InsetGroup>
+        )}
 
-        <button
-          type="button"
-          onClick={() => navigate('/notebook')}
-          className="p-3.5 bg-surface rounded-ios-card border border-separator/40 shadow-xs flex flex-col gap-1 text-left hover:border-accent active:scale-[0.98] transition-all"
-        >
-          <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent flex items-center justify-center mb-1">
-            <BookOpen className="w-4 h-4 stroke-[2]" />
-          </div>
-          <span className="text-subhead font-bold text-label">Notebook</span>
-          <span className="text-caption text-label-2 truncate">
-            Spreadsheets &amp; calculations
-          </span>
-        </button>
       </div>
-
-      {/* Section: Needs Attention */}
-      {summary && summary.needsAttention.length > 0 && (
-        <InsetGroup title={t('home.needsAttention', 'Needs attention')}>
-          {summary.needsAttention.map((item) => (
-            <Row
-              key={item.id}
-              onClick={() => navigate(item.actionPath)}
-              leading={
-                item.type === 'overdue' ? (
-                  <div className="w-9 h-9 rounded-xl bg-danger/10 text-danger flex items-center justify-center">
-                    <AlertTriangle className="w-5 h-5" />
-                  </div>
-                ) : (
-                  <div className="w-9 h-9 rounded-xl bg-accent-soft text-accent flex items-center justify-center">
-                    <MessageSquare className="w-5 h-5" />
-                  </div>
-                )
-              }
-              title={item.title}
-              subtitle={item.subtitle}
-              trailing={
-                <span className="text-footnote font-semibold text-accent">
-                  {item.actionLabel}
-                </span>
-              }
-              chevron
-            />
-          ))}
-        </InsetGroup>
-      )}
-
       {/* Section: By Company (Visible when "All companies" is selected) */}
-      {currentCompanyId === 'all' && summary?.companyBreakdown && (
+      {currentCompanyId === 'all' && Boolean(summary?.companyBreakdown?.length) && (
         <InsetGroup title={t('home.byCompany', 'By company')}>
-          {summary.companyBreakdown.map((item) => (
+          {summary?.companyBreakdown?.map((item) => (
             <Row
               key={item.company.id}
               onClick={() => {
@@ -418,42 +298,6 @@ export const HomeScreen: React.FC = () => {
         </InsetGroup>
       )}
 
-      {/* Section: Most Overdue */}
-      {canViewLedgers && visibleMostOverdue.length > 0 && (
-        <InsetGroup
-          title={t('home.mostOverdue', 'Most overdue')}
-          actionText={t('home.seeAll', 'See all')}
-          onActionClick={() => navigate('/collections')}
-        >
-          {visibleMostOverdue.map((item) => (
-            <Row
-              key={item.party.id}
-              onClick={() => navigate(`/collections/${item.party.id}`)}
-              title={item.party.name}
-              subtitle={`${item.party.city} · ${item.invoiceRef ?? 'Invoice'}`}
-              trailing={<span className="tabular-nums">{formatINR(item.amount)}</span>}
-              trailingSubtitle={
-                <StatusText
-                  text={t('home.daysLate', {
-                    days: item.daysLate,
-                    defaultValue: `${item.daysLate} days late`,
-                  })}
-                  variant={item.daysLate > 30 ? 'danger' : 'warn'}
-                  dot={false}
-                />
-              }
-            />
-          ))}
-        </InsetGroup>
-      )}
-
-      {/* Tally Automatic Sync Note */}
-      <div className="pt-2 flex items-center justify-center gap-2 text-label-2 opacity-75">
-        <CheckCircle2 className="w-4 h-4 text-ok" />
-        <span className="text-footnote font-medium">
-          {t('home.vouchersSynced', 'Vouchers synced automatically from Tally ERP')}
-        </span>
-      </div>
     </LargeTitleScreen>
   );
 };

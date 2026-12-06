@@ -89,14 +89,14 @@ describe('CollectionsScreen Component', () => {
     queryClient.clear();
     renderComponent();
 
-    // In default "Customers" tab: Customers appear with "Customer" badge and "Owes you"
+    // In default "Customers" tab: Customers appear with "Customer" label and overdue status
     await waitFor(() => {
       expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
       expect(screen.queryByText('Vardhman Thread Mills')).not.toBeInTheDocument();
     });
 
     expect(screen.getAllByText('Customer').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Owes you').length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/\d+ days late/).length).toBeGreaterThan(0);
     expect(screen.getByText('Select')).toBeInTheDocument();
 
     // Switch to "Suppliers" tab
@@ -126,7 +126,7 @@ describe('CollectionsScreen Component', () => {
     expect(screen.getByText('Supplier')).toBeInTheDocument();
     expect(screen.getAllByText('Customer').length).toBeGreaterThan(0);
     expect(screen.getByText('You owe')).toBeInTheDocument();
-    expect(screen.getAllByText('Owes you').length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/\d+ days late/).length).toBeGreaterThan(0);
 
     // Multi-select in All tab blocks supplier selection
     expect(screen.getByText('Select')).toBeInTheDocument();
@@ -143,7 +143,7 @@ describe('CollectionsScreen Component', () => {
     });
   });
 
-  it('supports the 4 quick filters: All Customers, Debtors, Creditors, and Overdue Only', async () => {
+  it('filters by customer type and overdue status', async () => {
     // Seed a supplier (creditor)
     const { mockApiClient } = await import('../mock/db.js');
     await mockApiClient.parties.create({
@@ -168,22 +168,22 @@ describe('CollectionsScreen Component', () => {
       expect(screen.queryByText('Shree Balaji Yarns')).not.toBeInTheDocument();
     });
 
-    // 2. Click "Creditors" pill: creditors visible, customers hidden
-    fireEvent.click(screen.getByText('Creditors'));
+    // 2. Select Suppliers: creditors visible, customers hidden
+    fireEvent.click(screen.getByRole('tab', { name: 'Suppliers' }));
     await waitFor(() => {
       expect(screen.getByText('Shree Balaji Yarns')).toBeInTheDocument();
       expect(screen.queryByText('Sample Garments Pvt Ltd')).not.toBeInTheDocument();
     });
 
-    // 3. Click "All Customers" pill: both visible
-    fireEvent.click(screen.getByText('All Customers'));
+    // 3. Select All: both visible
+    fireEvent.click(screen.getByRole('tab', { name: /^All$/ }));
     await waitFor(() => {
       expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
       expect(screen.getByText('Shree Balaji Yarns')).toBeInTheDocument();
     });
 
-    // 4. Click "Debtors" pill: only debtors visible
-    fireEvent.click(screen.getByText('Debtors'));
+    // 4. Select Customers: only debtors visible
+    fireEvent.click(screen.getByRole('tab', { name: 'Customers' }));
     await waitFor(() => {
       expect(screen.getByText('Sample Garments Pvt Ltd')).toBeInTheDocument();
       expect(screen.queryByText('Shree Balaji Yarns')).not.toBeInTheDocument();

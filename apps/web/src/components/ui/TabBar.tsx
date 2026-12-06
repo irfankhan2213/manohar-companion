@@ -32,8 +32,8 @@ export const TabBar: React.FC = () => {
   ].filter(Boolean) as Array<{ to: string; label: string; icon: any; end?: boolean }>;
 
   return (
-    <nav className="fixed bottom-0 inset-x-0 z-40 md:hidden print:hidden no-print ios-tab-blur pb-safe">
-      <div className="h-[56px] max-w-md mx-auto px-2 flex items-center justify-around">
+    <nav aria-label="Main navigation" className="fixed bottom-0 inset-x-0 z-40 md:hidden print:hidden no-print ios-tab-blur pb-safe">
+      <div className="h-[62px] max-w-md mx-auto px-2 flex items-center justify-around">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           return (
@@ -44,12 +44,14 @@ export const TabBar: React.FC = () => {
               className={({ isActive }) =>
                 clsx(
                   'flex flex-col items-center justify-center flex-1 h-full py-1 transition-[color,transform] duration-150 ease-out select-none active:scale-95 motion-reduce:transition-none motion-reduce:transform-none',
-                  isActive ? 'text-accent font-semibold' : 'text-label-3 hover:text-label-2'
+                  isActive ? 'is-current text-accent font-semibold' : 'text-label-3 hover:text-label-2'
                 )
               }
             >
-              <Icon className="w-5 h-5 stroke-[1.8]" />
-              <span className="text-caption mt-1 leading-none">
+              <span className="grid h-7 w-11 place-items-center rounded-lg transition-colors [.is-current_&]:bg-accent-soft">
+                <Icon aria-hidden="true" className="h-5 w-5" strokeWidth={1.8} />
+              </span>
+              <span className="text-caption mt-0.5 leading-tight">
                 {tab.label}
               </span>
             </NavLink>

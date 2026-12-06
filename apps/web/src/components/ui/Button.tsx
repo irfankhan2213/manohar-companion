@@ -17,7 +17,7 @@ export const Button: React.FC<ButtonProps> = ({
   ...props
 }) => {
   const baseClasses =
-    'inline-flex items-center justify-center font-headline rounded-ios-card transition-[transform,opacity,filter,background-color] duration-150 ease-out select-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none motion-reduce:transition-none motion-reduce:transform-none';
+    'inline-flex items-center justify-center font-semibold rounded-lg transition-[transform,opacity,filter,background-color] duration-150 ease-out select-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none motion-reduce:transition-none motion-reduce:transform-none';
 
   const sizeClasses =
     size === 'default'
@@ -26,7 +26,7 @@ export const Button: React.FC<ButtonProps> = ({
 
   const variantClasses = {
     primary:
-      'bg-accent text-white shadow-sm hover:brightness-105 active:brightness-95',
+      'bg-accent text-white hover:brightness-105 active:brightness-95',
     tinted:
       'bg-accent-soft text-accent hover:bg-opacity-80 active:bg-opacity-90',
     plain:

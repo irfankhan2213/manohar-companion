@@ -1,26 +1,29 @@
 import type { Config } from 'tailwindcss';
 
+const color = (token: string) => `rgb(var(--${token}-rgb) / <alpha-value>)`;
+
 export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
       colors: {
-        bg: 'var(--bg)',
-        surface: 'var(--surface)',
+        bg: color('bg'),
+        surface: color('surface'),
         label: {
-          DEFAULT: 'var(--label)',
-          2: 'var(--label-2)',
-          3: 'var(--label-3)',
+          DEFAULT: color('label'),
+          2: color('label-2'),
+          3: color('label-3'),
         },
-        separator: 'var(--separator)',
-        fill: 'var(--fill)',
+        separator: color('separator'),
+        fill: color('fill'),
         accent: {
-          DEFAULT: 'var(--accent)',
-          soft: 'var(--accent-soft)',
+          DEFAULT: color('accent'),
+          soft: color('accent-soft'),
+          contrast: '#fff',
         },
-        danger: 'var(--danger)',
-        warn: 'var(--warn)',
-        ok: 'var(--ok)',
+        danger: color('danger'),
+        warn: color('warn'),
+        ok: color('ok'),
       },
       fontFamily: {
         sans: [
