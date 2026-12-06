@@ -403,10 +403,11 @@ describe('Tally XML Templates', () => {
       const vchXml = buildVouchersQuery('1234 (M T M)');
       const incXml = buildVouchersIncrementalQuery(100, '1234 (M T M)');
       const allXml = buildAllVouchersQuery(0, '1234 (M T M)');
-      for (const xml of [vchXml, incXml, allXml]) {
+      for (const xml of [vchXml, incXml]) {
         expect(xml).toContain('ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST');
         expect(xml).not.toContain('INVENTORYENTRIES.LIST, LEDGERENTRIES.LIST, ALLLEDGERENTRIES.LIST');
       }
+      expect(allXml).toContain('LedgerEntries.BillAllocations.Amount');
       expect(vchXml).toContain('<SVFROMDATE TYPE="Date">');
       expect(vchXml).toContain('<SVTODATE TYPE="Date">');
       expect(allXml).toContain('<SVFROMDATE TYPE="Date">');

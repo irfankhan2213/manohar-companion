@@ -28,6 +28,7 @@ import {
   buildLedgerMasterXml,
   buildUniversalVoucherXml,
   getIndianFYMonthChunks,
+  getCurrentIndianFYDates,
   UniversalVoucherParams,
   UniversalVoucherLedgerEntry,
 } from '../tally/templates.js';
@@ -87,7 +88,6 @@ export class SyncEngine {
   private lastTallyActiveCompanyName: string | null = null;
   private heartbeatInFlight: boolean = false;
   private pendingFullSync: boolean = false;
-  private knownCreditors: Set<string> = new Set();
   private companyLedgersCache: Map<string, TallyLedger[]> = new Map();
   private onSyncComplete?: (payload: TallySyncPayload) => void;
   private onSyncError?: (error: Error) => void;
@@ -216,8 +216,6 @@ export class SyncEngine {
     currentVoucherMasterIds: string[];
     maxAlterId: number;
   }> {
-    let maxAlterId = lastAlterId;
-
     // Run TallyPrime XML exports strictly sequentially — TallyPrime's built-in XML server is
     // single-threaded/non-reentrant and throws "Memory Access Violation" on concurrent exports.
     const manifestResult = await this.client.getVoucherManifest(queryTarget).catch((err: any) => {
@@ -238,11 +236,11 @@ export class SyncEngine {
 
     let deletedVoucherMasterIds: string[] = [];
     let currentVoucherMasterIds: string[] = [];
-    if (manifestResult) {
+    if (manifestResult?.length) {
       currentVoucherMasterIds = Array.from(
         new Set(
           manifestResult
-            .flatMap((m) => [m.voucherNumber, m.masterId].filter(Boolean) as string[])
+            .flatMap((m) => this.client.isMockMode() ? [m.voucherNumber, m.masterId] : [m.masterId])
             .map((s) => s.trim())
             .filter(Boolean)
         )
@@ -253,119 +251,50 @@ export class SyncEngine {
       }
     }
 
-    let allVchRes: { vouchers: TallySyncVoucher[]; maxAlterId: number } = { vouchers: [], maxAlterId: 0 };
-    let vouchersFailed = false;
+    const relevant = this.client.isMockMode() || !manifestResult?.length
+      ? null
+      : manifestResult.filter((item) => lastAlterId === 0 || item.alterId === 0 || item.alterId > lastAlterId);
 
-    // On live Tally, use VoucherManifestCollection to discover which voucher types & months actually exist / changed.
-    // This eliminates wasted queries against empty types (e.g. Journal/Contra returning 'terminated') and makes idle polls ~1-2s.
-    const manifestRelevant =
-      !this.client.isMockMode() && Array.isArray(manifestResult) && manifestResult.length > 0
-        ? (lastAlterId > 0
-            ? manifestResult.filter((m) => (m.alterId || 0) > lastAlterId)
-            : manifestResult)
-        : null;
-
-    if (manifestRelevant !== null && manifestRelevant.length === 0) {
-      // Zero vouchers altered since lastAlterId — skip heavy AllVouchersCollection export completely
-      allVchRes = { vouchers: [], maxAlterId: lastAlterId };
-    } else {
-      const typesFromManifest = manifestRelevant
-        ? Array.from(new Set(manifestRelevant.map((m) => String(m.voucherTypeName || '').trim()).filter(Boolean)))
-        : [];
-      const monthKeysFromManifest = manifestRelevant
-        ? Array.from(
-            new Set(
-              manifestRelevant
-                .map((m) => String(m.date || '').replace(/[^0-9]/g, '').slice(0, 6))
-                .filter((ym) => ym.length === 6)
-            )
-          ).sort()
-        : [];
-      const manifestMonthChunks =
-        monthKeysFromManifest.length > 0
-          ? monthKeysFromManifest.map((ym) => {
-              const y = parseInt(ym.slice(0, 4), 10);
-              const m = parseInt(ym.slice(4, 6), 10);
-              const lastDay = new Date(y, m, 0).getDate();
-              return {
-                fromDate: `${ym}01`,
-                toDate: `${ym}${String(lastDay).padStart(2, '0')}`,
-              };
-            })
-          : getIndianFYMonthChunks();
-
-      try {
-        if (lastAlterId > 0) {
-          allVchRes =
-            typesFromManifest.length > 0
-              ? await this.client.getAllVouchersChunked(lastAlterId, queryTarget, typesFromManifest, manifestMonthChunks)
-              : await this.client.getAllVouchers(lastAlterId, queryTarget);
-        } else {
-          // Never fire an unbounded AllVouchersCollection export when starting from AlterID 0;
-          // chunk strictly by active manifest types AND non-empty months so TallyPrime never overflows its heap.
-          allVchRes = await this.client.getAllVouchersChunked(
-            lastAlterId,
-            queryTarget,
-            typesFromManifest.length > 0 ? typesFromManifest : undefined,
-            manifestMonthChunks
-          );
-        }
-      } catch (allVchErr: any) {
-        if (lastAlterId > 0) {
-          console.warn(`[SyncEngine] Direct vouchers fetch notice: ${allVchErr?.message || allVchErr}. Falling back to chunked sync...`);
-          try {
-            allVchRes = await this.client.getAllVouchersChunked(
-              lastAlterId,
-              queryTarget,
-              typesFromManifest.length > 0 ? typesFromManifest : undefined,
-              manifestMonthChunks
-            );
-          } catch (chunkErr: any) {
-            vouchersFailed = true;
-            console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${chunkErr?.message || chunkErr}`);
-          }
-        } else {
-          vouchersFailed = true;
-          console.warn(`[SyncEngine] Chunked vouchers fetch notice: ${allVchErr?.message || allVchErr}`);
-        }
+    let vouchers: TallySyncVoucher[] = [];
+    let challans: TallyChallanSync[] = [];
+    let maxAlterId = lastAlterId;
+    if (relevant?.length !== 0) {
+      const types = new Set<string>();
+      const months = new Map<string, Set<string>>();
+      for (const item of relevant ?? []) {
+        const type = item.voucherTypeName?.trim();
+        const month = item.date?.replace(/-/g, '').slice(0, 6);
+        if (!type || !month || !/^\d{6}$/.test(month)) continue;
+        types.add(type);
+        if (!months.has(month)) months.set(month, new Set());
+        months.get(month)!.add(type);
       }
-    }
-
-    // Derive Delivery/Receipt challans directly from fetched vouchers instead of firing a duplicate full-year Tally query;
-    // only query getVouchers/getVouchersIncremental as fallback if AllVouchers failed or returned empty on incremental.
-    let challansRes: { challans: TallyChallanSync[]; maxAlterId: number } = { challans: [], maxAlterId: 0 };
-    if (vouchersFailed || (this.client.isMockMode() && allVchRes.vouchers.length === 0)) {
-      try {
-        if (lastAlterId > 0) {
-          challansRes = await this.client.getVouchersIncremental(lastAlterId, queryTarget);
-        } else {
-          const vchResult = await this.client.getVouchers(undefined, queryTarget);
-          challansRes = { challans: vchResult.challans || [], maxAlterId: 0 };
-        }
-      } catch (vchErr: any) {
-        console.warn(`[SyncEngine] Vouchers collection fetch notice: ${vchErr?.message || vchErr}`);
+      const canTargetWindows = relevant?.length && relevant.every((item) =>
+        item.voucherTypeName?.trim() && /^\d{4}-\d{2}-\d{2}$/.test(item.date || ''));
+      const windows = canTargetWindows
+        ? [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, voucherTypes]) => {
+            const lastDay = new Date(Number(month.slice(0, 4)), Number(month.slice(4)), 0).getDate();
+            return { fromDate: `${month}01`, toDate: `${month}${lastDay}`, voucherTypes: [...voucherTypes] };
+          })
+        : getIndianFYMonthChunks();
+      const result = canTargetWindows || lastAlterId === 0
+        ? await this.client.getAllVouchersChunked(lastAlterId, queryTarget, canTargetWindows ? [...types] : undefined, windows)
+        : await this.client.getAllVouchers(lastAlterId, queryTarget);
+      vouchers = result.vouchers;
+      if (relevant) {
+        const voucherKey = (id: string | undefined, type: string | undefined, date: string | undefined, number: string) =>
+          id || JSON.stringify([type, date, number]);
+        const exported = new Map(vouchers.map(v => [voucherKey(v.masterId, v.voucherType, v.date, v.voucherNumber), v.alterId || 0]));
+        const missing = relevant.filter(item =>
+          (exported.get(voucherKey(item.masterId, item.voucherTypeName, item.date, item.voucherNumber)) ?? -1) < item.alterId);
+        if (missing.length) throw new Error(`Tally voucher export omitted ${missing.length} manifest entries. The sync will retry without advancing the checkpoint.`);
       }
+      maxAlterId = Math.max(lastAlterId, result.maxAlterId);
     }
-
-    const challans = challansRes.challans || [];
-    const vouchers = allVchRes.vouchers || [];
-    if (challansRes.maxAlterId && challansRes.maxAlterId > maxAlterId) maxAlterId = challansRes.maxAlterId;
-    if (allVchRes.maxAlterId && allVchRes.maxAlterId > maxAlterId) maxAlterId = allVchRes.maxAlterId;
-
-    for (const c of challans) {
-      if (c.alterId && c.alterId > maxAlterId) maxAlterId = c.alterId;
-    }
-    for (const v of vouchers) {
-      if (v.alterId && v.alterId > maxAlterId) maxAlterId = v.alterId;
-    }
-    // Only advance AlterID via ledgers/stock when vouchers succeeded (otherwise failed vouchers would be skipped forever)
-    if (!vouchersFailed) {
-      for (const l of ledgers) {
-        if (l.alterId > maxAlterId) maxAlterId = l.alterId;
-      }
-      for (const s of stockItems) {
-        if (s.alterId > maxAlterId) maxAlterId = s.alterId;
-      }
+    if (this.client.isMockMode() && vouchers.length === 0) {
+      const result = await this.client.getVouchers(undefined, queryTarget);
+      challans = result.challans;
+      maxAlterId = Math.max(maxAlterId, ...ledgers.map(ledger => ledger.alterId), ...stockItems.map(item => item.alterId));
     }
 
     return {
@@ -481,13 +410,16 @@ export class SyncEngine {
       const isSameAsPreviousSync =
         Boolean(currentState.companyName && targetCompany) &&
         normalizeTallyCompanyName(currentState.companyName || '') === normalizeTallyCompanyName(targetCompany || '');
-      const lastAlterId = isSameAsPreviousSync
-        ? (currentState.lastAlterId || 0)
-        : (matchedConfig?.lastAlterId || 0);
+      // Replay the current financial year once to recover gaps from older bundle checkpoints.
+      const checkpointPeriod = `2:${getCurrentIndianFYDates().fromDate}`;
+      const previousPeriod = isSameAsPreviousSync ? currentState.voucherCheckpointPeriod : matchedConfig?.voucherCheckpointPeriod;
+      const canUseCheckpoint = this.client.isMockMode() || previousPeriod === checkpointPeriod;
+      const lastAlterId = canUseCheckpoint
+        ? (isSameAsPreviousSync ? currentState.lastAlterId : matchedConfig?.lastAlterId) || 0
+        : 0;
 
       if (company?.name) {
         this.store.update({
-          companyName: company.name,
           tallyPort: activePort,
           openTallyCompanies: openCompanyNames.length > 0 ? openCompanyNames : [company.name],
         });
@@ -517,10 +449,9 @@ export class SyncEngine {
           );
         }
       }
-      const prevActiveIds: string[] =
-        matchedConfig?.activeVoucherMasterIds ||
-        (isSameAsPreviousSync ? currentState.activeVoucherMasterIds : undefined) ||
-        [];
+      const prevActiveIds = canUseCheckpoint
+        ? (matchedConfig?.activeVoucherMasterIds || (isSameAsPreviousSync ? currentState.activeVoucherMasterIds : undefined) || [])
+        : [];
       const snap = await this.fetchCompanySnapshot(queryTarget, lastAlterId, prevActiveIds);
 
       const nowIso = new Date().toISOString();
@@ -560,8 +491,9 @@ export class SyncEngine {
           companyName: targetCompany,
           tallyName: targetCompany,
           lastAlterId: this.pendingAlterIdReset ? 0 : snap.maxAlterId,
+          voucherCheckpointPeriod: checkpointPeriod,
           lastSyncedAt: nowIso,
-          activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : (matchedConfig?.activeVoucherMasterIds || currentState.activeVoucherMasterIds),
+          activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : prevActiveIds,
         };
         if (existingIdx >= 0) {
           knownList[existingIdx] = updatedEntry;
@@ -607,10 +539,12 @@ export class SyncEngine {
               ? verifiedInfo
               : null;
           if (extraInfo?.name && matchedOpenComp) {
+            const canUseExtraCheckpoint = this.client.isMockMode() || matchedCfg?.voucherCheckpointPeriod === checkpointPeriod;
+            const previousExtraIds = canUseExtraCheckpoint ? matchedCfg?.activeVoucherMasterIds || [] : [];
             const extraSnap = await this.fetchCompanySnapshot(
               extraTarget,
-              extra.lastAlterId || 0,
-              matchedCfg?.activeVoucherMasterIds || []
+              canUseExtraCheckpoint ? extra.lastAlterId || 0 : 0,
+              previousExtraIds
             );
             const extraPayload: TallySyncPayload = {
               company: extraInfo,
@@ -643,8 +577,9 @@ export class SyncEngine {
                 companyName: extraInfo.name,
                 tallyName: extraInfo.name,
                 lastAlterId: extraSnap.maxAlterId,
+                voucherCheckpointPeriod: checkpointPeriod,
                 lastSyncedAt: nowIso,
-                activeVoucherMasterIds: extraSnap.currentVoucherMasterIds.length > 0 ? extraSnap.currentVoucherMasterIds : matchedCfg?.activeVoucherMasterIds,
+                activeVoucherMasterIds: extraSnap.currentVoucherMasterIds.length > 0 ? extraSnap.currentVoucherMasterIds : previousExtraIds,
               };
               if (idx >= 0) knownList[idx] = entry;
               else knownList.push(entry);
@@ -669,12 +604,13 @@ export class SyncEngine {
       this.store.update({
         companyName: company.name,
         lastAlterId: newAlterId,
+        voucherCheckpointPeriod: checkpointPeriod,
         lastSyncedAt: nowIso,
         status: 'online',
         tallyPort: activePort,
         openTallyCompanies: openCompanyNames.length > 0 ? openCompanyNames : [company.name],
         companies: knownList.length > 0 ? knownList : currentState.companies,
-        activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : currentState.activeVoucherMasterIds,
+        activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : prevActiveIds,
       });
 
       return payload;
@@ -889,14 +825,6 @@ export class SyncEngine {
 
     // Map ALL ledgers (Sundry Debtors, Creditors, Cash, Bank, Taxes, Capital, etc.) to Parties
     // with company-scoped IDs to prevent cross-company collisions and enable full Balance Sheet & P&L parity
-    // Scope creditors strictly per company snapshot so suppliers in Company A don't drop bills in Company B
-    this.knownCreditors.clear();
-    for (const l of payload.ledgers) {
-      if (l.isSundryCreditor || (l.parent && (l.parent.toLowerCase().includes('creditor') || l.parent.toLowerCase().includes('supplier')))) {
-        this.knownCreditors.add(l.name.toLowerCase().trim());
-      }
-    }
-
     const parties = payload.ledgers.map((l) => {
       const parentLower = (l.parent || '').toLowerCase();
       const isCreditor = l.isSundryCreditor || parentLower.includes('creditor') || parentLower.includes('supplier');
@@ -932,31 +860,21 @@ export class SyncEngine {
         creditDays: l.creditDays || 30,
         notes: `Imported from Tally (${l.parent || 'Ledger'})`,
         closingBalance: l.closingBalance || 0,
+        openingBalance: l.openingBalance,
       };
     });
 
-    // Map bills to Bills with company-scoped IDs and preserved opening invoice amounts,
-    // excluding supplier payables (Sundry Creditors) so they are not lumped into customer receivables
-    const bills = payload.bills
-      .filter((b) => {
-        const nameLower = b.partyName.toLowerCase().trim();
-        return (
-          !this.knownCreditors.has(nameLower) &&
-          !nameLower.includes('sundry creditor') &&
-          !nameLower.includes('creditor')
-        );
-      })
-      .map((b) => ({
-        id: `b-${companyPrefix}${slugify(b.partyName)}-${slugify(b.billNo)}`,
-        partyId: `p-${companyPrefix}${slugify(b.partyName)}`,
-        billNo: b.billNo,
-        date: b.billDate,
-        dueDate: b.dueDate,
-        dueDays: 30,
-        amount: b.openingAmount ?? b.pendingAmount,
-        pending: b.pendingAmount,
-        source: 'tally_bill',
-      }));
+    const bills = payload.bills.map((b) => ({
+      id: `b-${companyPrefix}${slugify(b.partyName)}-${slugify(b.billNo)}`,
+      partyId: `p-${companyPrefix}${slugify(b.partyName)}`,
+      partyName: b.partyName,
+      billNo: b.billNo,
+      date: b.billDate,
+      dueDate: b.dueDate || null,
+      amount: b.openingAmount,
+      pending: b.pendingAmount,
+      source: 'tally_bill',
+    }));
 
     // Map stock items with company-scoped IDs
     const stockItems = payload.stockItems.map((s) => ({
@@ -999,7 +917,7 @@ export class SyncEngine {
       companyId,
       companyName,
       alterId: payload.maxAlterId,
-      reconcilePaidBills: true,
+      reconcilePaidBills: bills.length > 0,
       reconcileStock: payload.stockItems.length > 0,
       parties,
       bills,
@@ -1008,6 +926,7 @@ export class SyncEngine {
       vouchers: payload.vouchers || [],
       groups: payload.groups || [],
       deletedVoucherMasterIds: payload.deletedVoucherMasterIds,
+      deleteVouchersByMasterIdOnly: !this.client.isMockMode(),
     };
     const jsonStr = JSON.stringify(rawPayloadObj);
     const headers: Record<string, string> = {

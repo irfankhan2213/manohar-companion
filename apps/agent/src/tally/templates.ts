@@ -386,7 +386,7 @@ export function buildAllVouchersQuery(
         <TDLMESSAGE>
           <COLLECTION NAME="AllVouchersCollection" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, LEDGERENTRIES.LIST</FETCH>${filterTag}
+            <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, LedgerEntries.LedgerName, LedgerEntries.Amount, LedgerEntries.IsDeemedPositive, LedgerEntries.BillAllocations.Name, LedgerEntries.BillAllocations.BillType, LedgerEntries.BillAllocations.Amount, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive, AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType, AllLedgerEntries.BillAllocations.Amount</FETCH>${filterTag}
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="VoucherAlterFilter">$$Number:$AlterId &gt; ${minAlterId}</SYSTEM>${typeFilter}
         </TDLMESSAGE>

@@ -749,8 +749,9 @@ export const CollectionsScreen: React.FC = () => {
             ) : (
               historyBills.map((bill) => {
                 const p = partyMap.get(bill.partyId);
-                const isPartySettled = (p?.closingBalance ?? 0) <= 0 && Boolean(p?.notes?.includes('Imported from Tally'));
-                const effPending = isPartySettled ? 0 : bill.pending;
+                const isPayable = p?.partyType === 'creditor';
+                const effPending = isPayable ? -bill.pending : bill.pending;
+                const original = bill.invoiceAmount ?? (bill.amountKnown === false ? undefined : Math.abs(bill.amount));
                 const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, effectiveToday) : 0;
 
                 return (
@@ -762,28 +763,28 @@ export const CollectionsScreen: React.FC = () => {
                         <span className="font-semibold text-label">{bill.billNo}</span>
                         {bill.source === 'estimated' && (
                           <Badge variant="muted" size="sm" className="text-[10px] uppercase font-bold tracking-wider">
-                            Estimated
+                            {bill.pendingKnown === false ? 'Invoice' : 'Estimated'}
                           </Badge>
                         )}
                       </div>
                     }
-                    subtitle={`${bill.partyName || p?.name || 'Unknown'} · Inv: ${bill.date} · Due: ${bill.dueDate}`}
+                    subtitle={`${bill.partyName || p?.name || 'Unknown'} · Invoice ${bill.date || 'Unavailable'} · Due ${bill.dueDate || 'Unavailable'}`}
                     trailing={
                       <div className="flex flex-col items-end">
                         <span className="text-[11px] font-medium text-label-2">
-                          {bill.amount > 0 && effPending !== bill.amount ? `Bill: ${formatINR(bill.amount)}` : 'Pending'}
+                          {original === undefined ? 'Original unavailable' : `Original ${formatINR(original)}`}
                         </span>
                         <span className="tabular-nums font-semibold text-label">
-                          {effPending < 0
+                          {bill.pendingKnown === false ? 'Unavailable' : effPending < 0
                             ? `${formatINR(Math.abs(effPending))} Cr`
                             : effPending === 0
-                              ? <span className="text-label-3">₹0 (Paid)</span>
+                              ? <span className="text-label-3">₹0 (Settled)</span>
                               : formatINR(effPending)}
                         </span>
                       </div>
                     }
                     trailingSubtitle={
-                      effPending > 0 ? (
+                      bill.pendingKnown === false ? null : effPending > 0 ? (
                         daysLate > 0 ? (
                           <StatusText
                             text={`${daysLate} days late`}
@@ -791,7 +792,7 @@ export const CollectionsScreen: React.FC = () => {
                             dot={false}
                           />
                         ) : (
-                          <span className="text-ok font-medium">Within terms</span>
+                          <span className="text-ok font-medium">{bill.dueDate ? 'Within terms' : 'Due date unavailable'}</span>
                         )
                       ) : effPending < 0 ? (
                         <span className="text-ok font-medium">Credit / Advance</span>

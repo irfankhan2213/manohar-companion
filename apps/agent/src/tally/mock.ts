@@ -146,6 +146,7 @@ export function getMockBillsXml(): string {
           <BILLREF>GST/004/26-27</BILLREF>
           <BILLDATE>20260910</BILLDATE>
           <BILLDUE>20261010</BILLDUE>
+          <OPENINGBALANCE>105840.00 Dr</OPENINGBALANCE>
           <CLOSINGBALANCE>105840.00 Dr</CLOSINGBALANCE>
           <ISDEBIT>Yes</ISDEBIT>
         </BILLS>

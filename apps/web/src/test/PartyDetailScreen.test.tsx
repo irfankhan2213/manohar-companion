@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { PartyDetailScreen } from '../features/collections/PartyDetailScreen.js';
@@ -16,6 +16,7 @@ describe('PartyDetailScreen Component', () => {
       defaultOptions: {
         queries: {
           retry: false,
+          staleTime: Infinity,
         },
       },
     });
@@ -52,6 +53,23 @@ describe('PartyDetailScreen Component', () => {
     const waLinks = screen.getAllByRole('link', { name: /WhatsApp/i });
     expect(waLinks.length).toBeGreaterThanOrEqual(1);
     expect(waLinks[0]?.getAttribute('href')).toMatch(/^https:\/\/wa\.me\//);
+  });
+
+  it('shows the latest same-day ledger row first while retaining chronological running balances', async () => {
+    queryClient.setQueryData(['party-ledger', 'p-sample'], [
+      { date: '2026-05-01', particulars: 'Opening Balance', voucherType: 'Opening Balance', voucherNo: '—', debit: 100000, credit: 0 },
+      { date: '2026-10-02', particulars: 'Sale A', voucherType: 'Sales', voucherNo: 'TEST-SALE', debit: 25000, credit: 0 },
+      { date: '2026-10-02', particulars: 'Receipt A', voucherType: 'Receipt', voucherNo: 'TEST-RECEIPT', debit: 0, credit: 10000 },
+    ]);
+    renderComponent('p-sample');
+    await screen.findByText('Sample Garments Pvt Ltd');
+    fireEvent.click(screen.getByRole('tab', { name: 'Statement' }));
+    const rows = within(screen.getByRole('table')).getAllByRole('row');
+    expect(rows[1]).toHaveTextContent('TEST-RECEIPT');
+    expect(rows[1]).toHaveTextContent('1,150');
+    expect(rows[2]).toHaveTextContent('TEST-SALE');
+    expect(rows[2]).toHaveTextContent('1,250');
+    expect(rows[3]).toHaveTextContent('Opening Balance');
   });
 
   it('displays separate Tally Master Numbers and Local Contact Numbers sections in Details sheet', async () => {

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
+import { initDatabase } from '../src/db/database.js';
 
 describe('Financial Reports & Registers API', () => {
   let app: any;
@@ -8,7 +9,8 @@ describe('Financial Reports & Registers API', () => {
   let companyId: string;
 
   beforeAll(async () => {
-    app = createApp(':memory:');
+    initDatabase(':memory:');
+    app = createApp();
 
     // Login as owner to get valid token
     const loginRes = await request(app)

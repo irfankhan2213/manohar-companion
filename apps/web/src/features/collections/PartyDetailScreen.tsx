@@ -19,7 +19,7 @@ import {
   CheckSquare,
   Square,
 } from 'lucide-react';
-import { can, formatINR, formatRate, getDaysOverdue, getTodayIST, Party } from '@saas/shared';
+import { can, formatINR, formatRate, getDaysOverdue, getTodayIST, Bill, Party } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
 import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
@@ -159,21 +159,20 @@ export const PartyDetailScreen: React.FC = () => {
   const isDemo = party?.id?.startsWith('demo-');
   const isTestOrDemo = (import.meta as any).env?.MODE === 'test' || Boolean(isDemo) || bills.some((b) => b.id === 'b-1' || b.id === 'b-2' || b.id === 'b-6');
   const effectiveToday = isTestOrDemo ? FIXED_TODAY : getTodayIST();
-  const totalOwed =
-    party?.closingBalance !== undefined && party?.closingBalance !== null && !isDemo
-      ? (isCreditor ? Math.abs(party.closingBalance) : party.closingBalance)
-      : (bills.length > 0 ? bills.reduce((sum, b) => sum + b.pending, 0) : 0);
-
-  // Find oldest bill days late (strictly for debtors with positive total balance)
-  let maxDaysLate = 0;
-  if (!isCreditor && totalOwed > 0) {
-    for (const b of bills) {
-      if (b.pending > 0) {
-        const days = getDaysOverdue(b.dueDate, effectiveToday);
-        if (days > maxDaysLate) maxDaysLate = days;
-      }
-    }
-  }
+  const ledgerBalance = !isDemo && party?.closingBalance != null
+    ? party.closingBalance
+    : bills.reduce((sum, b) => sum + (b.pendingKnown === false ? 0 : b.pending), 0);
+  const totalOwed = isCreditor
+    ? (party?.notes?.includes('Imported from Tally') ? -ledgerBalance : Math.abs(ledgerBalance))
+    : ledgerBalance;
+  const balanceFor = (bill: Bill) => isCreditor ? -bill.pending : bill.pending;
+  const daysLateFor = (bill: Bill) =>
+    bill.pendingKnown !== false && balanceFor(bill) > 0 && bill.dueDate
+      ? getDaysOverdue(bill.dueDate, effectiveToday)
+      : 0;
+  const maxDaysLate = bills.reduce((max, bill) => Math.max(max, daysLateFor(bill)), 0);
+  const shownBills = bills.filter(bill => billStatusFilter === 'all' ||
+    (bill.pendingKnown !== false && (billStatusFilter === 'pending' ? balanceFor(bill) > 0 : bill.pending === 0)));
 
   const handleAddLocalPhone = () => {
     const trimmed = newPhoneInput.trim();
@@ -233,7 +232,7 @@ export const PartyDetailScreen: React.FC = () => {
         overdueAmountPaise: totalOwed,
         oldestBillNo: bills[0]?.billNo,
         daysLate: maxDaysLate,
-        dueDate: computedDueDate,
+        dueDate: computedDueDate ?? undefined,
         companyName: activeCompany?.name,
       });
       showToast({
@@ -253,7 +252,7 @@ export const PartyDetailScreen: React.FC = () => {
     );
   }
 
-  // Calculate running ledger balance
+  // Calculate balances in ledger order before reversing the display.
   let runningBal = 0;
   const ledgerWithBalance = ledger.map((line) => {
     runningBal += line.debit - line.credit;
@@ -261,7 +260,7 @@ export const PartyDetailScreen: React.FC = () => {
       ...line,
       balance: runningBal,
     };
-  });
+  }).reverse();
 
   return (
     <LargeTitleScreen
@@ -298,7 +297,7 @@ export const PartyDetailScreen: React.FC = () => {
         <div className="flex flex-col">
           <div className="flex items-center justify-between">
             <span className="text-subhead text-label-2 font-medium">
-              {isCreditor ? 'Payable (You owe)' : 'Currently owes'}
+              {totalOwed < 0 ? 'Ledger advance' : isCreditor ? 'Payable (You owe)' : 'Currently owes'}
             </span>
             <span
               className={`px-2 py-0.5 rounded-full text-caption font-semibold uppercase tracking-wider ${
@@ -311,7 +310,7 @@ export const PartyDetailScreen: React.FC = () => {
             </span>
           </div>
           <div className="text-hero-num text-label font-semibold tracking-tight tabular-nums mt-0.5">
-            {formatINR(totalOwed)}
+            {formatINR(Math.abs(totalOwed))}
           </div>
           {isCreditor ? (
             <div className="text-subhead text-label-2 font-medium mt-1">
@@ -323,7 +322,7 @@ export const PartyDetailScreen: React.FC = () => {
             </div>
           ) : (
             <div className="text-subhead text-label-2 font-medium mt-1">
-              All bills are within credit period.
+              Net balance across all ledger transactions.
             </div>
           )}
         </div>
@@ -463,161 +462,73 @@ export const PartyDetailScreen: React.FC = () => {
                       : 'bg-fill/40 text-label-2 hover:bg-fill/60'
                   }`}
                 >
-                  {filter === 'all' ? 'All' : filter === 'pending' ? 'Pending Dues' : 'Settled (Paid)'}
+                  {filter === 'all' ? 'All' : filter === 'pending' ? 'Pending Dues' : 'Settled'}
                 </button>
               ))}
             </div>
           </div>
 
+          <p className="text-footnote text-label-2 px-1">
+            Outstanding amounts reflect bill references. Receipts, credits and invoices on account also affect the net ledger balance.
+          </p>
           <InsetGroup>
-            {bills.filter((b) => {
-              const isPartySettled = (party?.closingBalance ?? 0) <= 0 && Boolean(party?.notes?.includes('Imported from Tally'));
-              const effPending = isPartySettled ? 0 : b.pending;
-              if (billStatusFilter === 'pending') return effPending !== 0;
-              if (billStatusFilter === 'settled') return effPending === 0;
-              return true;
-            }).length === 0 ? (
-              <div className="p-6 text-center text-label-2 text-subhead">
-                {billStartDate || billEndDate
-                  ? 'No bills match the selected date range.'
-                  : billStatusFilter === 'pending'
-                    ? 'No pending dues for this customer.'
-                    : 'No bills found.'}
-              </div>
-            ) : (
-              bills.filter((b) => {
-                const isPartySettled = (party?.closingBalance ?? 0) <= 0 && Boolean(party?.notes?.includes('Imported from Tally'));
-                const effPending = isPartySettled ? 0 : b.pending;
-                if (billStatusFilter === 'pending') return effPending !== 0;
-                if (billStatusFilter === 'settled') return effPending === 0;
-                return true;
-              }).map((bill) => {
-                const isPartySettled = (party?.closingBalance ?? 0) <= 0 && Boolean(party?.notes?.includes('Imported from Tally'));
-                const effPending = isPartySettled ? 0 : bill.pending;
-                const daysLate = effPending > 0 ? getDaysOverdue(bill.dueDate, effectiveToday) : 0;
-                const isEstimated = bill.source === 'estimated';
-                const items = (bill as any).items || [];
-                const totalQty = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);
-                const billTotal = bill.amount || effPending || 0;
+            {shownBills.length === 0 ? (
+              <div className="p-6 text-center text-label-2 text-subhead">{billStartDate || billEndDate ? 'No bills match the selected date range.' : 'No bills match these filters.'}</div>
+            ) : shownBills.map(bill => {
+              const balance = balanceFor(bill);
+              const known = bill.pendingKnown !== false;
+              const daysLate = daysLateFor(bill);
+              const isEstimated = bill.source === 'estimated';
+              const invoiceAmount = bill.invoiceAmount ?? (bill.amountKnown === false ? undefined : Math.abs(bill.amount));
+              const status = !known ? 'Balance unavailable' : balance < 0 ? 'Credit / advance'
+                : balance === 0 ? 'Settled' : daysLate > 0 ? `${daysLate} days overdue`
+                : bill.dueDate ? 'Open' : 'Due date unavailable';
 
-                return (
-                  <Row
-                    key={bill.id}
-                    onClick={() =>
-                      setSelectedVoucherDetail({
-                        ...bill,
-                        voucherType: (bill as any).voucherType || 'Sales Invoice',
-                        billNo: bill.billNo,
-                        items,
-                      })
-                    }
-                    chevron
-                    title={
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold text-headline text-label">
-                          {bill.billNo}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                            effPending === 0
-                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                              : effPending > 0
-                                ? daysLate > 0
-                                  ? 'bg-red-500/10 text-red-600 dark:text-red-400'
-                                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                                : 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                          }`}
-                        >
-                          {effPending === 0 ? 'Settled (Paid)' : effPending > 0 ? (daysLate > 0 ? `${daysLate}d Overdue` : 'Pending Dues') : 'Advance'}
+              return (
+                <div key={bill.id} className="relative px-4 py-3.5">
+                  <button
+                    type="button"
+                    className="block w-full text-left"
+                    onClick={() => setSelectedVoucherDetail({
+                      ...bill, invoiceAmount, balance, billStatus: status,
+                      voucherType: bill.voucherType || (isCreditor ? 'Purchase Invoice' : 'Sales Invoice'),
+                    })}
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <span className="text-headline font-semibold text-label break-all">{bill.billNo}</span>
+                      <span className={`text-footnote font-semibold ${daysLate > 0 ? 'text-danger' : 'text-label-2'}`}>{status}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-footnote text-label-2">
+                      <span>Invoice date {bill.date || 'Unavailable'}</span>
+                      <span>Due date {bill.dueDate || 'Unavailable'}</span>
+                      {bill.items?.length ? <span className="min-w-0 break-words">{bill.items[0]?.item}{bill.items.length > 1 ? ` +${bill.items.length - 1} more` : ''}</span> : null}
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-3 border-t border-separator/30 pt-2">
+                      <div>
+                        <span className="block text-caption text-label-2">Original invoice</span>
+                        <span className="text-subhead tabular-nums">{invoiceAmount === undefined ? 'Unavailable' : formatINR(invoiceAmount)}</span>
+                      </div>
+                      <div>
+                        <span className="block text-caption text-label-2">{known && balance < 0 ? 'Credit / advance' : daysLate > 0 ? 'Overdue amount' : 'Outstanding'}</span>
+                        <span className={`text-headline font-semibold tabular-nums ${daysLate > 0 ? 'text-danger' : 'text-label'}`}>
+                          {known ? formatINR(Math.abs(balance)) : 'Unavailable'}
                         </span>
                       </div>
-                    }
-                    subtitle={
-                      <div className="flex flex-col gap-1.5 mt-1 w-full">
-                        <div className="inline-flex items-center gap-1.5 flex-wrap text-caption text-label-2">
-                          <span>Inv: {bill.date}</span>
-                          <span className="text-label-3">·</span>
-                          <span className="font-semibold text-label">Due: {bill.dueDate}</span>
-                          <span className="text-caption text-label-3">
-                            ({party.creditDays}d terms)
-                          </span>
-                          {isEstimated && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setEstimatedInfoOpen(true);
-                              }}
-                              className="inline-flex items-center gap-0.5 text-label-3 hover:text-accent ml-0.5"
-                            >
-                              <span>· Estimated</span>
-                              <Info className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Inventory items sent in this bill (Tally parity) */}
-                        {items.length > 0 && (
-                          <div className="flex items-center justify-between gap-2 bg-fill/30 px-2.5 py-1.5 rounded-lg text-footnote border border-separator/20 mt-0.5">
-                            <span className="text-caption font-medium text-label truncate">
-                              {items[0].item}
-                              {items.length > 1 && (
-                                <span className="text-label-3 ml-1">+{items.length - 1} more ({totalQty} pcs)</span>
-                              )}
-                            </span>
-                            <span className="text-accent text-[11px] font-medium lowercase shrink-0">details →</span>
-                          </div>
-                        )}
-
-                        {(bill as any).narration && (
-                          <div className="text-[11px] text-label-3 italic truncate">
-                            Note: {(bill as any).narration}
-                          </div>
-                        )}
-                      </div>
-                    }
-                    trailing={
-                      <span className="tabular-nums font-semibold text-headline">
-                        {formatINR(billTotal)}
-                      </span>
-                    }
-                    trailingSubtitle={
-                      effPending === 0 ? (
-                        <span className="text-ok font-semibold inline-flex items-center gap-0.5">
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Fully Paid</span>
-                        </span>
-                      ) : effPending > 0 ? (
-                        effPending === billTotal ? (
-                          daysLate > 0 ? (
-                            <span className="text-danger font-semibold">
-                              {daysLate} days late
-                            </span>
-                          ) : (
-                            <span className="text-danger font-semibold">
-                              Unpaid (Pending)
-                            </span>
-                          )
-                        ) : (
-                          <span className="text-warn font-semibold">
-                            Due: {formatINR(effPending)}
-                          </span>
-                        )
-                      ) : (
-                        <span className="text-ok font-medium">
-                          {formatINR(Math.abs(effPending))} Advance
-                        </span>
-                      )
-                    }
-                  />
-                );
-              })
-            )}
+                    </div>
+                  </button>
+                  {isEstimated && (
+                    <button type="button" onClick={() => setEstimatedInfoOpen(true)} className="mt-2 inline-flex items-center gap-1 text-caption font-medium text-label-2 hover:text-accent">
+                      <Info className="h-3.5 w-3.5" />
+                      {known ? 'Estimated from linked vouchers' : 'Invoice from Statement'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </InsetGroup>
         </div>
       )}
 
-      {/* Tab: Challans (Delivery Notes & Purchase Challans) */}
       {activeTab === 'challans' && (
         <div className="flex flex-col gap-3">
           {/* Date Range Filter Bar */}
@@ -740,7 +651,7 @@ export const PartyDetailScreen: React.FC = () => {
         <div className="flex flex-col gap-3">
           <div className="flex items-center justify-between px-1 flex-wrap gap-2">
             <span className="text-footnote font-semibold uppercase tracking-wider text-label-2">
-              FY 2026-27 (1-Apr to 31-Mar)
+              Latest first
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -1246,7 +1157,7 @@ export const PartyDetailScreen: React.FC = () => {
       >
         <div className="flex flex-col gap-3 py-2 text-subhead text-label leading-relaxed">
           <p>
-            Tally has no direct bill reference recorded for a past payment voucher, so our sync algorithm matched it to your oldest invoices using standard <strong>FIFO (First-In, First-Out)</strong> accounting rules.
+            A balance derived from linked vouchers is an estimate. When the synced invoices, payments and credits do not establish a bill balance, the outstanding amount is shown as unavailable.
           </p>
           <p className="text-footnote text-label-2">
             Once an accountant links the receipt to a specific invoice in Tally, the bill reference updates automatically on the next sync.
@@ -1355,32 +1266,18 @@ export const PartyDetailScreen: React.FC = () => {
                 </>
               )}
               <div className="flex items-center justify-between text-subhead">
-                <span className="text-label-2 font-medium">Invoice Total</span>
+                <span className="text-label-2 font-medium">{selectedVoucherDetail.billStatus ? 'Original invoice' : 'Voucher amount'}</span>
                 <span className="font-bold text-headline text-label tabular-nums">
-                  {formatINR(selectedVoucherDetail.amount || selectedVoucherDetail.debit || selectedVoucherDetail.credit || 0)}
+                  {selectedVoucherDetail.billStatus && selectedVoucherDetail.invoiceAmount === undefined ? 'Unavailable' : formatINR(selectedVoucherDetail.invoiceAmount ?? (selectedVoucherDetail.amount || selectedVoucherDetail.debit || selectedVoucherDetail.credit || 0))}
                 </span>
               </div>
-              {selectedVoucherDetail.pending !== undefined && (
-                <>
-                  <div className="flex items-center justify-between text-subhead">
-                    <span className="text-label-2 font-medium">Pending Dues</span>
-                    <span className={`font-semibold tabular-nums ${
-                      selectedVoucherDetail.pending > 0 ? 'text-danger' : 'text-ok'
-                    }`}>
-                      {selectedVoucherDetail.pending > 0 ? formatINR(selectedVoucherDetail.pending) : '₹0 (Settled)'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-caption">
-                    <span className="text-label-2">Payment Status</span>
-                    <span className={`font-semibold ${selectedVoucherDetail.pending === 0 ? 'text-ok' : selectedVoucherDetail.pending < (selectedVoucherDetail.amount || 0) ? 'text-warn' : 'text-danger'}`}>
-                      {selectedVoucherDetail.pending === 0
-                        ? '✓ Fully Paid (Settled)'
-                        : selectedVoucherDetail.pending < (selectedVoucherDetail.amount || 0)
-                          ? `Partially Paid (${formatINR((selectedVoucherDetail.amount || 0) - selectedVoucherDetail.pending)} received)`
-                          : 'Unpaid Dues'}
-                    </span>
-                  </div>
-                </>
+              {selectedVoucherDetail.billStatus && (
+                <div className="flex justify-between gap-2 text-subhead">
+                  <span className="text-label-2">{selectedVoucherDetail.balance < 0 ? 'Credit / advance' : 'Outstanding'}</span>
+                  <span className="text-right font-semibold tabular-nums">
+                    {selectedVoucherDetail.pendingKnown === false ? 'Unavailable' : formatINR(Math.abs(selectedVoucherDetail.balance))}
+                  </span>
+                </div>
               )}
               {selectedVoucherDetail.narration && (
                 <div className="pt-2 border-t border-separator/30 text-caption text-label-2 italic">
@@ -1407,11 +1304,11 @@ export const PartyDetailScreen: React.FC = () => {
                 fullWidth
                 onClick={() => {
                   const billNo = selectedVoucherDetail.billNo || selectedVoucherDetail.voucherNo || selectedVoucherDetail.number || '';
-                  const total = formatINR(selectedVoucherDetail.amount || selectedVoucherDetail.debit || 0);
+                  const total = selectedVoucherDetail.billStatus && selectedVoucherDetail.invoiceAmount === undefined ? 'Unavailable' : formatINR(selectedVoucherDetail.invoiceAmount ?? (selectedVoucherDetail.amount || selectedVoucherDetail.debit || 0));
                   const itemsList = (selectedVoucherDetail.items || [])
                     .map((it: any) => `• ${it.item}: ${it.qty} ${it.unit || 'pcs'} × ${formatRate(it.rate)} = ${formatINR(it.amount)}`)
                     .join('\n');
-                  const text = `*Invoice: ${party.name}*\nBill No: ${billNo}\nDate: ${selectedVoucherDetail.date}\nTotal: ${total}\n\n*Items Sent:*\n${itemsList || total}\n\nBalance Due: ${formatINR(selectedVoucherDetail.pending ?? selectedVoucherDetail.amount ?? 0)}`;
+                  const text = `*Invoice: ${party.name}*\nBill No: ${billNo}\nDate: ${selectedVoucherDetail.date}\nTotal: ${total}\n\n*Items Sent:*\n${itemsList || total}\n\nOutstanding: ${selectedVoucherDetail.pendingKnown === false || selectedVoucherDetail.balance === undefined ? 'Unavailable' : formatINR(Math.abs(selectedVoucherDetail.balance))}`;
                   const url = `https://wa.me/${cleanPhoneForWhatsApp(targetPhone)}?text=${encodeURIComponent(text)}`;
                   window.open(url, '_blank');
                 }}
@@ -1459,7 +1356,7 @@ export const PartyDetailScreen: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setSelectedBillsForPdf(bills.filter((b) => (b.pending ?? b.amount) > 0).map((b) => b.billNo))}
+                onClick={() => setSelectedBillsForPdf(bills.filter((b) => b.pendingKnown !== false && balanceFor(b) > 0).map((b) => b.billNo))}
                 className="text-caption font-semibold px-2.5 py-1 rounded bg-fill/40 text-warn hover:bg-fill/70 transition-colors"
               >
                 Only Pending
@@ -1480,8 +1377,7 @@ export const PartyDetailScreen: React.FC = () => {
                 const isSelected = selectedBillsForPdf.includes(b.billNo);
                 const items = (b as any).items || [];
                 const totalQty = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);
-                const isPartySettled = (party?.closingBalance ?? 0) <= 0 && Boolean(party?.notes?.includes('Imported from Tally'));
-                const effPending = isPartySettled ? 0 : (b.pending ?? b.amount);
+                const effPending = balanceFor(b);
 
                 return (
                   <div
@@ -1516,9 +1412,9 @@ export const PartyDetailScreen: React.FC = () => {
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-caption text-label-2">
-                        <span>Inv Date: {b.date} · Due: {b.dueDate}</span>
+                        <span>Inv Date: {b.date} · Due: {b.dueDate || 'Unavailable'}</span>
                         <span className={`font-semibold ${effPending === 0 ? 'text-ok' : 'text-danger'}`}>
-                          {effPending === 0 ? 'Paid' : `Due: ${formatINR(effPending)}`}
+                          {b.pendingKnown === false ? 'Balance unavailable' : effPending === 0 ? 'Settled' : formatINR(effPending)}
                         </span>
                       </div>
                       {items.length > 0 && (

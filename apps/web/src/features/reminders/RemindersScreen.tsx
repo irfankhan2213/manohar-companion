@@ -288,7 +288,7 @@ export const RemindersScreen: React.FC = () => {
       overdueAmountPaise: item.totalOverdue,
       oldestBillNo: item.oldestBill?.billNo,
       daysLate: item.maxDaysLate,
-      dueDate: item.oldestBill?.dueDate,
+      dueDate: item.oldestBill?.dueDate ?? undefined,
       companyName: activeCompany?.name,
     });
     showToast({

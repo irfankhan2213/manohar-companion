@@ -1641,8 +1641,8 @@ describe('Manohar Backend API & Sync Server', () => {
     expect(bill918.taxEntries).toEqual([{ ledger: 'GST', amount: 117000, isDebit: false }]);
   });
 
-  it('preserves Tally per-bill pending balances and merges newer unbilled Sales invoices into /api/bills', async () => {
-    // Reproduces Mamta Silae Machine: open older bill #867 (₹69,000) + newer On-Account Sales #1004 (₹1,42,000) = ₹2,11,500 owed
+  it('preserves bill-reference balances across search filters and shows unallocated invoices with an unknown balance', async () => {
+    // A later on-account invoice is visible without allocating the ledger balance to it.
     const syncRes = await request(app)
       .post('/api/sync/push')
       .set('Authorization', `Bearer ${authToken}`)
@@ -1678,11 +1678,21 @@ describe('Manohar Backend API & Sync Server', () => {
             date: '2026-06-20',
             dueDate: '2026-06-20',
             amount: 16250000,
-            pending: 0,
+            pending: 14250000,
             source: 'tally_bill',
           },
         ],
         vouchers: [
+          {
+            id: 'vch-mamta-867',
+            masterId: '867',
+            voucherType: 'Sales',
+            voucherNumber: '867',
+            date: '2026-10-31',
+            partyName: 'Mamta Bill Parity Test',
+            amount: 6950000,
+            ledgerEntries: [{ ledger: 'Mamta Bill Parity Test', amount: 6950000, isDebit: true }],
+          },
           {
             id: 'vch-mamta-1004',
             masterId: 'M-1004',
@@ -1704,9 +1714,39 @@ describe('Manohar Backend API & Sync Server', () => {
     const b1004 = billsRes.body.find((b: any) => b.billNo === '1004');
     const b867 = billsRes.body.find((b: any) => b.billNo === '867');
     const b293 = billsRes.body.find((b: any) => b.billNo === '293');
-    expect(b1004).toBeDefined();
-    expect(b1004.pending).toBe(14200000);
-    expect(b867.pending).toBe(6900000);
-    expect(b293.pending).toBe(0);
+    expect(billsRes.body.map((b: any) => b.billNo)).toEqual(['1004', '867', '293']);
+    expect(b1004).toMatchObject({ amount: 14200000, pendingKnown: false, source: 'estimated', dueDate: null });
+    expect(b867).toMatchObject({ invoiceAmount: 6950000, pending: 6900000, pendingKnown: true });
+    expect(b293.pending).toBe(14250000);
+    const filtered = await request(app)
+      .get('/api/bills?companyId=c1&partyId=p-c1-mamta-bill-parity&startDate=2026-11-01')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(filtered.body).toEqual([b1004]);
+  });
+
+  it('keeps overlapping Tally master IDs and imported delivery notes in their own companies', async () => {
+    const db = getDB();
+    const company = db.prepare("SELECT tenantId FROM companies WHERE id = 'c1'").get() as { tenantId: string };
+    db.prepare("INSERT INTO companies (id, tenantId, name) VALUES (?, ?, ?)").run('c-no-overlap', company.tenantId, 'Challan Scope Fixture');
+    for (const [id, name] of [['c1', 'Manohar Traders'], ['c-no-overlap', 'Challan Scope Fixture']]) {
+      const response = await request(app).post('/api/sync/push').set('Authorization', `Bearer ${authToken}`).send({
+        companyId: id,
+        companyName: name,
+        vouchers: [{ id: 'shared-scope-id', masterId: '775577', voucherType: 'Delivery Note',
+          voucherNumber: 'SCOPE-DELIVERY', date: '2026-11-04' }],
+      });
+      expect(response.status).toBe(200);
+    }
+    for (const id of ['c1', 'c-no-overlap']) {
+      const challans = await request(app).get(`/api/challans?companyId=${id}&q=SCOPE-DELIVERY`).set('Authorization', `Bearer ${authToken}`);
+      expect(challans.body).toHaveLength(1);
+      expect(challans.body[0]).toMatchObject({ companyId: id, number: 'SCOPE-DELIVERY', status: 'synced' });
+      const daybook = await request(app).get(`/api/reports/daybook?companyId=${id}&date=2026-11-04&q=SCOPE-DELIVERY`).set('Authorization', `Bearer ${authToken}`);
+      expect(daybook.body.vouchers).toHaveLength(1);
+      expect(daybook.body.vouchers[0]).toMatchObject({ companyId: id, voucherType: 'Delivery Note' });
+      const other = await request(app).get(`/api/reports/daybook?companyId=${id}&date=2026-11-04&q=SCOPE-DELIVERY&voucherType=Payment`)
+        .set('Authorization', `Bearer ${authToken}`);
+      expect(other.body.vouchers).toEqual([]);
+    }
   });
 });

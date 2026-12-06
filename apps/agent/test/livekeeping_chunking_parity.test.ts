@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import zlib from 'node:zlib';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   buildAllVouchersQuery,
   buildVouchersIncrementalQuery,
@@ -65,7 +68,23 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
     expect(result.vouchers.map((v) => v.id)).toEqual(['v1', 'v2']);
   });
 
+  it('queries only manifest type/month pairs and rejects a partial export', async () => {
+    const client = new TallyClient({ mock: false });
+    const calls: string[] = [];
+    client.getAllVouchers = async (_min, _company, from, _to, type) => {
+      calls.push(`${type}:${from}`);
+      if (type === 'Receipt') throw new Error('terminated');
+      return { vouchers: [{ id: 'saved-later', voucherType: 'Sales', voucherNumber: '10', date: '2026-04-01', amount: 100, alterId: 110 }], maxAlterId: 110 };
+    };
+    await expect(client.getAllVouchersChunked(100, 'Fixture', ['Sales', 'Receipt'], [
+      { fromDate: '20260401', toDate: '20260430', voucherTypes: ['Sales'] },
+      { fromDate: '20260501', toDate: '20260531', voucherTypes: ['Receipt'] },
+    ])).rejects.toThrow(/Receipt/);
+    expect(calls).toEqual(['Sales:20260401', 'Receipt:20260501']);
+  });
+
   it('3. SyncEngine.pushToCloud sends gzip-compressed payload with vouchers and groups when payload exceeds 50KB', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'manohar-agent-test-'));
     let capturedHeaders: Record<string, string> = {};
     let capturedBodyBuffer: Buffer | null = null;
 
@@ -84,7 +103,7 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
     }) as any;
 
     try {
-      const store = new StateStore('test-agent-state-temp.json');
+      const store = new StateStore(join(stateDir, 'state.json'));
       const client = new TallyClient({ mock: true });
       const engine = new SyncEngine({
         client,
@@ -144,6 +163,7 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
       expect(parsed.groups[0].name).toBe('Sundry Debtors');
     } finally {
       globalThis.fetch = originalFetch;
+      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
@@ -175,7 +195,7 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
         fetchCalls++;
         throw new TypeError('terminated');
       }) as any;
-      const chunkRes = await client.getAllVouchersChunked(
+      await expect(client.getAllVouchersChunked(
         0,
         '1234 (M T M)',
         ['Journal'],
@@ -183,8 +203,7 @@ describe('Livekeeping Voucher Chunking & Agent Resilience Suite', () => {
           { fromDate: '20260401', toDate: '20260430' },
           { fromDate: '20260501', toDate: '20260531' },
         ]
-      );
-      expect(chunkRes.vouchers).toEqual([]);
+      )).rejects.toThrow(/Voucher export failed for Journal/);
       expect(fetchCalls).toBe(1);
     } finally {
       globalThis.fetch = origFetch;

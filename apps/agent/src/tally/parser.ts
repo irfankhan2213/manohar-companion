@@ -329,43 +329,25 @@ export function parseBillsResponse(xmlString: string, today: string = new Date()
     );
     if (!partyName || !billNo || partyName === '[object Object]' || billNo === '[object Object]') continue;
 
-    const billDate = parseTallyDate(rawBill.BILLDATE || rawBill.DATE);
-    const dueDate = parseTallyDate(rawBill.BILLDUE || rawBill.BILLDATE || rawBill.DATE);
+    const rawBillDate = rawBill.BILLDATE || rawBill.DATE;
+    const billDate = extractXmlText(rawBillDate) ? parseTallyDate(rawBillDate) : '';
+    const dueDateText = extractXmlText(rawBill.BILLDUE);
+    const dueDate = dueDateText ? parseTallyDate(dueDateText) : '';
 
-    // Dr / Cr and ISDEBIT sign handling
-    const isDebitRaw = rawBill.ISDEBIT !== undefined ? rawBill.ISDEBIT : rawBill['@_ISDEBIT'];
-    let isDebit: boolean | undefined = undefined;
-    if (isDebitRaw !== undefined && isDebitRaw !== null) {
-      const s = extractXmlText(isDebitRaw).trim().toLowerCase();
-      if (s === 'yes' || s === 'true' || s === '1') isDebit = true;
-      if (s === 'no' || s === 'false' || s === '0') isDebit = false;
-    }
-
-    const rawClosingText = extractXmlText(rawBill.CLOSINGBALANCE);
-    const rawOpeningText = extractXmlText(rawBill.OPENINGBALANCE);
-
-    // In Tally XML, customer debit balances are exported with '-' (e.g. "-28845.00") or 'Dr'.
-    // In business terms, customer receivables are POSITIVE. Only explicit Cr / credit notes are negative.
-    const isExplicitCr =
-      /(?:cr|credit)\.?$/i.test(rawClosingText) ||
-      isDebit === false;
-    const isExplicitOpeningCr =
-      /(?:cr|credit)\.?$/i.test(rawOpeningText) ||
-      isDebit === false;
-
-    const closingNum = rawClosingText.replace(/[^\d.]/g, '');
-    const openingNum = rawOpeningText.replace(/[^\d.]/g, '');
-    const closingPaise = rupeesToPaise(parseFloat(closingNum) || 0);
-    const openingPaise = rupeesToPaise(parseFloat(openingNum) || 0);
-
-    const closingAmount = isExplicitCr ? -closingPaise : closingPaise;
-    let openingAmount = isExplicitOpeningCr ? -openingPaise : openingPaise;
-    if (openingAmount === 0 && closingAmount !== 0) {
-      openingAmount = closingAmount;
-    }
-
-    const isPending = closingAmount > 0;
-    const daysLate = isPending ? getDaysOverdue(dueDate, today) : 0;
+    const isDebit = extractXmlText(rawBill.ISDEBIT ?? rawBill['@_ISDEBIT']).toLowerCase();
+    const readBalance = (raw: unknown) => {
+      const value = extractXmlText(raw);
+      if (!/\d/.test(value)) return undefined;
+      const paise = Math.abs(parseTallyAmount(value));
+      if (/(?:cr|credit)\.?$/i.test(value)) return -paise;
+      if (/(?:dr|debit)\.?$/i.test(value)) return paise;
+      return /^(no|false|0)$/.test(isDebit) ? -paise : paise;
+    };
+    const closingAmount = readBalance(rawBill.CLOSINGBALANCE);
+    const openingAmount = readBalance(rawBill.OPENINGBALANCE);
+    const daysLate = closingAmount && closingAmount > 0 && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)
+      ? getDaysOverdue(dueDate, today)
+      : 0;
 
     bills.push({
       partyName: partyName.trim(),
@@ -374,7 +356,7 @@ export function parseBillsResponse(xmlString: string, today: string = new Date()
       dueDate,
       openingAmount,
       pendingAmount: closingAmount,
-      isOverdue: isPending && daysLate > 0,
+      isOverdue: daysLate > 0,
       daysOverdue: Math.max(0, daysLate),
     });
   }
@@ -593,11 +575,12 @@ export function parseVoucherManifestResponse(xmlString: string): VoucherManifest
 
     const alterId = parseInt(extractXmlText(v.ALTERID || v['@_ALTERID']) || '0', 10) || 0;
     const voucherTypeName = extractXmlText(v.VOUCHERTYPENAME || v['@_VCHTYPE'] || v.VCHTYPE) || undefined;
-    const date = parseTallyDate(v.DATE || v['@_DATE']);
+    const rawDate = v.DATE || v['@_DATE'];
+    const date = extractXmlText(rawDate) ? parseTallyDate(rawDate) : undefined;
     const guid = extractXmlText(v.GUID || v['@_GUID']) || undefined;
 
     items.push({
-      masterId: masterId || voucherNumber,
+      masterId,
       alterId,
       voucherNumber: voucherNumber || masterId,
       voucherTypeName,
@@ -737,9 +720,9 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
 
     // Parse ledger entries
     const rawLedgerList = toArray(
-      v['LEDGERENTRIES.LIST'] || v.LEDGERENTRIES || v['ALLLEDGERENTRIES.LIST']
+      v['LEDGERENTRIES.LIST'] || v.LEDGERENTRIES || v['ALLLEDGERENTRIES.LIST'] || v.ALLLEDGERENTRIES
     );
-    const ledgerEntries: Array<{ ledger: string; amount: number; isDebit?: boolean }> = [];
+    const ledgerEntries: NonNullable<TallySyncVoucher['ledgerEntries']> = [];
     let voucherAmount = 0;
 
     for (const led of rawLedgerList) {
@@ -747,11 +730,18 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
       const ledgerName = extractXmlText(led.LEDGERNAME);
       if (!ledgerName || ledgerName === '[object Object]') continue;
       const amountPaise = parseTallyAmount(led.AMOUNT);
-      const isDeemedPositive = extractXmlText(led.ISDEEMEDPOSITIVE).toLowerCase() === 'yes';
+      const direction = extractXmlText(led.ISDEEMEDPOSITIVE).toLowerCase();
+      const billAllocations = toArray(led['BILLALLOCATIONS.LIST'] || led.BILLALLOCATIONS)
+        .map(allocation => ({
+          billRef: extractXmlText(allocation?.NAME),
+          billType: extractXmlText(allocation?.BILLTYPE),
+          amount: Math.abs(parseTallyAmount(allocation?.AMOUNT)),
+        })).filter(allocation => allocation.billRef && allocation.billType && allocation.amount);
       ledgerEntries.push({
         ledger: ledgerName,
         amount: Math.abs(amountPaise),
-        isDebit: isDeemedPositive,
+        isDebit: direction ? direction === 'yes' : amountPaise < 0,
+        ...(billAllocations.length ? { billAllocations } : {}),
       });
       if (Math.abs(amountPaise) > voucherAmount) {
         voucherAmount = Math.abs(amountPaise);

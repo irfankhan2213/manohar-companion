@@ -184,7 +184,7 @@ async function main() {
 
         console.log(`\nActive Bills:  ${payload.bills.length}`);
         payload.bills.slice(0, 5).forEach((b) => {
-          console.log(`  • [${b.partyName}] ${b.billNo} - Due: ${b.dueDate} - Pending: ${formatINR(b.pendingAmount)} (${b.daysOverdue}d late)`);
+          console.log(`  • [${b.partyName}] ${b.billNo} - Due: ${b.dueDate} - Pending: ${b.pendingAmount === undefined ? 'Unavailable' : formatINR(b.pendingAmount)} (${b.daysOverdue}d late)`);
         });
         if (payload.bills.length > 5) console.log(`  ... and ${payload.bills.length - 5} more`);
 

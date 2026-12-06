@@ -487,10 +487,10 @@ export class TallyClient {
     minAlterId: number = 0,
     companyName?: string,
     voucherTypes?: string[],
-    dateChunks?: Array<{ fromDate: string; toDate: string }>
+    dateChunks?: Array<{ fromDate: string; toDate: string; voucherTypes?: string[] }>
   ): Promise<{ vouchers: TallySyncVoucher[]; maxAlterId: number }> {
     const typesToFetch = voucherTypes && voucherTypes.length > 0 ? voucherTypes : TallyClient.STANDARD_VOUCHER_TYPES;
-    const windows: Array<{ fromDate?: string; toDate?: string }> =
+    const windows: Array<{ fromDate?: string; toDate?: string; voucherTypes?: string[] }> =
       dateChunks && dateChunks.length > 0 ? dateChunks : [{}];
     const allVouchers: TallySyncVoucher[] = [];
     let maxAlter = minAlterId;
@@ -498,25 +498,17 @@ export class TallyClient {
 
     for (const vType of typesToFetch) {
       for (const win of windows) {
-        try {
-          const res = await this.getAllVouchers(minAlterId, companyName, win.fromDate, win.toDate, vType);
-          if (res.maxAlterId > maxAlter) maxAlter = res.maxAlterId;
-          for (const v of res.vouchers) {
-            const key = v.id || v.masterId || `${v.voucherType}-${v.voucherNumber}-${v.date}`;
-            if (!seenIds.has(key)) {
-              seenIds.add(key);
-              allVouchers.push(v);
-            }
-          }
-        } catch (err: any) {
-          const msg = String(err?.message || err);
-          console.warn(`[TallyClient] Notice fetching vouchers for type ${vType}${win.fromDate ? ` (${win.fromDate}-${win.toDate})` : ''}: ${msg}`);
-          // Stop hammering Tally across remaining date windows on unreachable port or closed socket
-          if (msg.includes('Cannot reach Tally') && msg.includes('fetch failed')) {
-            return { vouchers: allVouchers, maxAlterId: maxAlter };
-          }
-          if (msg.toLowerCase().includes('terminated') || msg.toLowerCase().includes('econnreset')) {
-            break;
+        if (win.voucherTypes && !win.voucherTypes.includes(vType)) continue;
+        const res = await this.getAllVouchers(minAlterId, companyName, win.fromDate, win.toDate, vType)
+          .catch((error: unknown) => {
+            throw new Error(`Voucher export failed for ${vType} (${win.fromDate ?? 'start'}–${win.toDate ?? 'end'})`, { cause: error });
+          });
+        if (res.maxAlterId > maxAlter) maxAlter = res.maxAlterId;
+        for (const v of res.vouchers) {
+          const key = v.id || v.masterId || `${v.voucherType}-${v.voucherNumber}-${v.date}`;
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            allVouchers.push(v);
           }
         }
       }

@@ -27,7 +27,7 @@ export interface TallyBill {
   billDate: string;
   dueDate: string;
   openingAmount?: Paise;
-  pendingAmount: Paise;
+  pendingAmount?: Paise;
   isOverdue: boolean;
   daysOverdue: number;
 }
@@ -88,7 +88,12 @@ export interface TallySyncVoucher {
   masterId?: string;
   isCancelled?: boolean;
   isOptional?: boolean;
-  ledgerEntries?: Array<{ ledger: string; amount: number; isDebit?: boolean }>;
+  ledgerEntries?: Array<{
+    ledger: string;
+    amount: number;
+    isDebit?: boolean;
+    billAllocations?: Array<{ billRef: string; billType: string; amount: number }>;
+  }>;
   inventoryEntries?: Array<{ item: string; qty: number; rate: number; amount: number; godown?: string; unit?: string }>;
 }
 
@@ -119,6 +124,7 @@ export interface CompanySyncConfig {
   lastAlterId?: number;
   lastSyncedAt?: string;
   activeVoucherMasterIds?: string[];
+  voucherCheckpointPeriod?: string;
 }
 
 export interface AgentConfig {
@@ -154,6 +160,7 @@ export interface AgentState {
     stockUpdated: number;
   };
   activeVoucherMasterIds?: string[];
+  voucherCheckpointPeriod?: string;
 }
 
 export interface VoucherImportResult {

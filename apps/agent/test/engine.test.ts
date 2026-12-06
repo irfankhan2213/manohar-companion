@@ -259,7 +259,7 @@ describe('Sync Engine', () => {
     if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
   });
 
-  it('SyncEngine.pushToCloud sends closingBalance and excludes Sundry Creditors from bills', async () => {
+  it('SyncEngine.pushToCloud sends ledger balances and keeps signed supplier bills', async () => {
     const store = new StateStore(testStatePath);
     const client = new TallyClient({ mock: true });
     let pushedBody: any = null;
@@ -321,8 +321,8 @@ describe('Sync Engine', () => {
             billNo: 'SUP/BILL/99',
             billDate: '2026-10-05',
             dueDate: '2026-11-05',
-            openingAmount: 4500000,
-            pendingAmount: 4500000,
+            openingAmount: -4500000,
+            pendingAmount: -4500000,
             isOverdue: false,
             daysOverdue: 0,
           },
@@ -341,10 +341,10 @@ describe('Sync Engine', () => {
       expect(debtorParty).toBeDefined();
       expect(debtorParty.closingBalance).toBe(8500000);
 
-      // Verify bills exclude Sundry Creditor bills
-      expect(pushedBody.bills.length).toBe(1);
-      expect(pushedBody.bills[0].billNo).toBe('INV/2026/01');
-      expect(pushedBody.bills.find((b: any) => b.billNo === 'SUP/BILL/99')).toBeUndefined();
+      expect(debtorParty.openingBalance).toBe(100000);
+      expect(pushedBody.bills).toHaveLength(2);
+      expect(pushedBody.bills.find((b: any) => b.billNo === 'INV/2026/01')).toMatchObject({ pending: 8500000 });
+      expect(pushedBody.bills.find((b: any) => b.billNo === 'SUP/BILL/99')).toMatchObject({ pending: -4500000 });
     } finally {
       globalThis.fetch = originalFetch;
       if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
@@ -434,7 +434,7 @@ describe('Sync Engine', () => {
     }
   });
 
-  it('sends all data for whatever company is open in Tally even when Web App companyName is completely different', async () => {
+  it('uses the Tally company name to resolve a mismatched local company', async () => {
     const store = new StateStore(testStatePath);
     store.update({
       companyId: 'c1',
@@ -485,7 +485,7 @@ describe('Sync Engine', () => {
       expect(payload.stockItems.length).toBe(4);
 
       expect(pushedBody).toBeDefined();
-      expect(pushedBody.companyId).toBe('c1');
+      expect(pushedBody.companyId).toBeUndefined();
       expect(pushedBody.companyName).toBe('Manohar Traders');
       expect(pushedBody.parties.length).toBe(5);
       expect(pushedBody.bills.length).toBe(4);

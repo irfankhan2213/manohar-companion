@@ -35,14 +35,15 @@ export function parseISODate(dateStr: ISODate): Date {
   return new Date(Date.UTC(year || 2026, (month || 1) - 1, day || 1));
 }
 
-export function getDaysOverdue(dueDate: ISODate, today: ISODate = getTodayIST()): number {
+export function getDaysOverdue(dueDate: ISODate | null | undefined, today: ISODate = getTodayIST()): number {
+  if (!dueDate) return 0;
   const due = parseISODate(dueDate);
   const current = parseISODate(today);
   const diffMs = current.getTime() - due.getTime();
   return Math.floor(diffMs / (1000 * 60 * 60 * 24));
 }
 
-export function getAgingBucket(dueDate: ISODate, today: ISODate = getTodayIST()): AgingBucket {
+export function getAgingBucket(dueDate: ISODate | null | undefined, today: ISODate = getTodayIST()): AgingBucket {
   const days = getDaysOverdue(dueDate, today);
   if (days <= 0) return 'not_due';
   if (days <= 30) return 'd1_30';

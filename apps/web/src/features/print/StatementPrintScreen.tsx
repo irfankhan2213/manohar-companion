@@ -90,30 +90,18 @@ export const StatementPrintScreen: React.FC = () => {
     ? bills.filter((b) => selectedBillNos.includes(b.billNo))
     : bills;
 
-  // Filter ledger lines if specific bills are selected
-  const displayLedger = selectedBillNos.length > 0
-    ? ledger.filter((l) => selectedBillNos.includes(l.voucherNo))
-    : ledger;
-
-  // Calculate running balances for ledger lines
   let running = 0;
-  let totalDebit = 0;
-  let totalCredit = 0;
-  let totalGst = 0;
-
-  const ledgerWithBalance = displayLedger.map((line: any) => {
+  const displayLedger = ledger.map(line => {
     running += line.debit - line.credit;
-    totalDebit += line.debit;
-    totalCredit += line.credit;
-    totalGst += line.gstAmount || 0;
-    return {
-      ...line,
-      balance: running,
-    };
-  });
-
+    return { ...line, balance: running };
+  }).filter(line => selectedBillNos.length === 0 || selectedBillNos.includes(line.voucherNo));
+  const ledgerWithBalance = [...displayLedger].reverse();
+  const totalDebit = displayLedger.reduce((sum, line) => sum + line.debit, 0);
+  const totalCredit = displayLedger.reduce((sum, line) => sum + line.credit, 0);
+  const totalGst = displayLedger.reduce((sum, line) => sum + (line.gstAmount || 0), 0);
+  const hasUnknownBalance = selectedBillNos.length > 0 && displayBills.some(b => b.pendingKnown === false);
   const closingBalance = selectedBillNos.length > 0
-    ? displayBills.reduce((acc, b) => acc + (b.pending || 0), 0)
+    ? displayBills.reduce((acc, b) => acc + (b.pendingKnown === false ? 0 : b.pending), 0)
     : running;
 
   const todayStr = getTodayIST();
@@ -372,7 +360,7 @@ export const StatementPrintScreen: React.FC = () => {
                 const items = (b as any).items || [];
                 const taxEntries = (b as any).taxEntries || [];
                 const gstAmount = (b as any).gstAmount || 0;
-                const bTotal = b.amount || b.pending || 0;
+                const bTotal = b.invoiceAmount ?? (b.amountKnown === false ? undefined : Math.abs(b.amount));
                 const itemsSubtotal = items.reduce((sum: number, it: any) => sum + (it.amount || 0), 0);
                 const totalPcs = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);
                 return (
@@ -384,17 +372,17 @@ export const StatementPrintScreen: React.FC = () => {
                           Bill #{b.billNo}
                         </span>
                         <span className="text-xs text-gray-700 font-medium">
-                          Date: <strong className="text-black">{b.date}</strong> · Due: <strong className="text-black">{b.dueDate}</strong>
+                          Date: <strong className="text-black">{b.date}</strong> · Due: <strong className="text-black">{b.dueDate || 'Unavailable'}</strong>
                         </span>
                       </div>
                       <div className="flex items-center gap-3 text-xs">
                         <span>
                           Status: <strong className={b.pending === 0 ? 'text-emerald-800' : 'text-red-700'}>
-                            {b.pending === 0 ? 'Fully Settled (Paid)' : `Unpaid (Pending: ${formatINR(b.pending)})`}
+                            {b.pendingKnown === false ? 'Balance unavailable' : b.pending === 0 ? 'Settled' : `Balance ${formatINR(Math.abs(b.pending))} ${b.pending < 0 ? 'Cr' : 'Dr'}`}
                           </strong>
                         </span>
                         <span className="font-bold text-sm font-mono">
-                          {formatINR(bTotal)}
+                          {bTotal === undefined ? 'Unavailable' : formatINR(bTotal)}
                         </span>
                       </div>
                     </div>
@@ -465,7 +453,7 @@ export const StatementPrintScreen: React.FC = () => {
                                   Bill Total:
                                 </td>
                                 <td className="py-1 px-2 text-right">
-                                  {formatINR(bTotal, { symbol: false })}
+                                  {bTotal === undefined ? '—' : formatINR(bTotal, { symbol: false })}
                                 </td>
                               </tr>
                             </>
@@ -481,7 +469,7 @@ export const StatementPrintScreen: React.FC = () => {
                                 Subtotal:
                               </td>
                               <td className="py-1 px-2 text-right">
-                                {formatINR(bTotal, { symbol: false })}
+                                {bTotal === undefined ? '—' : formatINR(bTotal, { symbol: false })}
                               </td>
                             </tr>
                           )}
@@ -601,7 +589,7 @@ export const StatementPrintScreen: React.FC = () => {
                   {isSpecificBillsMode ? 'Net Selected Invoices Amount in Words:' : 'Closing Balance in Words:'}
                 </span>
                 <span className="font-semibold text-xs italic">
-                  {numberToIndianWords(closingBalance)} ({closingBalance >= 0 ? 'Debit' : 'Credit'})
+                  {hasUnknownBalance ? 'Unavailable' : `${numberToIndianWords(closingBalance)} (${closingBalance >= 0 ? 'Debit' : 'Credit'})`}
                 </span>
               </div>
               <div className="mt-3 text-[11px] text-gray-600">
@@ -634,7 +622,7 @@ export const StatementPrintScreen: React.FC = () => {
               <div className="flex justify-between pt-1.5 font-bold text-sm bg-gray-50 -mx-3 px-3">
                 <span>{isSpecificBillsMode ? 'Pending Balance:' : 'Closing Balance:'}</span>
                 <span className="font-mono text-base">
-                  {formatINR(closingBalance, { drCr: true })}
+                  {hasUnknownBalance ? 'Unavailable' : formatINR(closingBalance, { drCr: true })}
                 </span>
               </div>
             </div>

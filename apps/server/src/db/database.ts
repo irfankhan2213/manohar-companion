@@ -726,6 +726,20 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
     }
   } catch {}
 
+  // Historical rows without a company can be recovered when linked masters agree.
+  db.exec(`
+    UPDATE challans AS c
+    SET companyId = COALESCE(
+      (SELECT p.companyId FROM parties p JOIN companies co ON co.id = p.companyId WHERE p.id = c.partyId),
+      (SELECT g.companyId FROM godowns g JOIN companies co ON co.id = g.companyId WHERE g.id = c.godownId)
+    )
+    WHERE NULLIF(c.companyId, '') IS NULL AND NOT EXISTS (
+      SELECT 1 FROM parties p JOIN godowns g ON g.id = c.godownId
+      WHERE p.id = c.partyId AND NULLIF(p.companyId, '') <> NULLIF(g.companyId, '')
+    )
+  `);
+  db.exec("UPDATE challans SET status = 'synced' WHERE status = 'delivered' AND createdBy = 'tally_sync'");
+
   try {
     // Backfill any Delivery Notes / Receipt Notes from tally_vouchers into challans using stable masterId keys
     const tallyChallanVouchers = db.prepare(`
@@ -737,13 +751,14 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
     if (tallyChallanVouchers.length > 0) {
       const insertChallanStmt = db.prepare(`
         INSERT OR IGNORE INTO challans (id, companyId, type, number, date, partyId, godownId, lines, roundOff, narration, status, createdBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'delivered', 'tally_sync')
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'synced', 'tally_sync')
       `);
 
       for (const v of tallyChallanVouchers) {
         const isDelivery = v.voucherType === 'Delivery Note';
         const chType = isDelivery ? 'delivery' : 'purchase';
-        const matchChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+        const ref = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+        const matchChallanId = ref && db.prepare('SELECT id FROM challans WHERE id = ? AND companyId = ?').get(ref, v.companyId) ? ref : undefined;
         const numSlug = String(v.voucherNumber || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'vch';
         const rawUniqueKey = String(v.masterId || v.id || '').trim();
         const uniqueSlug = rawUniqueKey.replace(/[^a-zA-Z0-9_-]/g, '');

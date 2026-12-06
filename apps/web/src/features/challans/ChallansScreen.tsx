@@ -28,8 +28,13 @@ import { Badge } from '../../components/ui/badge.js';
 type ChallanFilter = 'all' | 'sales' | 'purchase' | 'delivery';
 
 export const ChallansScreen: React.FC = () => {
+  const { currentCompanyId, currentTenant } = useAppStore();
+  return <CompanyChallans key={JSON.stringify([currentTenant?.id, currentCompanyId])} companyId={currentCompanyId} />;
+};
+
+const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCompanyId }) => {
   const navigate = useNavigate();
-  const { currentCompanyId, currentUser } = useAppStore();
+  const { currentUser } = useAppStore();
   const [filter, setFilter] = useState<ChallanFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
@@ -45,7 +50,7 @@ export const ChallansScreen: React.FC = () => {
     queryFn: () => api.stock.items.list(currentCompanyId),
   });
 
-  const { data: challans = [], isLoading } = useQuery({
+  const { data: fetchedChallans = [], isLoading, isError } = useQuery({
     queryKey: [
       'challans',
       currentCompanyId,
@@ -69,6 +74,12 @@ export const ChallansScreen: React.FC = () => {
         }
       ),
   });
+
+  const challans = currentCompanyId === 'all'
+    ? fetchedChallans
+    : fetchedChallans.filter(challan => challan.companyId === currentCompanyId);
+  const { data: companies = [] } = useQuery({ queryKey: ['companies'], queryFn: () => api.companies.list() });
+  const companyNames = new Map(companies.map(company => [company.id, company.name]));
 
   const { data: parties = [] } = useQuery({
     queryKey: ['parties', currentCompanyId],
@@ -299,6 +310,8 @@ export const ChallansScreen: React.FC = () => {
           <div className="p-8 text-center text-label-2 text-subhead animate-pulse">
             Loading challans...
           </div>
+        ) : isError ? (
+          <div className="p-8 text-center text-danger text-subhead">Could not load challans. Try again.</div>
         ) : challans.length === 0 ? (
           <div className="p-10 text-center flex flex-col items-center justify-center gap-2.5">
             <FileSpreadsheet className="w-8 h-8 text-label-3 opacity-50" />
@@ -360,6 +373,9 @@ export const ChallansScreen: React.FC = () => {
                   <div className="flex flex-col gap-0.5 text-footnote text-label-2 min-w-0">
                     <div className="font-medium text-label truncate max-w-[200px] sm:max-w-md">
                       {party?.name ?? 'Unknown Party'}
+                      {currentCompanyId === 'all' && companyNames.get(challan.companyId) && (
+                        <div className="text-caption font-normal text-label-2 truncate">{companyNames.get(challan.companyId)}</div>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5 text-footnote text-label-2 truncate">
                       <span className="text-label-3 shrink-0 tabular-nums">{challan.date}</span>

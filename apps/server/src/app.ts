@@ -452,6 +452,26 @@ export function createApp(dbPath?: string): express.Express {
     return Boolean(user && user.tenantId && (user.role !== 'dev' || user.scopedByDevHeader));
   }
 
+  function companyScope(user: any, column: string, requested?: string) {
+    const params: string[] = [];
+    let where = '';
+    const explicit = requested && requested !== 'all' ? requested : undefined;
+    if (explicit && !canAccessCompany(user, explicit)) return { denied: true, where: ' AND 1=0', params };
+    if (explicit) {
+      where += ` AND ${column} = ?`;
+      params.push(explicit);
+    }
+    if (isTenantScoped(user)) {
+      where += ` AND ${column} IN (SELECT id FROM companies WHERE tenantId = ?)`;
+      params.push(user.tenantId);
+      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
+        where += ` AND ${column} IN (${user.companyIds.map(() => '?').join(',')})`;
+        params.push(...user.companyIds);
+      }
+    }
+    return { denied: false, where, params };
+  }
+
   // 1. Health check (Public)
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', time: new Date().toISOString() });
@@ -1223,206 +1243,104 @@ export function createApp(dbPath?: string): express.Express {
     if (!hasPermission(user, 'ledgers.view')) {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
-    let query = `
-      SELECT b.*, p.name as partyName, p.closingBalance as partyClosingBalance, p.notes as partyNotes 
-      FROM bills b 
-      LEFT JOIN parties p ON b.partyId = p.id 
-      WHERE 1=1
-    `;
-    const params: any[] = [];
-    if (req.query.companyId && req.query.companyId !== 'all') {
-      query += ' AND b.companyId = ?';
-      params.push(req.query.companyId);
-    } else if (isTenantScoped(user)) {
-      query += ' AND b.companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      params.push(user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
-        const placeholders = user.companyIds.map(() => '?').join(',');
-        query += ` AND b.companyId IN (${placeholders})`;
-        params.push(...user.companyIds);
-      }
-    }
-    if (req.query.partyId) {
-      query += ' AND b.partyId = ?';
-      params.push(req.query.partyId);
-    }
-    if (req.query.partyName) {
-      const pName = String(req.query.partyName).toLowerCase().trim();
-      query += ' AND LOWER(p.name) LIKE ?';
-      params.push(`%${pName}%`);
-    }
-    if (req.query.startDate) {
-      query += ' AND b.date >= ?';
-      params.push(req.query.startDate);
-    }
-    if (req.query.endDate) {
-      query += ' AND b.date <= ?';
-      params.push(req.query.endDate);
-    }
-    if (req.query.q) {
-      const q = String(req.query.q).toLowerCase().trim();
-      query += ' AND (LOWER(b.billNo) LIKE ? OR LOWER(p.name) LIKE ?)';
-      params.push(`%${q}%`, `%${q}%`);
-    }
-    query += ' ORDER BY b.date DESC';
-    const rawRows = db.prepare(query).all(...params) as any[];
-    const rows = rawRows.map(b => {
-      if (b.partyNotes?.includes('Imported from Tally') && (b.partyClosingBalance ?? 0) <= 0) {
-        return { ...b, pending: 0 };
-      }
-      return b;
-    });
+    const companyId = typeof req.query.companyId === 'string' ? req.query.companyId : undefined;
+    const partyId = typeof req.query.partyId === 'string' ? req.query.partyId : undefined;
+    const scope = companyScope(user, 'b.companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const normalize = (value: unknown) => String(value ?? '').trim().toLowerCase();
+    const q = normalize(req.query.q);
+    const partyName = normalize(req.query.partyName);
+    const from = typeof req.query.startDate === 'string' ? req.query.startDate : '';
+    const to = typeof req.query.endDate === 'string' ? req.query.endDate : '';
+    const inRange = (date: string) => (!from || date >= from) && (!to || date <= to);
+    const matchSearch = (bill: { billNo: string; partyName?: string }) =>
+      (!partyName || normalize(bill.partyName).includes(partyName)) &&
+      (!q || normalize(bill.billNo).includes(q) || normalize(bill.partyName).includes(q));
+    const rows = db.prepare(`
+      SELECT b.*, p.name AS partyName, p.partyType
+      FROM bills b LEFT JOIN parties p ON p.id = b.partyId AND p.companyId = b.companyId
+      WHERE 1=1 ${scope.where} ${partyId ? 'AND b.partyId = ?' : ''}
+    `).all(...scope.params, ...(partyId ? [partyId] : [])) as any[];
 
-    // Reconcile pending dues against party closingBalance only when needed:
-    // - If Tally bill pending sums match closingBalance (or sumPending <= closing), preserve Tally's per-bill pending values.
-    // - If sumPending > closing (unadjusted advance/credit note), reduce oldest bills first (FIFO) to match /api/home/summary.
-    // - Only if sumPending === 0 && closing > 0 (non bill-by-bill party), allocate newest bills first.
-    const partyMap = new Map<string, any[]>();
-    for (const b of rows) {
-      if (!partyMap.has(b.partyId)) partyMap.set(b.partyId, []);
-      partyMap.get(b.partyId)!.push(b);
-    }
-
-    for (const [, pBills] of partyMap.entries()) {
-      const closing = pBills[0]?.partyClosingBalance ?? 0;
-      if (closing > 0) {
-        const sumPending = pBills.reduce((acc, b) => acc + (b.pending > 0 ? b.pending : 0), 0);
-        if (sumPending === 0) {
-          let rem = closing;
-          for (const b of pBills) {
-            if (rem > 0) {
-              const alloc = Math.min(b.amount > 0 ? b.amount : rem, rem);
-              b.pending = alloc;
-              rem -= alloc;
-            } else {
-              b.pending = 0;
-            }
-          }
-        } else if (sumPending > closing) {
-          let reductionPool = sumPending - closing;
-          const oldestFirst = [...pBills].sort((a, b) => String(a.date).localeCompare(String(b.date)));
-          for (const b of oldestFirst) {
-            if (b.pending <= 0) continue;
-            if (reductionPool >= b.pending) {
-              reductionPool -= b.pending;
-              b.pending = 0;
-            } else if (reductionPool > 0) {
-              b.pending -= reductionPool;
-              reductionPool = 0;
-            }
-          }
-        }
+    const party = partyId && db.prepare('SELECT id, name, companyId, partyType FROM parties WHERE id = ?').get(partyId) as any;
+    if (party?.companyId) {
+      const voucherScope = companyScope(user, 'v.companyId', companyId);
+      const vouchers = db.prepare(`
+        SELECT v.* FROM tally_vouchers v
+        WHERE v.companyId = ? ${voucherScope.where}
+          AND (v.partyId = ? OR ((v.partyId IS NULL OR v.partyId = '') AND LOWER(TRIM(v.partyName)) = LOWER(TRIM(?))))
+          AND NOT v.isCancelled AND NOT v.isOptional
+      `).all(party.companyId, ...voucherScope.params, party.id, party.name) as any[];
+      const invoices = vouchers.filter(v => /^(sales|purchase)$/i.test(v.voucherType));
+      const allocations = (voucher: any) => (JSON.parse(voucher.ledgerEntries || '[]') as any[])
+        .filter(entry => normalize(entry.ledger) === normalize(party.name))
+        .flatMap(entry => (entry.billAllocations || []).map((allocation: any) => ({ ...allocation, isDebit: entry.isDebit })));
+      const newRefs = new Map(invoices.map(invoice => [
+        invoice.id,
+        allocations(invoice).filter(ref => normalize(ref.billType) === 'new ref'),
+      ]));
+      const matchedInvoiceIds = new Set<string>();
+      const addVoucherDetails = (bill: any, invoice: any) => {
+        bill.items = JSON.parse(invoice.inventoryEntries || '[]');
+        bill.voucherType = invoice.voucherType;
+        bill.narration = invoice.narration;
+        const tax = extractVoucherTaxDetails(invoice, bill.partyName);
+        if (tax.gstAmount > 0) Object.assign(bill, tax);
+      };
+      for (const bill of rows) {
+        const candidates = invoices.filter(invoice => invoice.date === bill.date &&
+          (party.partyType === 'creditor' ? /^purchase$/i : /^sales$/i).test(invoice.voucherType));
+        const ref = normalize(bill.billNo);
+        const referenceMatches = candidates.filter(invoice => newRefs.get(invoice.id)?.some(allocation => normalize(allocation.billRef) === ref));
+        const matches = referenceMatches.length ? referenceMatches : candidates.filter(invoice => normalize(invoice.voucherNumber) === ref);
+        if (matches.length !== 1) continue;
+        const invoice = matches[0];
+        matchedInvoiceIds.add(invoice.id);
+        const effect = extractPartyLedgerEffect(invoice, party.name);
+        const invoiceAmount = effect ? effect.debit || effect.credit : Math.abs(invoice.amount);
+        if (invoiceAmount > 0) bill.invoiceAmount = invoiceAmount;
+        addVoucherDetails(bill, invoice);
       }
-    }
 
-    // Attach inventory items and narration from tally_vouchers matching billNo
-    const billNumbers = [...new Set(rows.map(b => b.billNo).filter(Boolean))];
-    if (billNumbers.length > 0) {
-      const placeholders = billNumbers.map(() => '?').join(',');
-      const vList = db.prepare(
-        `SELECT voucherNumber, companyId, partyId, partyName, narration, voucherType, inventoryEntries, ledgerEntries 
-         FROM tally_vouchers 
-         WHERE voucherNumber IN (${placeholders}) AND isCancelled = 0
-         ORDER BY CASE WHEN voucherType = 'Sales' THEN 0 ELSE 1 END`
-      ).all(...billNumbers) as any[];
-      const vMap = new Map<string, any>();
-      for (const v of vList) {
-        const key = `${v.companyId}_${v.voucherNumber}`;
-        if (!vMap.has(key)) vMap.set(key, v);
-        if (!vMap.has(v.voucherNumber)) vMap.set(v.voucherNumber, v);
-      }
-      for (const b of rows) {
-        const matched = b.companyId ? vMap.get(`${b.companyId}_${b.billNo}`) : vMap.get(b.billNo);
-        if (matched) {
-          try {
-            b.items = typeof matched.inventoryEntries === 'string' ? JSON.parse(matched.inventoryEntries || '[]') : (matched.inventoryEntries || []);
-          } catch {
-            b.items = [];
-          }
-          const taxInfo = extractVoucherTaxDetails(matched, b.partyName || matched.partyName);
-          if (taxInfo.gstAmount > 0) {
-            b.gstAmount = taxInfo.gstAmount;
-            b.taxEntries = taxInfo.taxEntries;
-          }
-          if (matched.narration) b.narration = matched.narration;
-          if (matched.voucherType) b.voucherType = matched.voucherType;
-        } else {
-          b.items = [];
-        }
+      // An invoice without an open-bill record can only show a derived balance if the
+      // vouchers name a unique reference and include a payment or credit against it.
+      const applications = vouchers.flatMap(voucher => allocations(voucher)
+        .filter(ref => /^ag(?:ain)?st\s+ref$/i.test(String(ref.billType || '').trim()))
+        .map(ref => ({ ...ref, date: voucher.date })));
+      const allRefs = [...newRefs.values()].flat();
+      for (const invoice of invoices) {
+        if (matchedInvoiceIds.has(invoice.id)) continue;
+        const effect = extractPartyLedgerEffect(invoice, party.name);
+        const amount = effect ? effect.debit || effect.credit : Math.abs(invoice.amount);
+        const refs = newRefs.get(invoice.id) || [];
+        const ref = refs.length === 1 ? refs[0] : undefined;
+        const name = normalize(ref?.billRef);
+        const applied = name && allRefs.filter(entry => normalize(entry.billRef) === name).length === 1
+          ? applications.filter(entry => entry.date >= invoice.date && normalize(entry.billRef) === name && typeof entry.isDebit === 'boolean')
+          : [];
+        const pendingKnown = Boolean(ref && Math.abs(ref.amount) === amount && applied.length);
+        const isPurchase = /^purchase$/i.test(invoice.voucherType);
+        const pending = pendingKnown
+          ? Math.max(0, amount + applied.reduce((sum, entry) => sum + (entry.isDebit === !isPurchase ? 1 : -1) * Math.abs(entry.amount), 0))
+          : 0;
+        const bill = {
+          id: `b-syn-${invoice.id}`, companyId: invoice.companyId, partyId: party.id,
+          partyName: party.name, partyType: party.partyType, billNo: invoice.voucherNumber,
+          date: invoice.date, dueDate: null, amount, pending: isPurchase ? -pending : pending,
+          pendingKnown, source: 'estimated',
+        };
+        addVoucherDetails(bill, invoice);
+        rows.push(bill);
       }
     }
 
-    // Merge missing Sales invoices from tally_vouchers when viewing a specific party:
-    // Covers parties with 0 bills as well as recent On-Account Sales invoices created after the latest synced bill ref.
-    if (req.query.partyId) {
-      const partyObj = db.prepare('SELECT id, name, companyId, closingBalance, creditDays FROM parties WHERE id = ?').get(req.query.partyId) as any;
-      if (partyObj) {
-        const existingBillNos = new Set(rows.map((r) => String(r.billNo || '').trim().toLowerCase()).filter(Boolean));
-        const latestSyncedBillDate = rows.reduce((max, r) => (r.date && r.date > max ? r.date : max), '');
-        const vBills = partyObj.companyId
-          ? (db.prepare(
-              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, ledgerEntries, voucherType 
-               FROM tally_vouchers 
-               WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
-               ORDER BY date DESC`
-            ).all(partyObj.companyId, partyObj.id, partyObj.name) as any[])
-          : (db.prepare(
-              `SELECT id, companyId, partyId, partyName, voucherNumber as billNo, date, amount, narration, inventoryEntries, ledgerEntries, voucherType 
-               FROM tally_vouchers 
-               WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND voucherType = 'Sales' AND isCancelled = 0 AND isOptional = 0
-               ORDER BY date DESC`
-            ).all(partyObj.id, partyObj.name) as any[]);
-
-        const qFilter = req.query.q ? String(req.query.q).toLowerCase().trim() : '';
-        const startFilter = req.query.startDate ? String(req.query.startDate) : '';
-        const endFilter = req.query.endDate ? String(req.query.endDate) : '';
-
-        const unbilledSales = vBills.filter((vb) => {
-          const bNo = String(vb.billNo || '').trim().toLowerCase();
-          if (!bNo || existingBillNos.has(bNo)) return false;
-          if (rows.length > 0 && latestSyncedBillDate && vb.date < latestSyncedBillDate) return false;
-          if (startFilter && vb.date < startFilter) return false;
-          if (endFilter && vb.date > endFilter) return false;
-          if (qFilter && !bNo.includes(qFilter) && !String(vb.partyName || partyObj.name || '').toLowerCase().includes(qFilter)) return false;
-          return true;
-        });
-
-        if (unbilledSales.length > 0) {
-          const closing = partyObj.closingBalance ?? 0;
-          const existingPendingSum = rows.reduce((acc, r) => acc + (r.pending > 0 ? r.pending : 0), 0);
-          let rem = rows.length === 0 ? Math.max(0, closing) : Math.max(0, closing - existingPendingSum);
-          for (const vb of unbilledSales) {
-            const alloc = rem > 0 ? Math.min(vb.amount, rem) : 0;
-            rem = Math.max(0, rem - alloc);
-            let items: any[] = [];
-            try {
-              items = typeof vb.inventoryEntries === 'string' ? JSON.parse(vb.inventoryEntries || '[]') : (vb.inventoryEntries || []);
-            } catch {}
-            const taxInfo = extractVoucherTaxDetails(vb, partyObj.name);
-            rows.push({
-              id: `b-syn-${vb.id}`,
-              companyId: vb.companyId,
-              partyId: vb.partyId || partyObj.id,
-              partyName: vb.partyName || partyObj.name,
-              billNo: vb.billNo,
-              date: vb.date,
-              dueDate: vb.date,
-              dueDays: partyObj.creditDays || 30,
-              amount: vb.amount,
-              pending: alloc,
-              source: 'tally_bill',
-              items,
-              ...(taxInfo.gstAmount > 0 ? { gstAmount: taxInfo.gstAmount, taxEntries: taxInfo.taxEntries } : {}),
-              narration: vb.narration,
-              voucherType: vb.voucherType,
-            });
-          }
-          rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
-        }
-      }
-    }
-
-    res.json(rows);
+    res.json(rows.filter(bill => inRange(bill.date) && matchSearch(bill)).map(bill => ({
+      ...bill,
+      amountKnown: bill.amount != null,
+      pendingKnown: bill.pendingKnown ?? bill.pending != null,
+      amount: bill.amount ?? 0,
+      pending: bill.pending ?? 0,
+    })).sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.id).localeCompare(String(a.id), undefined, { numeric: true })));
   });
 
   // 2d. Ledger lines (falls back to synthesized bill entries when raw ledger_lines are not yet populated)
@@ -1447,13 +1365,13 @@ export function createApp(dbPath?: string): express.Express {
           `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
            FROM tally_vouchers 
            WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
-           ORDER BY date ASC, createdAt ASC`
+           ORDER BY date ASC, CAST(masterId AS INTEGER) ASC, id ASC`
         ).all(party.companyId, req.params.partyId, party.name)
       : db.prepare(
           `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
            FROM tally_vouchers 
            WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
-           ORDER BY date ASC, createdAt ASC`
+           ORDER BY date ASC, CAST(masterId AS INTEGER) ASC, id ASC`
         ).all(req.params.partyId, party.name)) as any[];
 
     let rows: any[] = [];
@@ -1483,7 +1401,7 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (rows.length === 0) {
-      rows = db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC').all(req.params.partyId) as any[];
+      rows = db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId) as any[];
       if (rows.length > 0) {
         // Enrich ledger lines with items from tally_vouchers if matching voucherNo within same company
         const vNos = [...new Set(rows.map(r => r.voucherNo).filter(Boolean))];
@@ -1520,7 +1438,7 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (rows.length === 0) {
-      const partyBills = db.prepare('SELECT * FROM bills WHERE partyId = ? ORDER BY date ASC').all(req.params.partyId) as any[];
+      const partyBills = db.prepare('SELECT * FROM bills WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId) as any[];
       rows = [];
       if (partyBills.length > 0) {
         for (const b of partyBills) {
@@ -1542,11 +1460,11 @@ export function createApp(dbPath?: string): express.Express {
               debit: b.amount,
               credit: 0,
             });
-            if (b.amount > b.pending) {
+            if (b.pending != null && b.amount > b.pending) {
               rows.push({
                 date: b.date,
-                particulars: 'Receipt Settlement',
-                voucherType: 'Receipt',
+                particulars: 'Bill adjustment (estimated)',
+                voucherType: 'Adjustment',
                 voucherNo: `RCPT-${b.billNo}`,
                 debit: 0,
                 credit: b.amount - b.pending,
@@ -2719,7 +2637,7 @@ export function createApp(dbPath?: string): express.Express {
         try {
           const lines = JSON.parse(ch.lines || '[]');
           const sumLines = lines.reduce((acc: number, l: any) => acc + (l.amount || 0), 0);
-          salesTotal += sumLines + (ch.roundOff || 0);
+          salesTotal += sumLines + (ch.roundOff || 0) + (ch.gstAmount || 0);
         } catch {}
       }
     }
@@ -2872,17 +2790,10 @@ export function createApp(dbPath?: string): express.Express {
     const voucherType = (req.query.voucherType as string) || '';
     const q = (req.query.q as string) || '';
 
-    let query = 'SELECT * FROM tally_vouchers WHERE 1=1';
-    const params: any[] = [];
-
-    if (companyId && companyId !== 'all') {
-      query += ' AND companyId = ?';
-      params.push(companyId);
-    } else if (isTenantScoped(user)) {
-      query += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      params.push(user.tenantId);
-    }
-
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    let query = `SELECT * FROM tally_vouchers WHERE 1=1 ${scope.where}`;
+    const params = scope.params;
     if (date) {
       query += ' AND date = ?';
       params.push(date);
@@ -2908,28 +2819,31 @@ export function createApp(dbPath?: string): express.Express {
       params.push(term, term, term);
     }
 
-    query += ' ORDER BY date DESC, alterId DESC LIMIT 200';
+    query += ' ORDER BY date DESC, alterId DESC, id DESC LIMIT 200';
     let vouchers = db.prepare(query).all(...params) as any[];
 
     if (vouchers.length === 0) {
-      let chQuery = 'SELECT c.*, p.name as partyName FROM challans c LEFT JOIN parties p ON c.partyId = p.id WHERE 1=1';
-      const chParams: any[] = [];
-      if (companyId && companyId !== 'all') {
-        chQuery += ' AND c.companyId = ?';
-        chParams.push(companyId);
-      } else if (isTenantScoped(user)) {
-        chQuery += ' AND c.companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-        chParams.push(user.tenantId);
-      }
+      const challanScope = companyScope(user, 'c.companyId', companyId);
+      const challanType = "CASE WHEN c.type = 'purchase' THEN 'Receipt Note' ELSE 'Delivery Note' END";
+      let chQuery = `SELECT c.*, p.name as partyName, ${challanType} AS voucherType
+        FROM challans c LEFT JOIN parties p ON c.partyId = p.id WHERE 1=1 ${challanScope.where}`;
+      const chParams = challanScope.params;
       if (date) {
         chQuery += ' AND c.date = ?';
         chParams.push(date);
+      } else {
+        if (startDate) { chQuery += ' AND c.date >= ?'; chParams.push(startDate); }
+        if (endDate) { chQuery += ' AND c.date <= ?'; chParams.push(endDate); }
+      }
+      if (voucherType && voucherType !== 'all') {
+        chQuery += ` AND LOWER(${challanType}) = LOWER(?)`;
+        chParams.push(voucherType);
       }
       if (q) {
-        chQuery += ' AND (c.number LIKE ? OR p.name LIKE ?)';
-        chParams.push(`%${q}%`, `%${q}%`);
+        chQuery += ' AND (c.number LIKE ? OR p.name LIKE ? OR c.narration LIKE ?)';
+        chParams.push(`%${q}%`, `%${q}%`, `%${q}%`);
       }
-      chQuery += ' ORDER BY c.date DESC LIMIT 200';
+      chQuery += ' ORDER BY c.date DESC, c.id DESC LIMIT 200';
       const challans = db.prepare(chQuery).all(...chParams) as any[];
       vouchers = challans.map((ch: any) => {
         let amount = 0;
@@ -2942,7 +2856,7 @@ export function createApp(dbPath?: string): express.Express {
         return {
           id: ch.id,
           companyId: ch.companyId,
-          voucherType: ch.type === 'sales' ? 'Delivery Note' : 'Receipt Note',
+          voucherType: ch.voucherType,
           voucherNumber: ch.number,
           date: ch.date,
           partyName: ch.partyName || 'Party',
@@ -2960,8 +2874,7 @@ export function createApp(dbPath?: string): express.Express {
       total: vouchers.length,
       vouchers: vouchers.map((v: any) => ({
         ...v,
-        ledgerEntries: typeof v.ledgerEntries === 'string' ? JSON.parse(v.ledgerEntries || '[]') : v.ledgerEntries,
-        inventoryEntries: typeof v.inventoryEntries === 'string' ? JSON.parse(v.inventoryEntries || '[]') : v.inventoryEntries,
+        itemCount: v.itemCount ?? (typeof v.inventoryEntries === 'string' ? JSON.parse(v.inventoryEntries || '[]').length : 0),
       })),
     });
   });
@@ -2973,6 +2886,7 @@ export function createApp(dbPath?: string): express.Express {
     }
     const voucher = db.prepare('SELECT * FROM tally_vouchers WHERE id = ?').get(req.params.id) as any;
     if (voucher) {
+      if (!canAccessCompany(user, voucher.companyId)) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
       return res.json({
         ...voucher,
         ledgerEntries: JSON.parse(voucher.ledgerEntries || '[]'),
@@ -2981,12 +2895,13 @@ export function createApp(dbPath?: string): express.Express {
     }
     const challan = db.prepare('SELECT c.*, p.name as partyName FROM challans c LEFT JOIN parties p ON c.partyId = p.id WHERE c.id = ?').get(req.params.id) as any;
     if (challan) {
+      if (!canAccessCompany(user, challan.companyId)) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
       const lines = JSON.parse(challan.lines || '[]');
-      const amount = lines.reduce((a: number, line: any) => a + (line.amount || 0), 0) + (challan.roundOff || 0);
+      const amount = lines.reduce((a: number, line: any) => a + (line.amount || 0), 0) + (challan.roundOff || 0) + (challan.gstAmount || 0);
       return res.json({
         id: challan.id,
         companyId: challan.companyId,
-        voucherType: challan.type === 'sales' ? 'Delivery Note' : 'Receipt Note',
+        voucherType: challan.type === 'purchase' ? 'Receipt Note' : 'Delivery Note',
         voucherNumber: challan.number,
         date: challan.date,
         partyName: challan.partyName || 'Party',
@@ -3350,32 +3265,7 @@ export function createApp(dbPath?: string): express.Express {
       closingBalance: p.closingBalance ?? 0,
     };
 
-    const rawBills = db.prepare('SELECT * FROM bills WHERE partyId = ? ORDER BY date ASC').all(p.id) as any[];
-    const isPartySettled = Boolean(p.notes && p.notes.includes('Imported from Tally')) && (p.closingBalance ?? 0) <= 0;
-    let bills = rawBills.map(b => isPartySettled ? { ...b, pending: 0 } : b);
-
-    // Reconcile pending dues FIFO when positive bills exceed Tally closingBalance
-    if (!isPartySettled && Boolean(p.notes && p.notes.includes('Imported from Tally')) && (p.closingBalance ?? 0) > 0) {
-      const positiveBills = bills.filter(b => b.pending > 0);
-      const sumPos = positiveBills.reduce((acc, b) => acc + b.pending, 0);
-      if (sumPos > (p.closingBalance ?? 0)) {
-        let reductionPool = sumPos - (p.closingBalance ?? 0);
-        const sortedAsc = [...positiveBills].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-        const billPendingMap = new Map<string, number>();
-        for (const b of sortedAsc) {
-          if (reductionPool >= b.pending) {
-            billPendingMap.set(b.id, 0);
-            reductionPool -= b.pending;
-          } else if (reductionPool > 0) {
-            billPendingMap.set(b.id, b.pending - reductionPool);
-            reductionPool = 0;
-          } else {
-            billPendingMap.set(b.id, b.pending);
-          }
-        }
-        bills = bills.map(b => billPendingMap.has(b.id) ? { ...b, pending: billPendingMap.get(b.id)! } : b);
-      }
-    }
+    const bills = db.prepare('SELECT * FROM bills WHERE partyId = ? AND companyId = ? ORDER BY date DESC, id DESC').all(p.id, p.companyId) as any[];
     let ledgerLines = db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC').all(p.id) as any[];
     if (ledgerLines.length === 0) {
       if (bills.length > 0) {
@@ -3399,11 +3289,11 @@ export function createApp(dbPath?: string): express.Express {
               debit: b.amount,
               credit: 0,
             });
-            if (b.amount > b.pending) {
+            if (b.pending != null && b.amount > b.pending) {
               ledgerLines.push({
                 date: b.date,
-                particulars: 'Receipt Settlement',
-                voucherType: 'Receipt',
+                particulars: 'Bill adjustment (estimated)',
+                voucherType: 'Adjustment',
                 voucherNo: `RCPT-${b.billNo}`,
                 debit: 0,
                 credit: b.amount - b.pending,
@@ -4301,27 +4191,18 @@ export function createApp(dbPath?: string): express.Express {
     if (!hasPermission(user, 'challan.view')) {
       return res.status(403).json({ error: 'Forbidden: Missing challan.view permission' });
     }
-    let query = 'SELECT * FROM challans WHERE 1=1';
-    const params: any[] = [];
-    if (req.query.companyId && req.query.companyId !== 'all') {
-      query += ' AND companyId = ?';
-      params.push(req.query.companyId);
-    } else if (isTenantScoped(user)) {
-      query += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      params.push(user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
-        const placeholders = user.companyIds.map(() => '?').join(',');
-        query += ` AND companyId IN (${placeholders})`;
-        params.push(...user.companyIds);
-      }
-    }
+    const companyId = typeof req.query.companyId === 'string' ? req.query.companyId : undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    let query = `SELECT * FROM challans WHERE 1=1 ${scope.where}`;
+    const params = scope.params;
     if (req.query.type && req.query.type !== 'all') {
       query += ' AND type = ?';
-      params.push(req.query.type);
+      params.push(String(req.query.type));
     }
     if (req.query.partyId) {
       query += ' AND partyId = ?';
-      params.push(req.query.partyId);
+      params.push(String(req.query.partyId));
     }
     if (req.query.partyName) {
       const pName = String(req.query.partyName).toLowerCase().trim();
@@ -4330,13 +4211,13 @@ export function createApp(dbPath?: string): express.Express {
     }
     if (req.query.startDate) {
       query += ' AND date >= ?';
-      params.push(req.query.startDate);
+      params.push(String(req.query.startDate));
     }
     if (req.query.endDate) {
       query += ' AND date <= ?';
-      params.push(req.query.endDate);
+      params.push(String(req.query.endDate));
     }
-    query += ' ORDER BY date DESC';
+    query += ' ORDER BY date DESC, id DESC';
     const rows = db.prepare(query).all(...params) as any[];
     let challans: Challan[] = rows.map(r => ({
       ...r,
@@ -4356,7 +4237,7 @@ export function createApp(dbPath?: string): express.Express {
           pName.includes(q) ||
           (c.vehicleNo?.toLowerCase().includes(q) ?? false) ||
           (c.lrNo?.toLowerCase().includes(q) ?? false) ||
-          c.lines.some(l => l.description.toLowerCase().includes(q) || (l.itemDescription?.toLowerCase().includes(q) ?? false))
+          c.lines.some(l => (l.description || '').toLowerCase().includes(q) || (l.itemDescription?.toLowerCase().includes(q) ?? false))
         );
       });
     }
@@ -4421,12 +4302,15 @@ export function createApp(dbPath?: string): express.Express {
     const defaultComp = db.prepare('SELECT id, financialYear FROM companies WHERE tenantId = ? LIMIT 1').get(tenantId) as any;
     const requestedCompId = body.companyId && body.companyId !== 'all' ? body.companyId : null;
     const companyId = requestedCompId || partyRow?.companyId || defaultComp?.id || 'c1';
-    if (requestedCompId && !canAccessCompany(user, requestedCompId)) {
+    if (!canAccessCompany(user, companyId)) {
       return res.status(403).json({ error: 'Forbidden: Cannot create challan in another organization' });
+    }
+    if (partyRow?.companyId && partyRow.companyId !== companyId) {
+      return res.status(400).json({ error: 'Select a party from the challan company' });
     }
     if (body.godownId) {
       const gRow = db.prepare('SELECT id, companyId FROM godowns WHERE id = ?').get(body.godownId) as any;
-      if (gRow && gRow.companyId && !canAccessCompany(user, gRow.companyId)) {
+      if (gRow?.companyId && gRow.companyId !== companyId) {
         return res.status(403).json({ error: 'Forbidden: Godown belongs to another organization or unassigned branch' });
       }
     }
@@ -4444,7 +4328,7 @@ export function createApp(dbPath?: string): express.Express {
     for (const line of parsedLines) {
       if (line.itemId) {
         const itemRow = db.prepare('SELECT id, companyId FROM stock_items WHERE id = ?').get(line.itemId) as any;
-        if (itemRow && itemRow.companyId && !canAccessCompany(user, itemRow.companyId)) {
+        if (itemRow?.companyId && itemRow.companyId !== companyId) {
           return res.status(403).json({ error: `Forbidden: Stock item ${line.itemId} belongs to another organization` });
         }
       }
@@ -4618,9 +4502,15 @@ export function createApp(dbPath?: string): express.Express {
     }
     const body = req.body;
     const tenantId = user?.tenantId || 'platform';
+    if (body.companyId && body.companyId !== existing.companyId) {
+      return res.status(400).json({ error: 'An existing challan stays in its original company' });
+    }
 
     if (body.partyId) {
       const partyRow = db.prepare('SELECT id, tenantId, companyId FROM parties WHERE id = ?').get(body.partyId) as any;
+      if (partyRow?.companyId && partyRow.companyId !== existing.companyId && body.partyId !== existing.partyId) {
+        return res.status(400).json({ error: 'Select a party from the challan company' });
+      }
       if (partyRow && user && user.role !== 'dev') {
         if (partyRow.tenantId && user.tenantId && partyRow.tenantId !== user.tenantId) {
           return res.status(403).json({ error: 'Forbidden: Party belongs to another organization' });
@@ -4633,7 +4523,7 @@ export function createApp(dbPath?: string): express.Express {
 
     if (body.godownId) {
       const gRow = db.prepare('SELECT id, companyId FROM godowns WHERE id = ?').get(body.godownId) as any;
-      if (gRow && gRow.companyId && !canAccessCompany(user, gRow.companyId)) {
+      if (gRow?.companyId && gRow.companyId !== existing.companyId && body.godownId !== existing.godownId) {
         return res.status(403).json({ error: 'Forbidden: Godown belongs to another organization or unassigned branch' });
       }
     }
@@ -4655,7 +4545,7 @@ export function createApp(dbPath?: string): express.Express {
       for (const line of newLines) {
         if (line.itemId) {
           const itemRow = db.prepare('SELECT id, companyId FROM stock_items WHERE id = ?').get(line.itemId) as any;
-          if (itemRow && itemRow.companyId && !canAccessCompany(user, itemRow.companyId)) {
+          if (itemRow?.companyId && itemRow.companyId !== existing.companyId && !prevLines.some((previous: any) => previous.itemId === line.itemId)) {
             return res.status(403).json({ error: `Forbidden: Stock item ${line.itemId} belongs to another organization` });
           }
         }
@@ -6094,8 +5984,12 @@ export function createApp(dbPath?: string): express.Express {
 
     if (Array.isArray(bills)) {
       const stmt = db.prepare(`
-        INSERT OR REPLACE INTO bills (id, companyId, partyId, billNo, date, dueDate, dueDays, amount, pending, source)
+        INSERT INTO bills (id, companyId, partyId, billNo, date, dueDate, dueDays, amount, pending, source)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET companyId = excluded.companyId, partyId = excluded.partyId,
+          billNo = excluded.billNo, date = excluded.date, dueDate = excluded.dueDate,
+          dueDays = excluded.dueDays, amount = COALESCE(excluded.amount, bills.amount),
+          pending = excluded.pending, source = excluded.source
       `);
       const activeSyncedBillIds: string[] = [];
       for (const b of bills) {
@@ -6147,8 +6041,8 @@ export function createApp(dbPath?: string): express.Express {
           b.date,
           b.dueDate || null,
           b.dueDays || 30,
-          b.amount ?? 0,
-          b.pending ?? 0,
+          b.amount ?? null,
+          b.pending ?? null,
           b.source || 'tally_bill'
         );
         activeSyncedBillIds.push(safeBillId);
@@ -6165,69 +6059,6 @@ export function createApp(dbPath?: string): express.Express {
         }
       }
 
-      // Reconcile settled/paid bills against Tally's authoritative closingBalance from Balance Sheet
-      try {
-        const debtorParties = db.prepare(
-          "SELECT id, closingBalance FROM parties WHERE companyId = ? AND partyType = 'debtor' AND notes LIKE '%Imported from Tally%'"
-        ).all(resolvedCompanyId) as any[];
-
-        const updatePendingStmt = db.prepare('UPDATE bills SET pending = ? WHERE id = ?');
-
-        for (const dp of debtorParties) {
-          const closing = dp.closingBalance ?? 0;
-          if (closing <= 0) {
-            // Customer owes ₹0 (or has an advance credit): mark all their bills as settled (pending = 0)
-            db.prepare('UPDATE bills SET pending = 0 WHERE companyId = ? AND partyId = ? AND pending != 0').run(resolvedCompanyId, dp.id);
-            continue;
-          }
-
-          // Debtor with positive balance: clear any negative bills (advances/returns already netted into closingBalance)
-          db.prepare('UPDATE bills SET pending = 0 WHERE companyId = ? AND partyId = ? AND pending < 0').run(resolvedCompanyId, dp.id);
-
-          const pBills = db.prepare(
-            'SELECT id, date, amount, pending FROM bills WHERE companyId = ? AND partyId = ? ORDER BY date ASC'
-          ).all(resolvedCompanyId, dp.id) as any[];
-
-          if (pBills.length === 0) continue;
-
-          const sumPos = pBills.reduce((acc, b) => acc + (b.pending > 0 ? b.pending : 0), 0);
-          if (sumPos > closing) {
-            // Unadjusted advances or credit notes: reduce oldest open bills first (FIFO, matching Tally & Home Summary)
-            let reductionPool = sumPos - closing;
-            for (const b of pBills) {
-              if (b.pending <= 0) continue;
-              const nextPending =
-                reductionPool >= b.pending
-                  ? 0
-                  : reductionPool > 0
-                    ? b.pending - reductionPool
-                    : b.pending;
-              reductionPool = Math.max(0, reductionPool - b.pending);
-              if (b.pending !== nextPending) {
-                updatePendingStmt.run(nextPending, b.id);
-              }
-            }
-          } else if (sumPos === 0 && closing > 0) {
-            // Non bill-by-bill party fallback: allocate closing balance newest-first
-            const newestFirst = [...pBills].reverse();
-            let remainingOwed = closing;
-            for (const b of newestFirst) {
-              if (remainingOwed > 0) {
-                const billAmt = b.amount > 0 ? b.amount : remainingOwed;
-                const assigned = Math.min(billAmt, remainingOwed);
-                if (b.pending !== assigned) {
-                  updatePendingStmt.run(assigned, b.id);
-                }
-                remainingOwed -= assigned;
-              } else if (b.pending !== 0) {
-                updatePendingStmt.run(0, b.id);
-              }
-            }
-          }
-        }
-      } catch (reconErr: any) {
-        console.warn(`[SyncPush] Error reconciling bills with closingBalance: ${reconErr?.message}`);
-      }
     }
 
     if (Array.isArray(stockItems)) {
@@ -6414,7 +6245,7 @@ export function createApp(dbPath?: string): express.Express {
           ch.lrNo || null,
           ch.transporter || null,
           ch.notes || ch.narration || null,
-          ch.status || 'delivered',
+          ch.status === 'delivered' ? 'synced' : ch.status || 'synced',
           ch.createdBy || 'tally_sync'
         );
         challansUpdated++;
@@ -6460,7 +6291,15 @@ export function createApp(dbPath?: string): express.Express {
           }
         }
 
-        const vId = v.id || `vch-${resolvedCompanyId}-${v.voucherType}-${v.voucherNumber}-${v.date}`;
+        const incomingId = v.id || `vch-${resolvedCompanyId}-${v.voucherType}-${v.voucherNumber}-${v.date}`;
+        const companyVoucher = v.masterId && db.prepare(
+          'SELECT id FROM tally_vouchers WHERE companyId = ? AND masterId = ? ORDER BY id LIMIT 1'
+        ).get(resolvedCompanyId, v.masterId) as { id: string } | undefined;
+        const existingVoucher = db.prepare('SELECT companyId FROM tally_vouchers WHERE id = ?').get(incomingId) as { companyId: string } | undefined;
+        const scopedId = `vch-${resolvedCompanyId}-${incomingId}`;
+        const scopedVoucher = db.prepare('SELECT id FROM tally_vouchers WHERE id = ? AND companyId = ?').get(scopedId, resolvedCompanyId);
+        const vId = companyVoucher?.id ?? (scopedVoucher || (existingVoucher && existingVoucher.companyId !== resolvedCompanyId)
+          ? scopedId : incomingId);
         vchStmt.run(
           vId,
           resolvedCompanyId,
@@ -6503,10 +6342,12 @@ export function createApp(dbPath?: string): express.Express {
         }
 
         // Reconcile outbox items & challan status if any pushed Tally voucher carries a Mobile Challan reference (ch-...)
-        const matchedRefChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+        const challanRef = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+        const matchedRefChallanId = challanRef &&
+          db.prepare('SELECT id FROM challans WHERE id = ? AND companyId = ?').get(challanRef, resolvedCompanyId) ? challanRef : undefined;
         if (matchedRefChallanId) {
           try {
-            db.prepare("UPDATE outbox_items SET status = 'synced', lastError = NULL WHERE refId = ? AND status = 'queued'").run(matchedRefChallanId);
+            db.prepare("UPDATE outbox_items SET status = 'synced', lastError = NULL WHERE refId = ? AND companyId = ? AND status = 'queued'").run(matchedRefChallanId, resolvedCompanyId);
             db.prepare("UPDATE challans SET status = 'synced', failureReason = NULL WHERE id = ? AND status IN ('queued', 'failed')").run(matchedRefChallanId);
           } catch {}
         }
@@ -6515,7 +6356,7 @@ export function createApp(dbPath?: string): express.Express {
         if ((v.voucherType === 'Delivery Note' || v.voucherType === 'Receipt Note') && !v.isCancelled && !v.isOptional) {
           const isDelivery = v.voucherType === 'Delivery Note';
           const chType = isDelivery ? 'delivery' : 'purchase';
-          const matchChallanId = (v.narration || '').match(/\((ch-[^)]+)\)/)?.[1];
+          const matchChallanId = matchedRefChallanId;
           const numSlug = String(v.voucherNumber || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'vch';
           const rawUniqueKey = String(v.masterId || v.id || v.guid || '').trim();
           const uniqueSlug = rawUniqueKey.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -6563,13 +6404,13 @@ export function createApp(dbPath?: string): express.Express {
           try {
             db.prepare(`
               INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, roundOff, narration, status, createdBy)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'delivered', 'tally_sync')
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'synced', 'tally_sync')
               ON CONFLICT(id) DO UPDATE SET
                 companyId = excluded.companyId,
                 number = excluded.number,
                 date = excluded.date,
                 partyId = COALESCE(excluded.partyId, challans.partyId),
-                status = 'delivered',
+                status = 'synced',
                 lines = CASE WHEN challans.createdBy = 'tally_sync' OR challans.lines = '[]' THEN excluded.lines ELSE challans.lines END
             `).run(
               safeChId,
@@ -6598,15 +6439,33 @@ export function createApp(dbPath?: string): express.Express {
               }
             }
             if (matchChallanId) {
-              db.prepare("UPDATE outbox_items SET status = 'synced' WHERE refId = ?").run(matchChallanId);
+              db.prepare("UPDATE outbox_items SET status = 'synced' WHERE refId = ? AND companyId = ?").run(matchChallanId, resolvedCompanyId);
             }
           } catch {}
         }
       }
     }
 
+    // New agents report master IDs from a manifest covering the same financial year.
+    if (req.body.deleteVouchersByMasterIdOnly && Array.isArray(deletedVoucherMasterIds)) {
+      const findVoucher = db.prepare('SELECT id, masterId FROM tally_vouchers WHERE companyId = ? AND masterId = ?');
+      const deleteLedger = db.prepare('DELETE FROM ledger_lines WHERE companyId = ? AND SUBSTR(id, 1, ?) = ?');
+      const deleteImportedChallan = db.prepare("DELETE FROM challans WHERE companyId = ? AND id = ? AND createdBy = 'tally_sync'");
+      const deleteVoucher = db.prepare('DELETE FROM tally_vouchers WHERE companyId = ? AND id = ?');
+      for (const masterId of deletedVoucherMasterIds) {
+        if (typeof masterId !== 'string' || !masterId) continue;
+        for (const voucher of findVoucher.all(resolvedCompanyId, masterId) as { id: string; masterId: string }[]) {
+          const prefix = `ll-${voucher.id}-`;
+          deleteLedger.run(resolvedCompanyId, prefix.length, prefix);
+          const challanId = `ch-tally-${resolvedCompanyId}-${voucher.masterId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+          deleteImportedChallan.run(resolvedCompanyId, challanId);
+          deleteVoucher.run(resolvedCompanyId, voucher.id);
+        }
+      }
+    }
+
     // Purge deleted vouchers reported by agent manifest comparison
-    if (Array.isArray(deletedVoucherMasterIds) && deletedVoucherMasterIds.length > 0) {
+    if (!req.body.deleteVouchersByMasterIdOnly && Array.isArray(deletedVoucherMasterIds) && deletedVoucherMasterIds.length > 0) {
       const deletedIds = deletedVoucherMasterIds
         .map((x: any) => String(x).trim())
         .filter(Boolean);

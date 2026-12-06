@@ -4,6 +4,7 @@ import {
   parseLedgersResponse,
   parseBillsResponse,
   parseVouchersResponse,
+  parseAllVouchersResponse,
   parseStockItemsResponse,
   parseVoucherImportResponse,
   parseVoucherManifestResponse,
@@ -102,13 +103,13 @@ describe('Tally Parser', () => {
 
     const cn1 = bills.find((b) => b.billNo === 'CN/001/26-27')!;
     expect(cn1.pendingAmount).toBe(-2500000);
-    expect(cn1.openingAmount).toBe(-2500000);
+    expect(cn1.openingAmount).toBeUndefined();
     expect(cn1.isOverdue).toBe(false);
     expect(cn1.daysOverdue).toBe(0);
 
     const ret2 = bills.find((b) => b.billNo === 'RET/002/26-27')!;
     expect(ret2.pendingAmount).toBe(-1250000);
-    expect(ret2.openingAmount).toBe(-1250000);
+    expect(ret2.openingAmount).toBeUndefined();
     expect(ret2.isOverdue).toBe(false);
     expect(ret2.daysOverdue).toBe(0);
   });
@@ -231,6 +232,24 @@ describe('Tally Parser', () => {
     expect(bills[0]?.partyName).toBe('Real Tally Debtor');
     expect(bills[0]?.billNo).toBe('INV/101/26-27');
     expect(bills[0]?.pendingAmount).toBe(1250000);
+  });
+
+  it('preserves named receipt allocations from the voucher export', () => {
+    const { vouchers } = parseAllVouchersResponse(`
+      <ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>
+        <MASTERID>9191</MASTERID><ALTERID>5001</ALTERID><DATE>20261202</DATE>
+        <VOUCHERNUMBER>R-10</VOUCHERNUMBER><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>
+        <PARTYLEDGERNAME>Fixture Customer</PARTYLEDGERNAME>
+        <LEDGERENTRIES.LIST>
+          <LEDGERNAME>Fixture Customer</LEDGERNAME><AMOUNT>4200.00</AMOUNT><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+          <BILLALLOCATIONS.LIST><NAME>INV-44</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>4200.00</AMOUNT></BILLALLOCATIONS.LIST>
+        </LEDGERENTRIES.LIST>
+      </VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>
+    `);
+    expect(vouchers[0]?.ledgerEntries?.[0]).toMatchObject({
+      isDebit: false,
+      billAllocations: [{ billRef: 'INV-44', billType: 'Agst Ref', amount: 420000 }],
+    });
   });
 
   it('parses VoucherManifestCollection XML into lightweight manifest items with masterId and alterId', () => {

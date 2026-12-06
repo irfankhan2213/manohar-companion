@@ -279,7 +279,7 @@ describe('CHALLENGER M1-2: Empirical Verification Suite (Desktop Tally Connector
       }
     });
 
-    it('parses XML manifest response correctly with masterId and voucherNumber fallbacks', () => {
+    it('keeps a missing manifest master ID distinct from the voucher number', () => {
       const xml = `<ENVELOPE>
         <BODY>
           <DATA>
@@ -305,8 +305,7 @@ describe('CHALLENGER M1-2: Empirical Verification Suite (Desktop Tally Connector
       expect(manifest.length).toBe(2);
       expect(manifest[0]?.masterId).toBe('9001');
       expect(manifest[0]?.voucherNumber).toBe('DC/001');
-      // Second voucher has no MASTERID, falls back to VOUCHERNUMBER
-      expect(manifest[1]?.masterId).toBe('RN/002');
+      expect(manifest[1]?.masterId).toBe('');
       expect(manifest[1]?.voucherNumber).toBe('RN/002');
     });
   });
