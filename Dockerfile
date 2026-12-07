@@ -10,7 +10,16 @@ COPY packages/ packages/
 COPY apps/ apps/
 
 RUN pnpm install --frozen-lockfile
-RUN pnpm build
+
+# Reuse the portable runtime from the checked-in Windows installer.
+# The build then packages the same bundle that the OTA endpoint serves.
+RUN apk add --no-cache zip \
+    && mkdir -p apps/web/public/tally-agent-windows \
+    && unzip -p apps/web/public/tally-agent-windows.zip tally-agent-windows/node.exe > apps/web/public/tally-agent-windows/node.exe \
+    && test -s apps/web/public/tally-agent-windows/node.exe
+
+RUN pnpm build \
+    && unzip -p apps/web/public/tally-agent-windows.zip tally-agent-windows/tally-agent.mjs | cmp - apps/agent/dist/tally-agent.mjs
 
 FROM node:22-alpine AS runner
 
