@@ -32,11 +32,12 @@ export const StatementPrintScreen: React.FC = () => {
     queryFn: () => api.ledger.get(partyId),
   });
 
-  const { data: bills = [], isLoading: billsLoading } = useQuery({
+  const { data: allBills = [], isLoading: billsLoading } = useQuery({
     queryKey: ['party-bills', party?.companyId, partyId],
     queryFn: () => api.bills.list(party?.companyId || 'all', partyId),
     enabled: !!party,
   });
+  const bills = allBills.filter(bill => !bill.onAccount);
 
   const { data: companies = [] } = useQuery({
     queryKey: ['companies'],
@@ -253,7 +254,9 @@ export const StatementPrintScreen: React.FC = () => {
                     )}
                     <span>Bill #{b.billNo}</span>
                     <span className="text-label-3 tabular-nums font-mono text-[11px]">
-                      ({formatINR(b.amount)})
+                      {b.invoiceAmount != null || b.amountKnown !== false
+                        ? formatINR(b.invoiceAmount ?? Math.abs(b.amount))
+                        : 'Invoice total unavailable'}
                     </span>
                     {itemsCount > 0 && (
                       <span className="text-[10px] bg-fill px-1 rounded text-label-2 font-normal">

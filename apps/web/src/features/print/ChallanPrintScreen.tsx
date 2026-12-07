@@ -6,6 +6,7 @@ import { formatINR, formatRate, numberToIndianWords } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { Button } from '../../components/ui/Button.js';
 import { useToast } from '../../components/ui/Toast.js';
+import { getChallanLineAmount, getChallanTotals } from '../challans/pricing.js';
 import {
   triggerNativePrint,
   downloadElementAsPdf,
@@ -53,19 +54,8 @@ export const ChallanPrintScreen: React.FC = () => {
   }
 
   const getLineHsn = (line: typeof challan.lines[0]) =>
-    line.hsnCode || stockMap.get(line.itemId)?.hsnCode || '8452';
-  const getLineAmount = (line: typeof challan.lines[0]) =>
-    typeof line.amount === 'number' && line.amount > 0 ? line.amount : Math.round((line.qty || 1) * (line.rate || 0));
-
-  const subtotalPaise = challan.lines.reduce((acc, l) => acc + getLineAmount(l), 0);
-  const totalGstPaise = typeof (challan as any).gstAmount === 'number' ? (challan as any).gstAmount : 0;
-  const rawGrandTotalPaise = subtotalPaise + totalGstPaise;
-
-  // Commercial nearest-rupee Round-Off
-  const roundOffPaise = typeof (challan as any).roundOff === 'number'
-    ? (challan as any).roundOff
-    : (Math.round(rawGrandTotalPaise / 100) * 100 - rawGrandTotalPaise);
-  const grandTotalPaise = rawGrandTotalPaise + roundOffPaise;
+    line.hsnCode || stockMap.get(line.itemId)?.hsnCode || '—';
+  const { subtotal: subtotalPaise, gst: totalGstPaise, roundOff: roundOffPaise, total: grandTotalPaise } = getChallanTotals(challan);
 
   const titleType =
     challan.type === 'sales'
@@ -297,7 +287,7 @@ export const ChallanPrintScreen: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-gray-300">
               {challan.lines.map((line, idx) => {
-                const lineAmt = getLineAmount(line);
+                const lineAmt = getChallanLineAmount(challan, line);
                 return (
                   <tr key={idx} className="text-xs">
                     <td className="py-2.5 px-2.5 border-r border-black text-center">{idx + 1}</td>
@@ -319,10 +309,10 @@ export const ChallanPrintScreen: React.FC = () => {
                       {line.unit || 'pcs'}
                     </td>
                     <td className="py-2.5 px-3 border-r border-black text-right font-mono">
-                      {formatRate(line.rate || 0, { symbol: false })}
+                      {lineAmt === undefined ? '—' : formatRate(line.rate, { symbol: false })}
                     </td>
                     <td className="py-2.5 px-3 text-right font-semibold font-mono">
-                      {formatINR(lineAmt, { symbol: false })}
+                      {lineAmt === undefined ? '—' : formatINR(lineAmt, { symbol: false })}
                     </td>
                   </tr>
                 );
@@ -351,7 +341,7 @@ export const ChallanPrintScreen: React.FC = () => {
                   Amount in Words:
                 </span>
                 <span className="font-semibold text-xs italic">
-                  {numberToIndianWords(grandTotalPaise)}
+                  {grandTotalPaise === undefined ? 'Unavailable' : numberToIndianWords(grandTotalPaise)}
                 </span>
               </div>
               {challan.narration && (
@@ -366,7 +356,7 @@ export const ChallanPrintScreen: React.FC = () => {
               <div className="flex justify-between py-1">
                 <span className="text-gray-600">Subtotal:</span>
                 <span className="font-mono font-semibold">
-                  {formatINR(subtotalPaise)}
+                  {subtotalPaise === undefined ? 'Unavailable' : formatINR(subtotalPaise)}
                 </span>
               </div>
               {totalGstPaise > 0 && (
@@ -389,7 +379,7 @@ export const ChallanPrintScreen: React.FC = () => {
               )}
               <div className="flex justify-between pt-1.5 font-bold text-sm">
                 <span>Grand Total:</span>
-                <span className="font-mono">{formatINR(grandTotalPaise)}</span>
+                <span className="font-mono">{grandTotalPaise === undefined ? 'Unavailable' : formatINR(grandTotalPaise)}</span>
               </div>
             </div>
           </div>

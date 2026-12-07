@@ -1010,6 +1010,7 @@ export function createApp(dbPath?: string): express.Express {
         partyType,
         remindersPaused: Boolean(p.remindersPaused),
         closingBalance: closing,
+        billWiseTracking: p.billWiseTracking == null ? null : Boolean(p.billWiseTracking),
       };
     });
     if (req.query.q) {
@@ -1055,6 +1056,7 @@ export function createApp(dbPath?: string): express.Express {
       partyType,
       remindersPaused: Boolean(p.remindersPaused),
       closingBalance: closing,
+      billWiseTracking: p.billWiseTracking == null ? null : Boolean(p.billWiseTracking),
     });
   });
 
@@ -1257,12 +1259,38 @@ export function createApp(dbPath?: string): express.Express {
       (!partyName || normalize(bill.partyName).includes(partyName)) &&
       (!q || normalize(bill.billNo).includes(q) || normalize(bill.partyName).includes(q));
     const rows = db.prepare(`
-      SELECT b.*, p.name AS partyName, p.partyType
+      SELECT b.*, p.name AS partyName, p.partyType, p.billWiseTracking,
+        (b.source = 'tally_bill' AND b.id NOT LIKE 'demo-%' AND COALESCE(p.id, '') NOT LIKE 'demo-%') AS imported,
+        (
+          SELECT CASE WHEN COUNT(*) = 1 THEN MAX(ABS(v.amount)) END
+          FROM tally_vouchers v
+          WHERE v.companyId = b.companyId AND v.date = b.date
+            AND (v.partyId = b.partyId OR ((v.partyId IS NULL OR v.partyId = '') AND LOWER(TRIM(v.partyName)) = LOWER(TRIM(p.name))))
+            AND LOWER(v.voucherType) = CASE WHEN p.partyType = 'creditor' THEN 'purchase' ELSE 'sales' END
+            AND LOWER(TRIM(v.voucherNumber)) = LOWER(TRIM(b.billNo))
+            AND NOT v.isCancelled AND NOT v.isOptional
+        ) AS voucherInvoiceAmount,
+        CASE WHEN b.source = 'tally_bill' AND b.id NOT LIKE 'demo-%' AND p.id NOT LIKE 'demo-%'
+          AND LOWER(TRIM(b.billNo)) NOT IN ('on account', 'on-account')
+        THEN (
+          SELECT COUNT(*) FROM tally_vouchers v
+          WHERE v.companyId = b.companyId AND v.date = b.date
+            AND (v.partyId = b.partyId OR ((v.partyId IS NULL OR v.partyId = '') AND LOWER(TRIM(v.partyName)) = LOWER(TRIM(p.name))))
+            AND LOWER(v.voucherType) = CASE WHEN p.partyType = 'creditor' THEN 'purchase' ELSE 'sales' END
+            AND NOT v.isCancelled AND NOT v.isOptional
+            AND EXISTS (
+              SELECT 1 FROM json_each(CASE WHEN json_valid(v.ledgerEntries) THEN v.ledgerEntries ELSE '[]' END) entry
+              JOIN json_each(json_extract(entry.value, '$.billAllocations')) allocation
+              WHERE LOWER(TRIM(json_extract(entry.value, '$.ledger'))) = LOWER(TRIM(p.name))
+                AND LOWER(TRIM(json_extract(allocation.value, '$.billType'))) = 'new ref'
+                AND LOWER(TRIM(json_extract(allocation.value, '$.billRef'))) = LOWER(TRIM(b.billNo))
+            )
+        ) ELSE 1 END AS matchingAllocationCount
       FROM bills b LEFT JOIN parties p ON p.id = b.partyId AND p.companyId = b.companyId
       WHERE 1=1 ${scope.where} ${partyId ? 'AND b.partyId = ?' : ''}
     `).all(...scope.params, ...(partyId ? [partyId] : [])) as any[];
 
-    const party = partyId && db.prepare('SELECT id, name, companyId, partyType FROM parties WHERE id = ?').get(partyId) as any;
+    const party = partyId && db.prepare('SELECT id, name, companyId, partyType, billWiseTracking FROM parties WHERE id = ?').get(partyId) as any;
     if (party?.companyId) {
       const voucherScope = companyScope(user, 'v.companyId', companyId);
       const vouchers = db.prepare(`
@@ -1288,6 +1316,7 @@ export function createApp(dbPath?: string): express.Express {
         if (tax.gstAmount > 0) Object.assign(bill, tax);
       };
       for (const bill of rows) {
+        if (/^on[ -]account$/i.test(bill.billNo.trim())) continue;
         const candidates = invoices.filter(invoice => invoice.date === bill.date &&
           (party.partyType === 'creditor' ? /^purchase$/i : /^sales$/i).test(invoice.voucherType));
         const ref = normalize(bill.billNo);
@@ -1318,7 +1347,7 @@ export function createApp(dbPath?: string): express.Express {
         const applied = name && allRefs.filter(entry => normalize(entry.billRef) === name).length === 1
           ? applications.filter(entry => entry.date >= invoice.date && normalize(entry.billRef) === name && typeof entry.isDebit === 'boolean')
           : [];
-        const pendingKnown = Boolean(ref && Math.abs(ref.amount) === amount && applied.length);
+        const pendingKnown = party.billWiseTracking !== 0 && Boolean(ref && Math.abs(ref.amount) === amount && applied.length);
         const isPurchase = /^purchase$/i.test(invoice.voucherType);
         const pending = pendingKnown
           ? Math.max(0, amount + applied.reduce((sum, entry) => sum + (entry.isDebit === !isPurchase ? 1 : -1) * Math.abs(entry.amount), 0))
@@ -1334,13 +1363,25 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
-    res.json(rows.filter(bill => inRange(bill.date) && matchSearch(bill)).map(bill => ({
-      ...bill,
-      amountKnown: bill.amount != null,
-      pendingKnown: bill.pendingKnown ?? bill.pending != null,
-      amount: bill.amount ?? 0,
-      pending: bill.pending ?? 0,
-    })).sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.id).localeCompare(String(a.id), undefined, { numeric: true })));
+    res.json(rows.filter(bill => inRange(bill.date) && matchSearch(bill)).map(({
+      matchingAllocationCount, billWiseTracking, imported, reportedPending, voucherInvoiceAmount, ...bill
+    }) => {
+      const onAccount = /^on[ -]account$/i.test(bill.billNo.trim());
+      const pending = imported ? reportedPending : bill.pending;
+      const allocationKnown = onAccount || billWiseTracking === 1 || (billWiseTracking !== 0 && matchingAllocationCount === 1);
+      const pendingKnown = imported ? allocationKnown && pending != null : (bill.pendingKnown ?? pending != null);
+      const invoiceAmount = bill.invoiceAmount ?? voucherInvoiceAmount ?? undefined;
+      return {
+        ...bill,
+        ...(onAccount ? { onAccount } : {}),
+        invoiceAmount,
+        dueDate: pendingKnown && !onAccount ? bill.dueDate : null,
+        amountKnown: !onAccount && (invoiceAmount != null || (!imported && bill.amount != null)),
+        pendingKnown,
+        amount: onAccount ? 0 : bill.amount ?? 0,
+        pending: pendingKnown ? pending : 0,
+      };
+    }).sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.id).localeCompare(String(a.id), undefined, { numeric: true })));
   });
 
   // 2d. Ledger lines (falls back to synthesized bill entries when raw ledger_lines are not yet populated)
@@ -4645,7 +4686,17 @@ export function createApp(dbPath?: string): express.Express {
     if (existing.companyId && !canAccessCompany(user, existing.companyId)) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant deletion denied' });
     }
+    const postedToTally = existing.createdBy === 'tally_sync' || existing.id.startsWith('ch-tally-') ||
+      db.prepare(`
+        SELECT 1 FROM tally_vouchers WHERE companyId = ? AND NOT isCancelled
+          AND instr(COALESCE(narration, ''), '(' || ? || ')') > 0 LIMIT 1
+      `).get(existing.companyId, existing.id);
+    if (postedToTally) {
+      return res.status(409).json({ error: 'This challan exists in Tally. Remove it there and sync to update Companion.' });
+    }
 
+    db.exec('BEGIN');
+    try {
     // Reverse stock balances if the sales challan had deducted inventory
     if (existing.status !== 'draft' && existing.status !== 'cancelled' && existing.type === 'sales') {
       const parsedLines = JSON.parse(existing.lines || '[]');
@@ -4675,6 +4726,11 @@ export function createApp(dbPath?: string): express.Express {
       INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(`act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, tenantId, existing.companyId || 'c1', actorId, 'challan_deleted', `Deleted challan: ${existing.number}`, new Date().toISOString(), 'Desktop');
+    db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
 
     res.json({ success: true, id: req.params.id });
   });
@@ -5897,12 +5953,12 @@ export function createApp(dbPath?: string): express.Express {
 
     if (Array.isArray(parties)) {
       const stmt = db.prepare(`
-        INSERT OR REPLACE INTO parties (id, tenantId, companyId, name, city, phones, customPhones, parentGroup, partyType, gstin, creditDays, collectorId, remindersPaused, notes, promiseToPay, closingBalance, openingBalance)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO parties (id, tenantId, companyId, name, city, phones, customPhones, parentGroup, partyType, gstin, creditDays, collectorId, remindersPaused, notes, promiseToPay, closingBalance, openingBalance, billWiseTracking)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const balanceOnlyStmt = db.prepare('UPDATE parties SET closingBalance = ?, openingBalance = ? WHERE id = ?');
+      const balanceOnlyStmt = db.prepare('UPDATE parties SET closingBalance = ?, openingBalance = ?, billWiseTracking = ? WHERE id = ?');
       for (const p of parties) {
-        const existingById = db.prepare('SELECT tenantId, companyId, collectorId, remindersPaused, promiseToPay, city, notes, closingBalance, openingBalance, customPhones, phones, parentGroup, partyType FROM parties WHERE id = ?').get(p.id) as any;
+        const existingById = db.prepare('SELECT tenantId, companyId, collectorId, remindersPaused, promiseToPay, city, notes, closingBalance, openingBalance, billWiseTracking, customPhones, phones, parentGroup, partyType FROM parties WHERE id = ?').get(p.id) as any;
         const existingByName = p.name
           ? (db.prepare('SELECT * FROM parties WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1').get(resolvedCompanyId, String(p.name).trim()) as any)
           : null;
@@ -5920,9 +5976,10 @@ export function createApp(dbPath?: string): express.Express {
               ? `${resolvedCompanyId}_${p.id}`
               : p.id;
         partyIdRemap.set(p.id, safePartyId);
+        const billWiseTracking = typeof p.billWiseTracking === 'boolean' ? Number(p.billWiseTracking) : existing?.billWiseTracking ?? null;
         // Protect pending Web App -> Tally party edits from being overwritten by stale Tally pull
         if (existing && pendingPartyRefIds.has(safePartyId)) {
-          balanceOnlyStmt.run(p.closingBalance ?? existing.closingBalance ?? 0, p.openingBalance ?? existing.openingBalance ?? 0, safePartyId);
+          balanceOnlyStmt.run(p.closingBalance ?? existing.closingBalance ?? 0, p.openingBalance ?? existing.openingBalance ?? 0, billWiseTracking, safePartyId);
           partiesUpdated++;
           continue;
         }
@@ -5976,7 +6033,8 @@ export function createApp(dbPath?: string): express.Express {
           p.notes || existing?.notes || '',
           existing?.promiseToPay ?? null,
           closing,
-          opening
+          opening,
+          billWiseTracking
         );
         partiesUpdated++;
       }
@@ -5984,12 +6042,12 @@ export function createApp(dbPath?: string): express.Express {
 
     if (Array.isArray(bills)) {
       const stmt = db.prepare(`
-        INSERT INTO bills (id, companyId, partyId, billNo, date, dueDate, dueDays, amount, pending, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO bills (id, companyId, partyId, billNo, date, dueDate, dueDays, amount, pending, reportedPending, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET companyId = excluded.companyId, partyId = excluded.partyId,
           billNo = excluded.billNo, date = excluded.date, dueDate = excluded.dueDate,
           dueDays = excluded.dueDays, amount = COALESCE(excluded.amount, bills.amount),
-          pending = excluded.pending, source = excluded.source
+          pending = excluded.pending, reportedPending = excluded.reportedPending, source = excluded.source
       `);
       const activeSyncedBillIds: string[] = [];
       for (const b of bills) {
@@ -6043,18 +6101,19 @@ export function createApp(dbPath?: string): express.Express {
           b.dueDays || 30,
           b.amount ?? null,
           b.pending ?? null,
+          typeof b.pending === 'number' && Number.isFinite(b.pending) ? b.pending : null,
           b.source || 'tally_bill'
         );
         activeSyncedBillIds.push(safeBillId);
         billsUpdated++;
       }
 
-      // Reconcile settled/paid bills when a full Tally bill snapshot is pushed
+      // A bill absent from a complete export has an unknown outstanding amount.
       if (req.body.reconcilePaidBills) {
         if (activeSyncedBillIds.length > 0) {
           const placeholders = activeSyncedBillIds.map(() => '?').join(',');
           db.prepare(
-            `UPDATE bills SET pending = 0 WHERE companyId = ? AND source = 'tally_bill' AND pending != 0 AND id NOT IN (${placeholders})`
+            `UPDATE bills SET pending = NULL, reportedPending = NULL, dueDate = NULL WHERE companyId = ? AND source = 'tally_bill' AND pending IS NOT NULL AND id NOT IN (${placeholders})`
           ).run(resolvedCompanyId, ...activeSyncedBillIds);
         }
       }
@@ -6188,7 +6247,7 @@ export function createApp(dbPath?: string): express.Express {
     if (Array.isArray(challans)) {
       const stmt = db.prepare(`
         INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, roundOff, vehicleNo, lrNo, transporter, narration, status, createdBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           companyId = excluded.companyId,
           type = excluded.type,
@@ -6379,11 +6438,13 @@ export function createApp(dbPath?: string): express.Express {
           const parsedLines = Array.isArray(rawInv) ? rawInv.map((inv: any) => {
             const iName = inv.item || inv.itemName || 'Item';
             const iSlug = iName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'item';
-            const qty = Math.abs(Number(inv.qty || 1));
+            const qty = Math.abs(Number(inv.qty ?? 1));
             let rate = Math.round(Number(inv.rate || 0));
             let amount = Math.round(Number(inv.amount || 0));
-            if (amount === 0 && rate > 0 && qty > 0) amount = Math.round(rate * qty);
-            if (rate === 0 && amount > 0 && qty > 0) rate = Math.round(amount / qty);
+            // Older agents sent zero for missing fields so only their nonzero prices are usable.
+            const priceKnown = inv.priceKnown ?? (rate !== 0 || amount !== 0);
+            if (inv.priceKnown === undefined && amount === 0 && rate !== 0) amount = Math.round(rate * qty);
+            if (inv.priceKnown === undefined && rate === 0 && amount !== 0 && qty > 0) rate = Math.round(amount / qty);
             return {
               itemId: `s-${resolvedCompanyId}-${iSlug}`,
               description: iName,
@@ -6392,25 +6453,24 @@ export function createApp(dbPath?: string): express.Express {
               unit: String(inv.unit || 'pcs'),
               rate,
               amount,
+              priceKnown,
             };
           }) : [];
 
-          const voucherAmountPaise = Math.abs(Math.round(Number(v.amount || 0)));
-          if (parsedLines.length === 1 && parsedLines[0] && parsedLines[0].amount === 0 && voucherAmountPaise > 0) {
-            parsedLines[0].amount = voucherAmountPaise;
-            parsedLines[0].rate = Math.round(voucherAmountPaise / (parsedLines[0].qty || 1));
-          }
+          const { gstAmount } = extractVoucherTaxDetails(v, resolvedPartyName);
 
           try {
             db.prepare(`
-              INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, roundOff, narration, status, createdBy)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'synced', 'tally_sync')
+              INSERT INTO challans (id, companyId, type, number, date, partyId, lines, gstAmount, narration, status, createdBy)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', 'tally_sync')
               ON CONFLICT(id) DO UPDATE SET
                 companyId = excluded.companyId,
                 number = excluded.number,
                 date = excluded.date,
                 partyId = COALESCE(excluded.partyId, challans.partyId),
                 status = 'synced',
+                gstAmount = CASE WHEN challans.createdBy = 'tally_sync' THEN excluded.gstAmount ELSE challans.gstAmount END,
+                narration = CASE WHEN challans.createdBy = 'tally_sync' THEN excluded.narration ELSE challans.narration END,
                 lines = CASE WHEN challans.createdBy = 'tally_sync' OR challans.lines = '[]' THEN excluded.lines ELSE challans.lines END
             `).run(
               safeChId,
@@ -6419,8 +6479,8 @@ export function createApp(dbPath?: string): express.Express {
               v.voucherNumber,
               v.date || now.split('T')[0],
               partyId,
-              `g-${resolvedCompanyId}-main`,
               JSON.stringify(parsedLines),
+              gstAmount,
               v.narration || null
             );
             // Upgrade & remove legacy date-slugged / number-slugged Tally challan rows so upgrading to masterId never duplicates

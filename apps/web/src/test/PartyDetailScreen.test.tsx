@@ -63,13 +63,31 @@ describe('PartyDetailScreen Component', () => {
     ]);
     renderComponent('p-sample');
     await screen.findByText('Sample Garments Pvt Ltd');
-    fireEvent.click(screen.getByRole('tab', { name: 'Statement' }));
+    expect(screen.getByRole('tab', { name: 'Statement' })).toHaveAttribute('aria-selected', 'true');
     const rows = within(screen.getByRole('table')).getAllByRole('row');
     expect(rows[1]).toHaveTextContent('TEST-RECEIPT');
     expect(rows[1]).toHaveTextContent('1,150');
     expect(rows[2]).toHaveTextContent('TEST-SALE');
     expect(rows[2]).toHaveTextContent('1,250');
     expect(rows[3]).toHaveTextContent('Opening Balance');
+  });
+
+  it('shows an unallocated Tally ledger balance and keeps missing invoice balances distinct from settled invoices', async () => {
+    const company = 'c1';
+    const partyId = 'p-sample';
+    const statementParty = await mockApiClient.parties.get(partyId);
+    queryClient.setQueryData(['party', partyId], { ...statementParty, closingBalance: 21150000, billWiseTracking: false });
+    const baseBill = { companyId: company, partyId, date: '2026-11-25', dueDate: null, amount: 6950000, pending: 0, source: 'tally_bill' };
+    queryClient.setQueryData(['party-bills', company, partyId, '', ''], [
+      { ...baseBill, id: 'invoice-1', billNo: '867', pendingKnown: false },
+      { ...baseBill, id: 'invoice-2', billNo: '868', pendingKnown: true },
+    ]);
+    renderComponent(partyId);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Bills' }));
+
+    expect(screen.getByText('On account')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /867 .*outstanding unavailable/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /868 settled/i })).toBeInTheDocument();
   });
 
   it('displays separate Tally Master Numbers and Local Contact Numbers sections in Details sheet', async () => {

@@ -860,6 +860,7 @@ export class SyncEngine {
         creditDays: l.creditDays || 30,
         notes: `Imported from Tally (${l.parent || 'Ledger'})`,
         closingBalance: l.closingBalance || 0,
+        billWiseTracking: l.billWiseTracking,
         openingBalance: l.openingBalance,
       };
     });

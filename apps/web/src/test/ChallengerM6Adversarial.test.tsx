@@ -139,7 +139,7 @@ describe('Milestone 6 Challenger 2 Frontend Adversarial Verification (R1-R5)', (
       await waitFor(() => {
         expect(screen.getByText('Vardhman Thread Mills')).toBeInTheDocument();
         expect(screen.getByText('Supplier')).toBeInTheDocument();
-        expect(screen.getByText('You owe')).toBeInTheDocument();
+        expect(screen.getByText('No balance')).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /Send Reminders/i })).not.toBeInTheDocument();
         expect(screen.queryByText('Select')).not.toBeInTheDocument();
       });

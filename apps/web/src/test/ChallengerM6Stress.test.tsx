@@ -92,7 +92,7 @@ describe('Milestone 6 Challenger 1 End-to-End Stress Suite (R1-R5)', () => {
       await waitFor(() => {
         expect(screen.getByText('Vardhman Thread Mills')).toBeInTheDocument();
         expect(screen.getByText('Supplier')).toBeInTheDocument();
-        expect(screen.getByText('You owe')).toBeInTheDocument();
+        expect(screen.getByText('No balance')).toBeInTheDocument();
         expect(screen.queryByText(/Send Reminder/i)).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /Send WhatsApp/i })).not.toBeInTheDocument();
         expect(screen.queryByText('Select')).not.toBeInTheDocument();

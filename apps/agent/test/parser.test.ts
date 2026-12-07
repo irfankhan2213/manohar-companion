@@ -268,7 +268,7 @@ describe('Tally Parser', () => {
     expect(manifest[1]?.voucherNumber).toBe('RN/001/26-27');
   });
 
-  it('derives Delivery Note rate & amount from nested BATCHALLOCATIONS.LIST or party ledger amount', () => {
+  it('uses inventory prices on Delivery Notes and leaves the price unavailable when only the ledger has an amount', () => {
     const batchXml = `
       <ENVELOPE><BODY><DATA><COLLECTION>
         <VOUCHER VCHTYPE="Delivery Note">
@@ -300,14 +300,29 @@ describe('Tally Parser', () => {
             <STOCKITEMNAME>SET SV</STOCKITEMNAME>
             <BILLEDQTY>40 pcs</BILLEDQTY>
           </ALLINVENTORYENTRIES.LIST>
+          <ALLINVENTORYENTRIES.LIST>
+            <STOCKITEMNAME>Explicit zero</STOCKITEMNAME>
+            <BILLEDQTY>1 pcs</BILLEDQTY>
+            <RATE>0</RATE>
+            <AMOUNT>0</AMOUNT>
+          </ALLINVENTORYENTRIES.LIST>
         </VOUCHER>
       </COLLECTION></DATA></BODY></ENVELOPE>`;
 
     const res = parseVouchersResponse(batchXml, '2026-11-25');
     expect(res.challans.length).toBe(2);
-    expect(res.challans[0]?.lines[0]?.amount).toBe(950000);
-    expect(res.challans[0]?.lines[0]?.rate).toBe(95000);
-    expect(res.challans[1]?.lines[0]?.amount).toBe(1200000);
-    expect(res.challans[1]?.lines[0]?.rate).toBe(30000);
+    expect(res.challans[0]?.lines[0]).toMatchObject({ amount: 950000, rate: 95000, priceKnown: true });
+    expect(res.challans[1]?.lines[0]).toMatchObject({ qty: 40, priceKnown: false });
+    expect(res.challans[1]?.lines[1]).toMatchObject({ qty: 1, priceKnown: true, amount: 0 });
+    expect(parseAllVouchersResponse(batchXml).vouchers[1]?.inventoryEntries?.[0]).toMatchObject({ qty: 40, priceKnown: false });
+  });
+
+  it('distinguishes a ledger with bill-wise tracking disabled from one missing that setting', () => {
+    const ledgers = parseLedgersResponse(`<ENVELOPE><BODY><DATA><COLLECTION>
+      <LEDGER NAME="On Account"><ISBILLWISEON>No</ISBILLWISEON></LEDGER>
+      <LEDGER NAME="Bill Wise"><ISBILLWISEON>Yes</ISBILLWISEON></LEDGER>
+      <LEDGER NAME="Unknown"/>
+    </COLLECTION></DATA></BODY></ENVELOPE>`);
+    expect(ledgers.map(ledger => ledger.billWiseTracking)).toEqual([false, true, undefined]);
   });
 });

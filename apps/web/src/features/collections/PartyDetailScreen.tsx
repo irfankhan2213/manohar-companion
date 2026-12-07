@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Send,
@@ -31,6 +31,7 @@ import { StatusText } from '../../components/ui/StatusText.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { FIXED_TODAY } from '../../mock/seed.js';
 import { openWhatsAppReminderUrl } from '../reminders/whatsapp.js';
+import { getChallanTotals } from '../challans/pricing.js';
 
 function cleanPhoneForWhatsApp(phone: string): string {
   const digits = phone.replace(/[^0-9]/g, '');
@@ -47,11 +48,14 @@ function cleanPhoneForTel(phone: string): string {
 export const PartyDetailScreen: React.FC = () => {
   const { partyId = '' } = useParams<{ partyId: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { currentCompanyId, currentRole, currentUser } = useAppStore();
   const { showToast } = useToast();
 
-  const [activeTab, setActiveTab] = useState<'bills' | 'challans' | 'statement' | 'history'>('bills');
+  const [activeTab, setActiveTab] = useState<'bills' | 'challans' | 'statement' | 'history'>(() =>
+    searchParams.get('tab') === 'bills' ? 'bills' : 'statement'
+  );
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [reminderSheetOpen, setReminderSheetOpen] = useState(false);
   const [estimatedInfoOpen, setEstimatedInfoOpen] = useState(false);
@@ -162,16 +166,20 @@ export const PartyDetailScreen: React.FC = () => {
   const ledgerBalance = !isDemo && party?.closingBalance != null
     ? party.closingBalance
     : bills.reduce((sum, b) => sum + (b.pendingKnown === false ? 0 : b.pending), 0);
-  const totalOwed = isCreditor
-    ? (party?.notes?.includes('Imported from Tally') ? -ledgerBalance : Math.abs(ledgerBalance))
-    : ledgerBalance;
+  const imported = party?.billWiseTracking != null || party?.notes?.includes('Imported from Tally');
+  const totalOwed = isCreditor ? (imported ? -ledgerBalance : Math.abs(ledgerBalance)) : ledgerBalance;
   const balanceFor = (bill: Bill) => isCreditor ? -bill.pending : bill.pending;
   const daysLateFor = (bill: Bill) =>
-    bill.pendingKnown !== false && balanceFor(bill) > 0 && bill.dueDate
+    !bill.onAccount && bill.pendingKnown !== false && balanceFor(bill) > 0 && bill.dueDate
       ? getDaysOverdue(bill.dueDate, effectiveToday)
       : 0;
   const maxDaysLate = bills.reduce((max, bill) => Math.max(max, daysLateFor(bill)), 0);
-  const shownBills = bills.filter(bill => billStatusFilter === 'all' ||
+  const invoices = bills.filter(bill => !bill.onAccount);
+  const onAccount = bills.filter(bill => bill.onAccount && bill.pendingKnown !== false);
+  const ledgerOnAccount = party?.billWiseTracking === false && ledgerBalance !== 0;
+  const hasOnAccount = ledgerOnAccount || onAccount.length > 0;
+  const breakdownUnavailable = ledgerBalance !== 0 && !hasOnAccount && !invoices.some(bill => bill.pendingKnown !== false);
+  const shownBills = invoices.filter(bill => billStatusFilter === 'all' ||
     (bill.pendingKnown !== false && (billStatusFilter === 'pending' ? balanceFor(bill) > 0 : bill.pending === 0)));
 
   const handleAddLocalPhone = () => {
@@ -295,7 +303,7 @@ export const PartyDetailScreen: React.FC = () => {
       <div className="workspace-panel grid items-end gap-x-5 gap-y-4 p-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:p-6">
         <div className="min-w-0">
           <p className="text-subhead font-medium text-label-2">
-            {totalOwed < 0 ? 'Ledger advance' : isCreditor ? 'Payable (You owe)' : 'Currently owes'}
+            {totalOwed < 0 ? 'Credit / advance' : totalOwed === 0 ? 'Ledger balance' : isCreditor ? 'Payable (You owe)' : 'Currently owes'}
           </p>
           <p className="balance-value mt-1 font-semibold text-label tabular-nums">
             {formatINR(Math.abs(totalOwed))}
@@ -357,9 +365,9 @@ export const PartyDetailScreen: React.FC = () => {
       {/* 4-Option Segmented Control */}
       <SegmentedControl
         options={[
+          { value: 'statement', label: 'Statement' },
           { value: 'bills', label: 'Bills' },
           { value: 'challans', label: 'Challans' },
-          { value: 'statement', label: 'Statement' },
           { value: 'history', label: 'History' },
         ]}
         value={activeTab}
@@ -428,9 +436,19 @@ export const PartyDetailScreen: React.FC = () => {
             </div>
           </div>
 
-          <p className="text-footnote text-label-2 px-1">
-            Outstanding amounts come from bill references. On-account transactions are included in the ledger balance.
-          </p>
+          {!billStartDate && !billEndDate && (hasOnAccount || breakdownUnavailable) && (
+            <div className="workspace-panel flex items-center justify-between gap-3 p-4">
+              <div className="min-w-0">
+                <p className="text-subhead font-semibold text-label">{hasOnAccount ? 'On account' : 'Bill breakdown unavailable'}</p>
+                <p className="mt-0.5 text-footnote text-label-2">
+                  {hasOnAccount ? 'Tally lists this balance without an invoice or due date.' : 'See Statement for the ledger balance and transactions.'}
+                </p>
+              </div>
+              <span className="shrink-0 font-semibold tabular-nums text-label">
+                {formatINR(ledgerOnAccount || !onAccount.length ? ledgerBalance : onAccount.reduce((sum, bill) => sum + bill.pending, 0), { drCr: true })}
+              </span>
+            </div>
+          )}
           <InsetGroup>
             {shownBills.length === 0 ? (
               <div className="p-6 text-center text-label-2 text-subhead">{billStartDate || billEndDate ? 'No bills match the selected date range.' : 'No bills match these filters.'}</div>
@@ -440,7 +458,7 @@ export const PartyDetailScreen: React.FC = () => {
               const daysLate = daysLateFor(bill);
               const isEstimated = bill.source === 'estimated';
               const invoiceAmount = bill.invoiceAmount ?? (bill.amountKnown === false ? undefined : Math.abs(bill.amount));
-              const status = !known ? 'Balance unavailable' : balance < 0 ? 'Credit / advance'
+              const status = !known ? null : balance < 0 ? 'Credit / advance'
                 : balance === 0 ? 'Settled' : daysLate > 0 ? `${daysLate} days overdue`
                 : bill.dueDate ? 'Open' : 'Due date unavailable';
 
@@ -450,22 +468,21 @@ export const PartyDetailScreen: React.FC = () => {
                     type="button"
                     className="block w-full text-left"
                     onClick={() => setSelectedVoucherDetail({
-                      ...bill, invoiceAmount, balance, billStatus: status,
+                      ...bill, invoiceAmount, balance, billStatus: status || 'Balance unavailable',
                       voucherType: bill.voucherType || (isCreditor ? 'Purchase Invoice' : 'Sales Invoice'),
                     })}
                   >
                     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                       <span className="text-headline font-semibold text-label break-all">{bill.billNo}</span>
-                      <span className={`text-footnote font-semibold ${daysLate > 0 ? 'text-danger' : 'text-label-2'}`}>{status}</span>
+                      {status && <span className={`text-footnote font-semibold ${daysLate > 0 ? 'text-danger' : 'text-label-2'}`}>{status}</span>}
                     </div>
                     <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-footnote text-label-2">
-                      <span>Invoice date {bill.date || 'Unavailable'}</span>
-                      <span>Due date {bill.dueDate || 'Unavailable'}</span>
-                      {bill.items?.length ? <span className="min-w-0 break-words">{bill.items[0]?.item}{bill.items.length > 1 ? ` +${bill.items.length - 1} more` : ''}</span> : null}
+                      <span>{bill.date || 'Invoice date unavailable'}</span>
+                      {bill.dueDate && <span>Due {bill.dueDate}</span>}
                     </div>
                     <div className="mt-3 grid grid-cols-2 gap-3 border-t border-separator/30 pt-2">
                       <div>
-                        <span className="block text-caption text-label-2">Original invoice</span>
+                        <span className="block text-caption text-label-2">Invoice total</span>
                         <span className="text-subhead tabular-nums">{invoiceAmount === undefined ? 'Unavailable' : formatINR(invoiceAmount)}</span>
                       </div>
                       <div>
@@ -479,7 +496,7 @@ export const PartyDetailScreen: React.FC = () => {
                   {isEstimated && (
                     <button type="button" onClick={() => setEstimatedInfoOpen(true)} className="mt-2 inline-flex items-center gap-1 text-caption font-medium text-label-2 hover:text-accent">
                       <Info className="h-3.5 w-3.5" />
-                      {known ? 'Estimated from linked vouchers' : 'Invoice from Statement'}
+                      {known ? 'Calculated from linked vouchers' : 'Invoice from Statement'}
                     </button>
                   )}
                 </div>
@@ -550,10 +567,7 @@ export const PartyDetailScreen: React.FC = () => {
               </div>
             ) : (
               partyChallans.map((ch) => {
-                const totalAmount = (ch.lines || []).reduce(
-                  (acc: number, line: any) => acc + (line.amount || 0),
-                  0
-                );
+                const { total: totalAmount } = getChallanTotals(ch);
                 const itemsCount = (ch.lines || []).reduce(
                   (acc: number, line: any) => acc + (line.qty || 0),
                   0
@@ -595,7 +609,7 @@ export const PartyDetailScreen: React.FC = () => {
                         )}
                       </div>
                     }
-                    trailing={totalAmount > 0 ? <span className="tabular-nums font-semibold">{formatINR(totalAmount)}</span> : undefined}
+                    trailing={<span className="tabular-nums font-semibold">{totalAmount === undefined ? 'Pricing unavailable' : formatINR(totalAmount)}</span>}
                     chevron
                     onClick={() => navigate(`/challans/${ch.id}`)}
                   />
@@ -628,7 +642,7 @@ export const PartyDetailScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setSelectedBillsForPdf(bills.map((b) => b.billNo));
+                  setSelectedBillsForPdf(invoices.map((b) => b.billNo));
                   setSelectBillsModalOpen(true);
                 }}
                 className="text-caption font-semibold px-2.5 py-1 rounded-lg bg-surface border border-separator/40 text-label hover:border-accent hover:text-accent transition-all inline-flex items-center gap-1.5 shadow-xs"
@@ -649,8 +663,8 @@ export const PartyDetailScreen: React.FC = () => {
 
           <div className="bg-surface rounded-ios-card overflow-hidden border border-separator/40 shadow-sm">
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-subhead">
-                <thead>
+              <table className="block w-full text-left border-collapse text-subhead sm:table">
+                <thead className="hidden sm:table-header-group">
                   <tr className="border-b border-separator/50 bg-fill/30 text-footnote font-semibold text-label-2">
                     <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
                     <th className="py-2.5 px-3">Particulars & Items</th>
@@ -659,7 +673,7 @@ export const PartyDetailScreen: React.FC = () => {
                     <th className="py-2.5 px-3 text-right whitespace-nowrap">Balance</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-separator/30 text-body">
+                <tbody className="block divide-y divide-separator/30 text-body sm:table-row-group">
                   {ledgerWithBalance.map((line: any, idx) => (
                     <tr
                       key={idx}
@@ -678,15 +692,15 @@ export const PartyDetailScreen: React.FC = () => {
                             narration: line.narration,
                           })
                         }
-                        className="hover:bg-fill/30 cursor-pointer transition-colors"
+                        className="grid grid-cols-2 gap-x-3 gap-y-1 px-4 py-3 hover:bg-fill/30 cursor-pointer transition-colors sm:table-row sm:p-0"
                       >
-                        <td className="py-3 px-3 text-footnote text-label-2 whitespace-nowrap align-top">
+                        <td className="col-span-2 text-footnote text-label-2 whitespace-nowrap align-top sm:px-3 sm:py-3">
                           {line.date}
                         </td>
-                        <td className="py-3 px-3 text-label font-medium min-w-[200px] align-top">
-                          <div className="font-semibold text-label">{line.particulars}</div>
+                        <td className="col-span-2 min-w-0 text-label font-medium align-top sm:px-3 sm:py-3">
+                          <div className="font-semibold text-label [overflow-wrap:anywhere]">{line.particulars}</div>
                           <div className="text-caption text-label-2 flex items-center gap-1.5 mt-0.5 flex-wrap">
-                            <span className="font-mono bg-fill/50 px-1.5 py-0.5 rounded text-[11px]">
+                            <span className="min-w-0 font-mono [overflow-wrap:anywhere]">
                               {line.voucherType} · {line.voucherNo}
                             </span>
                             {(line.gstAmount || 0) > 0 && (
@@ -699,14 +713,10 @@ export const PartyDetailScreen: React.FC = () => {
                           {/* Detailed items sent in this transaction (Tally Alt+F1 parity) */}
                           {statementDetailed && line.items && line.items.length > 0 && (
                             <div className="mt-2 flex flex-col gap-1 bg-fill/30 p-2 rounded-lg text-[11px] border border-separator/20">
-                              <div className="flex items-center justify-between text-[10px] font-bold uppercase text-label-2 tracking-wider">
-                                <span>Items Sent ({line.items.length}):</span>
-                                <span className="text-accent font-medium lowercase">details →</span>
-                              </div>
                               {line.items.map((it: any, i: number) => (
-                                <div key={i} className="flex items-center justify-between gap-2">
-                                  <span className="text-label truncate font-medium">↳ {it.item}</span>
-                                  <span className="text-label-2 tabular-nums shrink-0">
+                                <div key={i} className="flex flex-wrap items-center justify-between gap-x-2">
+                                  <span className="text-label font-medium [overflow-wrap:anywhere]">{it.item}</span>
+                                  <span className="text-label-2 tabular-nums">
                                     {it.qty} {it.unit || 'pcs'} × {formatRate(it.rate)} = <strong className="text-label font-semibold">{formatINR(it.amount)}</strong>
                                   </span>
                                 </div>
@@ -739,13 +749,16 @@ export const PartyDetailScreen: React.FC = () => {
                           </div>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-right font-semibold text-label whitespace-nowrap tabular-nums align-top">
+                      <td className={`${line.debit > 0 ? '' : 'hidden'} min-w-0 text-footnote font-semibold text-label tabular-nums align-top sm:table-cell sm:text-right sm:px-3 sm:py-3`}>
+                        <span className="block text-caption font-normal text-label-2 sm:hidden">Debit</span>
                         {line.debit > 0 ? formatINR(line.debit, { symbol: false }) : '—'}
                       </td>
-                      <td className="py-3 px-3 text-right font-semibold text-ok whitespace-nowrap tabular-nums align-top">
+                      <td className={`${line.credit > 0 ? '' : 'hidden'} min-w-0 text-footnote font-semibold text-ok tabular-nums align-top sm:table-cell sm:text-right sm:px-3 sm:py-3`}>
+                        <span className="block text-caption font-normal text-label-2 sm:hidden">Credit</span>
                         {line.credit > 0 ? formatINR(line.credit, { symbol: false }) : '—'}
                       </td>
-                      <td className="py-3 px-3 text-right font-semibold text-label whitespace-nowrap tabular-nums align-top">
+                      <td className="col-start-2 min-w-0 text-right font-semibold text-label tabular-nums align-top sm:px-3 sm:py-3">
+                        <span className="block text-caption font-normal text-label-2 sm:hidden">Running balance</span>
                         {formatINR(line.balance, { drCr: true })}
                       </td>
                     </tr>
@@ -1302,10 +1315,10 @@ export const PartyDetailScreen: React.FC = () => {
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
-                onClick={() => setSelectedBillsForPdf(bills.map((b) => b.billNo))}
+                onClick={() => setSelectedBillsForPdf(invoices.map((b) => b.billNo))}
                 className="text-caption font-semibold px-2.5 py-1 rounded bg-fill/40 text-label hover:bg-fill/70 transition-colors"
               >
-                Select All ({bills.length})
+                Select All ({invoices.length})
               </button>
               <button
                 type="button"
@@ -1316,7 +1329,7 @@ export const PartyDetailScreen: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setSelectedBillsForPdf(bills.filter((b) => b.pendingKnown !== false && balanceFor(b) > 0).map((b) => b.billNo))}
+                onClick={() => setSelectedBillsForPdf(invoices.filter((b) => b.pendingKnown !== false && balanceFor(b) > 0).map((b) => b.billNo))}
                 className="text-caption font-semibold px-2.5 py-1 rounded bg-fill/40 text-warn hover:bg-fill/70 transition-colors"
               >
                 Only Pending
@@ -1328,12 +1341,12 @@ export const PartyDetailScreen: React.FC = () => {
           </div>
 
           <div className="max-h-[380px] overflow-y-auto flex flex-col gap-2 pr-1">
-            {bills.length === 0 ? (
+            {invoices.length === 0 ? (
               <div className="p-6 text-center text-label-2 text-subhead">
                 No bills found for this customer.
               </div>
             ) : (
-              bills.map((b) => {
+              invoices.map((b) => {
                 const isSelected = selectedBillsForPdf.includes(b.billNo);
                 const items = (b as any).items || [];
                 const totalQty = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);

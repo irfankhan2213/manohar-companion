@@ -193,7 +193,7 @@ export function buildLedgersQuery(lastAlterId: number = 0, companyName?: string)
         <TDLMESSAGE>
           <COLLECTION NAME="CustomLedgerCollection" ISMODIFY="No">
             <TYPE>Ledger</TYPE>
-            <FETCH>NAME, PARENT, OPENINGBALANCE, CLOSINGBALANCE, LEDGERPHONE, EMAIL, PARTYGSTIN, BILLCREDITPERIOD, ALTERID</FETCH>
+            <FETCH>NAME, PARENT, OPENINGBALANCE, CLOSINGBALANCE, LEDGERPHONE, EMAIL, PARTYGSTIN, BILLCREDITPERIOD, ALTERID, ISBILLWISEON</FETCH>
             <FILTER>AlterIdFilter</FILTER>
           </COLLECTION>
           <SYSTEM TYPE="Formulae" NAME="AlterIdFilter">$$Number:$AlterId &gt; ${lastAlterId}</SYSTEM>

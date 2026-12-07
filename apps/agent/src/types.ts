@@ -12,6 +12,7 @@ export interface TallyLedger {
   parent: string;
   openingBalance: Paise;
   closingBalance: Paise;
+  billWiseTracking?: boolean;
   phone?: string;
   email?: string;
   gstin?: string;
@@ -44,6 +45,7 @@ export interface TallyStockItem {
 }
 
 export interface TallyChallanLine {
+  priceKnown?: boolean;
   itemName: string;
   description?: string;
   qty: number;
@@ -94,7 +96,7 @@ export interface TallySyncVoucher {
     isDebit?: boolean;
     billAllocations?: Array<{ billRef: string; billType: string; amount: number }>;
   }>;
-  inventoryEntries?: Array<{ item: string; qty: number; rate: number; amount: number; godown?: string; unit?: string }>;
+  inventoryEntries?: Array<{ item: string; qty: number; rate: number; amount: number; priceKnown?: boolean; godown?: string; unit?: string }>;
 }
 
 export interface TallyGroup {

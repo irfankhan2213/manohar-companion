@@ -120,6 +120,25 @@ describe('ChallansScreen Component', () => {
     });
   });
 
+  it('prints quantities with unavailable totals when a Tally line has no price', async () => {
+    const created = await mockApiClient.challans.create({
+      companyId: 'c1', partyId: 'p1', type: 'delivery', number: 'DC/QTY-ONLY/1',
+      status: 'synced', date: '2026-12-01', createdBy: 'tally_sync',
+      lines: [{ itemId: 'item-1', description: 'Dispatch item', qty: 2, unit: 'pcs', rate: 0, amount: 0, priceKnown: false }],
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={[`/print/challan/${created.id}`]}>
+            <Routes><Route path="/print/challan/:id" element={<ChallanPrintScreen />} /></Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('Dispatch item')).toBeInTheDocument();
+    expect(screen.getByText('Grand Total:').parentElement).toHaveTextContent('Unavailable');
+  });
+
   it('shows only stock items belonging to the selected company in CreateChallanScreen', async () => {
     const companies = await mockApiClient.companies.list();
     expect(companies.length).toBeGreaterThanOrEqual(2);

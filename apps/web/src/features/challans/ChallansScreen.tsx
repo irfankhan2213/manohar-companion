@@ -24,6 +24,7 @@ import { StatusText } from '../../components/ui/StatusText.js';
 import { Button } from '../../components/ui/Button.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { Badge } from '../../components/ui/badge.js';
+import { getChallanTotals } from './pricing.js';
 
 type ChallanFilter = 'all' | 'sales' | 'purchase' | 'delivery';
 
@@ -336,14 +337,7 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
         ) : (
           challans.map((challan) => {
             const party = partyMap.get(challan.partyId);
-            const totalPaise =
-              challan.lines.reduce((acc, line) => acc + line.amount, 0) +
-              (challan.gstAmount || 0) +
-              (challan.roundOff || 0);
-            const isQtyOnlyTallyChallan =
-              challan.createdBy === 'tally_sync' &&
-              totalPaise === 0 &&
-              challan.lines.every((line) => !line.rate && !line.amount);
+            const { total: totalPaise } = getChallanTotals(challan);
             const totalQty = challan.lines.reduce(
               (acc, line) => acc + line.qty,
               0
@@ -387,9 +381,9 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
                   </div>
                 }
                 trailing={
-                  isQtyOnlyTallyChallan ? (
+                  totalPaise === undefined ? (
                     <span className="text-footnote font-medium text-label-3">
-                      Qty only
+                      Pricing unavailable
                     </span>
                   ) : (
                     <span className="tabular-nums font-semibold text-label">

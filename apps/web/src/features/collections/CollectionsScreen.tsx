@@ -144,17 +144,17 @@ export const CollectionsScreen: React.FC = () => {
         Boolean(p.notes && p.notes.toLowerCase().includes('creditor'));
       const pBills = billMap.get(p.id) ?? [];
       const isDemo = p.id.startsWith('demo-');
-      const totalPending =
-        p.closingBalance !== undefined && p.closingBalance !== null && !isDemo
-          ? (isCreditor ? Math.abs(p.closingBalance) : p.closingBalance)
-          : (pBills.length > 0 ? pBills.reduce((acc, b) => acc + b.pending, 0) : 0);
+      const signedBillBalance = pBills.reduce((sum, bill) => sum + (bill.pendingKnown === false ? 0 : bill.pending), 0);
+      const ledgerBalance = p.closingBalance != null && !isDemo ? p.closingBalance : signedBillBalance;
+      const imported = p.billWiseTracking != null || p.notes?.includes('Imported from Tally');
+      const totalPending = isCreditor ? (imported ? -ledgerBalance : Math.abs(ledgerBalance)) : ledgerBalance;
 
       let maxDaysLate = 0;
       let worstBucket: AgingBucket = 'not_due';
 
       if (!isCreditor && totalPending > 0) {
         for (const b of pBills) {
-          if (b.pending > 0) {
+          if (!b.onAccount && b.pendingKnown !== false && b.pending > 0 && b.dueDate) {
             const days = getDaysOverdue(b.dueDate, effectiveToday);
             if (days > maxDaysLate) maxDaysLate = days;
             const bucket = getAgingBucket(b.dueDate, effectiveToday);
@@ -572,7 +572,7 @@ export const CollectionsScreen: React.FC = () => {
                     }
                     trailing={
                       <span className="tabular-nums font-semibold text-label">
-                        {formatINR(item.totalPending)}
+                        {formatINR(Math.abs(item.totalPending))}
                       </span>
                     }
                     trailingSubtitle={
@@ -582,7 +582,7 @@ export const CollectionsScreen: React.FC = () => {
                         </span>
                       ) : (
                         <span className={item.isCreditor ? 'text-warn' : 'text-label-3'}>
-                          {item.isCreditor ? 'You owe' : 'Owes you'}
+                          {item.totalPending === 0 ? 'No balance' : item.totalPending < 0 ? 'Credit / advance' : item.isCreditor ? 'You owe' : 'Owes you'}
                         </span>
                       )
                     }
@@ -687,25 +687,25 @@ export const CollectionsScreen: React.FC = () => {
                 return (
                   <Row
                     key={bill.id}
-                    onClick={() => navigate(`/collections/${bill.partyId}`)}
+                    onClick={() => navigate(`/collections/${bill.partyId}?tab=bills`)}
                     title={
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-label">{bill.billNo}</span>
-                        {bill.source === 'estimated' && (
+                        {bill.source === 'estimated' && bill.pendingKnown !== false && (
                           <Badge variant="muted" size="sm" className="text-[10px] uppercase font-bold tracking-wider">
-                            {bill.pendingKnown === false ? 'Invoice' : 'Estimated'}
+                            Estimated
                           </Badge>
                         )}
                       </div>
                     }
-                    subtitle={`${bill.partyName || p?.name || 'Unknown'} · Invoice ${bill.date || 'Unavailable'} · Due ${bill.dueDate || 'Unavailable'}`}
+                    subtitle={[bill.partyName || p?.name, bill.date, bill.dueDate ? `Due ${bill.dueDate}` : undefined].filter(Boolean).join(' · ')}
                     trailing={
                       <div className="flex flex-col items-end">
-                        <span className="text-[11px] font-medium text-label-2">
-                          {original === undefined ? 'Original unavailable' : `Original ${formatINR(original)}`}
-                        </span>
+                        {!bill.onAccount && <span className="text-caption font-medium text-label-2">
+                          {original === undefined ? 'Invoice total unavailable' : `Invoice ${formatINR(original)}`}
+                        </span>}
                         <span className="tabular-nums font-semibold text-label">
-                          {bill.pendingKnown === false ? 'Unavailable' : effPending < 0
+                          {bill.pendingKnown === false ? 'Outstanding unavailable' : bill.onAccount ? formatINR(bill.pending, { drCr: true }) : effPending < 0
                             ? `${formatINR(Math.abs(effPending))} Cr`
                             : effPending === 0
                               ? <span className="text-label-3">₹0 (Settled)</span>
@@ -714,7 +714,7 @@ export const CollectionsScreen: React.FC = () => {
                       </div>
                     }
                     trailingSubtitle={
-                      bill.pendingKnown === false ? null : effPending > 0 ? (
+                      bill.pendingKnown === false || bill.onAccount ? null : effPending > 0 ? (
                         daysLate > 0 ? (
                           <StatusText
                             text={`${daysLate} days late`}

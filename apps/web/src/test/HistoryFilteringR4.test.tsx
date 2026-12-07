@@ -192,7 +192,7 @@ describe('R4: Past Challans and Bills History Filtering by Party & Date Range', 
       </QueryClientProvider>
     );
 
-    // Party bills load on default Bills tab
+    fireEvent.click(await screen.findByRole('tab', { name: 'Bills' }));
     await waitFor(() => {
       expect(screen.getByText('GST/004/26-27')).toBeInTheDocument(); // date: 2026-08-01
       expect(screen.getByLabelText('From Date')).toBeInTheDocument();

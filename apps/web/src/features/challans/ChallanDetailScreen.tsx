@@ -18,7 +18,7 @@ import {
   Truck,
   Edit,
 } from 'lucide-react';
-import { formatINR, formatRate, Task, User } from '@saas/shared';
+import { can, formatINR, formatRate, Task, User } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
 import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
@@ -29,12 +29,13 @@ import { StatusText } from '../../components/ui/StatusText.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { SAMPLE_TASK_PHOTO_1, SAMPLE_TASK_PHOTO_2 } from '../../mock/seed.js';
 import { compressImageFile } from '../../utils/image.js';
+import { getChallanLineAmount, getChallanTotals, isImportedChallan } from './pricing.js';
 
 export const ChallanDetailScreen: React.FC = () => {
   const { id = '' } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { currentCompanyId, currentUser } = useAppStore();
+  const { currentCompanyId, currentUser, currentRole } = useAppStore();
   const { showToast } = useToast();
 
   const [taskSheetOpen, setTaskSheetOpen] = useState(false);
@@ -202,9 +203,14 @@ export const ChallanDetailScreen: React.FC = () => {
   });
 
   const deleteChallanMutation = useMutation({
-    mutationFn: () => (api.challans.delete ? api.challans.delete(id) : Promise.resolve({ success: true, id })),
+    mutationFn: () => {
+      if (!api.challans.delete) throw new Error('Deleting challans is unavailable.');
+      return api.challans.delete(id);
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['challans'] });
+      queryClient.invalidateQueries({ queryKey: ['party-challans'] });
+      queryClient.invalidateQueries({ queryKey: ['outbox'] });
       queryClient.invalidateQueries({ queryKey: ['stock-items'] });
       queryClient.invalidateQueries({ queryKey: ['stock-item'] });
       showToast({
@@ -213,6 +219,7 @@ export const ChallanDetailScreen: React.FC = () => {
       });
       navigate('/challans');
     },
+    onError: (error: Error) => showToast({ message: error.message, variant: 'danger' }),
   });
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -291,24 +298,20 @@ export const ChallanDetailScreen: React.FC = () => {
   }
 
   const lines = Array.isArray(challan.lines) ? challan.lines : [];
+  const imported = isImportedChallan(challan);
 
   const getLineHsn = (line: (typeof lines)[0]) =>
-    line?.hsnCode || stockMap.get(line?.itemId)?.hsnCode || '8452';
-  const getLineAmount = (line: (typeof lines)[0]) =>
-    Number(line?.amount) > 0 ? Number(line?.amount) : Math.round((Number(line?.qty) || 0) * (Number(line?.rate) || 0));
-
-  const roundOffPaise = challan.roundOff ?? 0;
-  const subtotalPaise = lines.reduce((acc, l) => acc + getLineAmount(l), 0);
-  const gstPaise = typeof (challan as any).gstAmount === 'number' ? (challan as any).gstAmount : 0;
-  const grandTotalPaise = subtotalPaise + gstPaise + roundOffPaise;
-  const godownName = (Array.isArray(godowns) ? godowns : []).find((g) => g.id === challan.godownId)?.name ?? 'Main Godown (Ludhiana)';
+    line.hsnCode || stockMap.get(line.itemId)?.hsnCode;
+  const { roundOff: roundOffPaise, subtotal: subtotalPaise, gst: gstPaise, total: grandTotalPaise } = getChallanTotals(challan);
+  const godownName = godowns.find((g) => g.id === challan.godownId)?.name ?? 'Unavailable';
 
   const handleShareWhatsApp = () => {
     const rawPhone = party?.phones?.[0]?.replace(/\D/g, '') || '';
     const phone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
     const itemSummary = lines.map((l) => `${l.qty}x ${l.description}`).join(', ');
     const text = encodeURIComponent(
-      `Hello ${party?.name ?? 'Customer'}, your ${challan.type.toUpperCase()} CHALLAN ${challan.number} dated ${challan.date} for ${formatINR(grandTotalPaise)} has been generated.` +
+      `Hello ${party?.name ?? 'Customer'}, your ${challan.type.toUpperCase()} CHALLAN ${challan.number} dated ${challan.date} has been generated.` +
+      (grandTotalPaise === undefined ? '' : ` Total: ${formatINR(grandTotalPaise)}.`) +
       ` Items: ${itemSummary}.` +
       (challan.vehicleNo ? ` Vehicle: ${challan.vehicleNo}.` : '') +
       ` Dispatched from Manohar Traders.`
@@ -441,14 +444,16 @@ export const ChallanDetailScreen: React.FC = () => {
 
       {/* Primary Actions: Edit, Print & Share */}
       <div className="grid grid-cols-3 gap-2">
-        <Button
-          variant="tinted"
-          onClick={() => navigate(`/challans/${challan.id}/edit`)}
-          className="h-11 flex items-center justify-center gap-1.5"
-        >
-          <Edit className="w-4 h-4" />
-          <span>Edit</span>
-        </Button>
+        {!imported && can(currentUser || currentRole, 'challan.create') && (
+          <Button
+            variant="tinted"
+            onClick={() => navigate(`/challans/${challan.id}/edit`)}
+            className="h-11 flex items-center justify-center gap-1.5"
+          >
+            <Edit className="w-4 h-4" />
+            <span>Edit</span>
+          </Button>
+        )}
 
         <Button
           variant="primary"
@@ -470,7 +475,7 @@ export const ChallanDetailScreen: React.FC = () => {
       </div>
 
       {/* Secondary Actions: Cancel / Delete */}
-      <div className="flex items-center gap-2">
+      {!imported && can(currentUser || currentRole, 'challan.create') && <div className="flex flex-wrap items-center gap-2">
         {challan.status !== 'cancelled' && (
           <Button
             variant="plain"
@@ -499,7 +504,7 @@ export const ChallanDetailScreen: React.FC = () => {
           <X className="w-3.5 h-3.5 mr-1" />
           <span>{deleteChallanMutation.isPending ? 'Deleting...' : 'Delete Challan'}</span>
         </Button>
-      </div>
+      </div>}
 
       {/* Consignee / Party Details */}
       <InsetGroup title="Consignee / Party">
@@ -565,7 +570,10 @@ export const ChallanDetailScreen: React.FC = () => {
 
       {/* Items Breakdown */}
       <InsetGroup title={`Items Dispatched (${lines.length})`}>
-        {lines.map((line, idx) => (
+        {lines.map((line, idx) => {
+          const amount = getChallanLineAmount(challan, line);
+          const hsn = getLineHsn(line);
+          return (
           <div
             key={idx}
             className="p-3.5 flex items-center justify-between border-b last:border-b-0 border-separator/30"
@@ -580,18 +588,19 @@ export const ChallanDetailScreen: React.FC = () => {
                 </span>
               )}
               <span className="text-caption text-label-2 tabular-nums">
-                {line.qty} {line.unit} × {formatRate(line.rate)} · HSN {getLineHsn(line)}
+                {line.qty} {line.unit}{amount === undefined ? '' : ` × ${formatRate(line.rate)}`}{hsn ? ` · HSN ${hsn}` : ''}
               </span>
             </div>
             <span className="text-subhead font-bold text-label tabular-nums">
-              {formatINR(getLineAmount(line))}
+              {amount === undefined ? 'Unavailable' : formatINR(amount)}
             </span>
           </div>
-        ))}
+          );
+        })}
         <div className="p-3.5 bg-fill/30 flex flex-col gap-1 border-t border-separator/40 text-footnote">
           <div className="flex items-center justify-between text-label-2">
             <span>Subtotal</span>
-            <span className="font-mono font-semibold">{formatINR(subtotalPaise)}</span>
+            <span className="font-mono font-semibold">{subtotalPaise === undefined ? 'Unavailable' : formatINR(subtotalPaise)}</span>
           </div>
           {gstPaise > 0 && (
             <div className="flex items-center justify-between text-label-2">
@@ -609,7 +618,7 @@ export const ChallanDetailScreen: React.FC = () => {
           )}
           <div className="flex items-center justify-between text-subhead font-bold text-label pt-1 border-t border-separator/30">
             <span>Grand Total</span>
-            <span className="font-mono text-accent">{formatINR(grandTotalPaise)}</span>
+            <span className="font-mono text-accent">{grandTotalPaise === undefined ? 'Unavailable' : formatINR(grandTotalPaise)}</span>
           </div>
         </div>
       </InsetGroup>

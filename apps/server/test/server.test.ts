@@ -1692,11 +1692,24 @@ describe('Manohar Backend API & Sync Server', () => {
             date: '2026-06-20',
             dueDate: '2026-06-20',
             amount: 16250000,
-            pending: 14250000,
+            pending: 0,
             source: 'tally_bill',
           },
         ],
         vouchers: [
+          {
+            id: 'vch-mamta-293',
+            masterId: 'M-293',
+            voucherType: 'Sales',
+            voucherNumber: '293',
+            date: '2026-06-20',
+            partyName: 'Mamta Bill Parity Test',
+            amount: 16250000,
+            ledgerEntries: [{
+              ledger: 'Mamta Bill Parity Test', amount: 16250000, isDebit: true,
+              billAllocations: [{ billRef: '293', billType: 'New Ref', amount: 16250000 }],
+            }],
+          },
           {
             id: 'vch-mamta-867',
             masterId: '867',
@@ -1730,8 +1743,12 @@ describe('Manohar Backend API & Sync Server', () => {
     const b293 = billsRes.body.find((b: any) => b.billNo === '293');
     expect(billsRes.body.map((b: any) => b.billNo)).toEqual(['1004', '867', '293']);
     expect(b1004).toMatchObject({ amount: 14200000, pendingKnown: false, source: 'estimated', dueDate: null });
-    expect(b867).toMatchObject({ invoiceAmount: 6950000, pending: 6900000, pendingKnown: true });
-    expect(b293.pending).toBe(14250000);
+    expect(b867).toMatchObject({ invoiceAmount: 6950000, dueDate: null, pendingKnown: false });
+    expect(b293).toMatchObject({ pending: 0, pendingKnown: true });
+    const history = await request(app).get('/api/bills?companyId=c1&q=867').set('Authorization', `Bearer ${authToken}`);
+    expect(history.body.find((b: any) => b.id === b867.id)).toMatchObject({
+      invoiceAmount: 6950000, dueDate: null, pendingKnown: false,
+    });
     const filtered = await request(app)
       .get('/api/bills?companyId=c1&partyId=p-c1-mamta-bill-parity&startDate=2026-11-01')
       .set('Authorization', `Bearer ${authToken}`);
@@ -1747,7 +1764,8 @@ describe('Manohar Backend API & Sync Server', () => {
         companyId: id,
         companyName: name,
         vouchers: [{ id: 'shared-scope-id', masterId: '775577', voucherType: 'Delivery Note',
-          voucherNumber: 'SCOPE-DELIVERY', date: '2026-11-04' }],
+          voucherNumber: 'SCOPE-DELIVERY', date: '2026-11-04', amount: 58000,
+          inventoryEntries: [{ item: 'Dispatch item', qty: 2, rate: 0, amount: 0, priceKnown: false }] }],
       });
       expect(response.status).toBe(200);
     }
@@ -1755,6 +1773,9 @@ describe('Manohar Backend API & Sync Server', () => {
       const challans = await request(app).get(`/api/challans?companyId=${id}&q=SCOPE-DELIVERY`).set('Authorization', `Bearer ${authToken}`);
       expect(challans.body).toHaveLength(1);
       expect(challans.body[0]).toMatchObject({ companyId: id, number: 'SCOPE-DELIVERY', status: 'synced' });
+      expect(challans.body[0].lines[0]).toMatchObject({ qty: 2, rate: 0, amount: 0, priceKnown: false });
+      await request(app).delete(`/api/challans/${challans.body[0].id}`)
+        .set('Authorization', `Bearer ${authToken}`).expect(409);
       const daybook = await request(app).get(`/api/reports/daybook?companyId=${id}&date=2026-11-04&q=SCOPE-DELIVERY`).set('Authorization', `Bearer ${authToken}`);
       expect(daybook.body.vouchers).toHaveLength(1);
       expect(daybook.body.vouchers[0]).toMatchObject({ companyId: id, voucherType: 'Delivery Note' });
@@ -1762,5 +1783,13 @@ describe('Manohar Backend API & Sync Server', () => {
         .set('Authorization', `Bearer ${authToken}`);
       expect(other.body.vouchers).toEqual([]);
     }
+  });
+
+  it('deletes a Companion-only draft with no Tally voucher', async () => {
+    const db = getDB();
+    db.prepare("INSERT INTO challans (id, companyId, number, type, status, lines, createdBy) VALUES (?, 'c1', ?, 'sales', 'draft', '[]', 'u1')")
+      .run('companion-only-draft', 'DRAFT-REMOVE');
+    await request(app).delete('/api/challans/companion-only-draft').set('Authorization', `Bearer ${authToken}`).expect(200);
+    await request(app).get('/api/challans/companion-only-draft').set('Authorization', `Bearer ${authToken}`).expect(404);
   });
 });

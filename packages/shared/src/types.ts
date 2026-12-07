@@ -76,6 +76,7 @@ export const PartySchema = z.object({
   notes: z.string(),
   promiseToPay: z.string().optional(),
   closingBalance: z.number().int().optional(),
+  billWiseTracking: z.boolean().nullable().optional(),
 });
 export type Party = z.input<typeof PartySchema>;
 
@@ -110,6 +111,7 @@ export const BillSchema = z.object({
   invoiceAmount: z.number().int().optional(),
   amountKnown: z.boolean().optional(),
   pendingKnown: z.boolean().optional(),
+  onAccount: z.boolean().optional(),
   source: z.enum(['tally_bill', 'estimated']),
   items: z.array(BillItemSchema).optional(),
   taxEntries: z.array(TaxLineEntrySchema).optional(),
@@ -177,6 +179,7 @@ export const ChallanLineSchema = z.object({
   unit: z.string(),
   rate: z.number().int(),
   amount: z.number().int(),
+  priceKnown: z.boolean().optional(),
   hsnCode: z.string().optional(),
   gstRate: z.number().optional(),
 });
