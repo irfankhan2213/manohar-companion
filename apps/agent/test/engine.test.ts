@@ -712,4 +712,108 @@ describe('Sync Engine', () => {
       if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
     }
   });
+
+  it('continues syncing when getBills fails', async () => {
+    const store = new StateStore(testStatePath);
+    const client = new TallyClient({ mock: true });
+    client.getBills = async () => {
+      throw new Error('Bills query dropped by Tally');
+    };
+    const engine = new SyncEngine({ client, store });
+    const payload = await engine.runSyncOnce();
+    expect(payload.bills).toEqual([]);
+    expect(payload.ledgers.length).toBeGreaterThan(0);
+    expect(payload.stockItems.length).toBeGreaterThan(0);
+    if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+  });
+
+  it('preserves challan id in custom narration, falls back from Alter to Create, and acks queued on transient errors', async () => {
+    const store = new StateStore(testStatePath);
+    const client = new TallyClient({ mock: true });
+    const pushedXmls: string[] = [];
+    const ackBodies: any[] = [];
+    let attempt = 0;
+
+    client.postVoucher = async (xml: string) => {
+      pushedXmls.push(xml);
+      attempt++;
+      if (attempt === 1) {
+        return { success: false, created: 0, altered: 0, errors: 1, message: 'Voucher not found' };
+      }
+      if (attempt === 2) {
+        return { success: true, created: 1, altered: 0, errors: 0, message: '' };
+      }
+      throw new Error('Cannot reach Tally at http://127.0.0.1:25853: terminated');
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/sync/pull')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'ch-alter-1',
+              outboxId: 'out-alter-1',
+              kind: 'challan',
+              action: 'Alter',
+              type: 'delivery',
+              number: 'DC/149/26-27',
+              partyName: 'Sample Garments',
+              date: '2026-12-12',
+              narration: 'Urgent parcel',
+              gstAmount: 18000,
+              roundOff: 50,
+              lines: [{ itemName: 'Servo Motor', qty: 1, unit: 'pcs', rate: 100000 }],
+            },
+            {
+              id: 'ch-net-1',
+              outboxId: 'out-net-1',
+              kind: 'challan',
+              type: 'delivery',
+              number: 'DC/150/26-27',
+              partyName: 'Sample Garments',
+              date: '2026-12-12',
+              narration: 'Hold for retry',
+              lines: [{ itemName: 'Servo Motor', qty: 1, unit: 'pcs', rate: 100000 }],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/api/sync/ack')) {
+        ackBodies.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      return originalFetch(url, init);
+    };
+
+    try {
+      const engine = new SyncEngine({
+        client,
+        store,
+        cloudUrl: 'https://test-cloud.example.com',
+        companyId: 'comp-1',
+        agentSecretKey: 'secret-key-1',
+      });
+      await engine.pullOutboxFromCloud();
+
+      expect(pushedXmls.length).toBe(3);
+      expect(pushedXmls[0]).toContain('ACTION="Alter"');
+      expect(pushedXmls[0]).toContain('Urgent parcel (ch-alter-1)');
+      expect(pushedXmls[0]).toContain('<LEDGERNAME>GST</LEDGERNAME>');
+      expect(pushedXmls[1]).toContain('ACTION="Create"');
+      expect(pushedXmls[1]).toContain('Urgent parcel (ch-alter-1)');
+
+      expect(ackBodies).toHaveLength(2);
+      expect(ackBodies[0]).toMatchObject({ challanId: 'ch-alter-1', outboxId: 'out-alter-1', status: 'synced' });
+      expect(ackBodies[1]).toMatchObject({ challanId: 'ch-net-1', outboxId: 'out-net-1', status: 'queued' });
+      expect(ackBodies[1].failureReason).toContain('Cannot reach Tally');
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+      const bakPath = `${testStatePath}.bak`;
+      if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+    }
+  });
 });

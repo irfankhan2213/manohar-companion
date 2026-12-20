@@ -47,6 +47,7 @@ export interface StockAdjustmentVoucherParams {
 }
 
 export interface DeliveryChallanVoucherParams {
+  action?: 'Create' | 'Alter';
   date: string; // YYYYMMDD
   voucherNumber: string;
   partyName: string;
@@ -55,7 +56,10 @@ export interface DeliveryChallanVoucherParams {
   voucherType?: 'sales' | 'purchase' | 'delivery' | 'receipt_note';
   companyName?: string;
   salesLedgerName?: string;
+  gstAmountRupees?: number;
+  gstLedgerName?: string;
   roundOffRupees?: number;
+  roundOffLedgerName?: string;
   guid?: string;
   items: Array<{
     itemName: string;
@@ -230,7 +234,7 @@ export function buildBillsQuery(companyName?: string): string {
             <FETCH>NAME, PARENT, BILLDATE, BILLREF, BILLDUE, OPENINGBALANCE, CLOSINGBALANCE, ISDEBIT</FETCH>
             <FILTER>ActiveBillsFilter</FILTER>
           </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="ActiveBillsFilter">NOT $$IsEmpty:$Name OR NOT $$IsEmpty:$BILLREF</SYSTEM>
+          <SYSTEM TYPE="Formulae" NAME="ActiveBillsFilter">(NOT $$IsEmpty:$Name OR NOT $$IsEmpty:$BILLREF) AND ($$Number:$CLOSINGBALANCE != 0)</SYSTEM>
         </TDLMESSAGE>
       </TDL>
     </DESC>
@@ -363,12 +367,17 @@ export function buildAllVouchersQuery(
     : '';
   const fromDateTag = `\n        <SVFROMDATE TYPE="Date">${effFromDate}</SVFROMDATE>`;
   const toDateTag = `\n        <SVTODATE TYPE="Date">${effToDate}</SVTODATE>`;
+  const includeAlterFilter = minAlterId > 0;
+  const alterFilter = includeAlterFilter
+    ? `\n          <SYSTEM TYPE="Formulae" NAME="VoucherAlterFilter">$$Number:$AlterId &gt; ${minAlterId}</SYSTEM>`
+    : '';
   const typeFilter = voucherType
     ? `\n          <SYSTEM TYPE="Formulae" NAME="VoucherTypeFilter">$$IsSysNameEqual:$VoucherTypeName:"${escapeXml(voucherType)}"</SYSTEM>`
     : '';
-  const filterTag = voucherType
-    ? `\n            <FILTER>VoucherAlterFilter</FILTER>\n            <FILTER>VoucherTypeFilter</FILTER>`
-    : `\n            <FILTER>VoucherAlterFilter</FILTER>`;
+  const filters: string[] = [];
+  if (includeAlterFilter) filters.push('VoucherAlterFilter');
+  if (voucherType) filters.push('VoucherTypeFilter');
+  const filterTag = filters.map((f) => `\n            <FILTER>${f}</FILTER>`).join('');
 
   return `<ENVELOPE>
   <HEADER>
@@ -387,8 +396,7 @@ export function buildAllVouchersQuery(
           <COLLECTION NAME="AllVouchersCollection" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
             <FETCH>MASTERID, ALTERID, GUID, VOUCHERNUMBER, DATE, VOUCHERTYPENAME, PARTYLEDGERNAME, PARTYNAME, BASICBUYERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.LIST, LedgerEntries.LedgerName, LedgerEntries.Amount, LedgerEntries.IsDeemedPositive, LedgerEntries.BillAllocations.Name, LedgerEntries.BillAllocations.BillType, LedgerEntries.BillAllocations.Amount, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive, AllLedgerEntries.BillAllocations.Name, AllLedgerEntries.BillAllocations.BillType, AllLedgerEntries.BillAllocations.Amount</FETCH>${filterTag}
-          </COLLECTION>
-          <SYSTEM TYPE="Formulae" NAME="VoucherAlterFilter">$$Number:$AlterId &gt; ${minAlterId}</SYSTEM>${typeFilter}
+          </COLLECTION>${alterFilter}${typeFilter}
         </TDLMESSAGE>
       </TDL>
     </DESC>
@@ -702,13 +710,22 @@ export function buildDeliveryChallanVoucherXml(params: DeliveryChallanVoucherPar
       </STATICVARIABLES>`;
 
   const itemsTotalNum = params.items.reduce((sum, item) => sum + item.qty * item.rateRupees, 0);
+  const gstNum = typeof params.gstAmountRupees === 'number' && !isNaN(params.gstAmountRupees) ? params.gstAmountRupees : 0;
   const roundOffNum = typeof params.roundOffRupees === 'number' && !isNaN(params.roundOffRupees) ? params.roundOffRupees : 0;
-  const totalAmountNum = itemsTotalNum + roundOffNum;
+  const totalAmountNum = itemsTotalNum + gstNum + roundOffNum;
   const totalAmount = totalAmountNum.toFixed(2);
+
+  const gstEntry = gstNum !== 0
+    ? `\n          <LEDGERENTRIES.LIST>
+            <LEDGERNAME>${escapeXml(params.gstLedgerName || 'GST')}</LEDGERNAME>
+            <ISDEEMEDPOSITIVE>${(isPurchase ? gstNum > 0 : gstNum < 0) ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
+            <AMOUNT>${((isPurchase ? -1 : 1) * gstNum).toFixed(2)}</AMOUNT>
+          </LEDGERENTRIES.LIST>`
+    : '';
 
   const roundOffEntry = roundOffNum !== 0
     ? `\n          <LEDGERENTRIES.LIST>
-            <LEDGERNAME>Round Off</LEDGERNAME>
+            <LEDGERNAME>${escapeXml(params.roundOffLedgerName || 'Round Off')}</LEDGERNAME>
             <ISDEEMEDPOSITIVE>${(isPurchase ? roundOffNum > 0 : roundOffNum < 0) ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
             <AMOUNT>${((isPurchase ? -1 : 1) * roundOffNum).toFixed(2)}</AMOUNT>
           </LEDGERENTRIES.LIST>`
@@ -754,6 +771,7 @@ export function buildDeliveryChallanVoucherXml(params: DeliveryChallanVoucherPar
   const objViewAttr = isInvoice ? ' OBJVIEW="Invoice Voucher View"' : '';
   const persistedViewTag = isInvoice ? '\n          <PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW>' : '';
   const isInvoiceTag = isInvoice ? '\n          <ISINVOICE>Yes</ISINVOICE>' : '\n          <ISINVOICE>No</ISINVOICE>';
+  const vchAction = params.action === 'Alter' ? 'Alter' : 'Create';
   const remoteIdAttr = params.guid ? ` REMOTEID="${escapeXml(params.guid)}"` : '';
   const guidTag = params.guid ? `\n          <GUID>${escapeXml(params.guid)}</GUID>` : '';
 
@@ -770,7 +788,7 @@ export function buildDeliveryChallanVoucherXml(params: DeliveryChallanVoucherPar
     </DESC>
     <DATA>
       <TALLYMESSAGE>
-        <VOUCHER VCHTYPE="${tallyVchType}" ACTION="Create"${objViewAttr}${remoteIdAttr}>${guidTag}
+        <VOUCHER VCHTYPE="${tallyVchType}" ACTION="${vchAction}"${objViewAttr}${remoteIdAttr}>${guidTag}
           <DATE>${params.date}</DATE>
           <VOUCHERNUMBER>${escapeXml(params.voucherNumber)}</VOUCHERNUMBER>
           <REFERENCE>${escapeXml(params.voucherNumber)}</REFERENCE>
@@ -785,7 +803,7 @@ export function buildDeliveryChallanVoucherXml(params: DeliveryChallanVoucherPar
             <ISDEEMEDPOSITIVE>${isPurchase ? 'No' : 'Yes'}</ISDEEMEDPOSITIVE>
             <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
             <AMOUNT>${partySignPrefix}${totalAmount}</AMOUNT>
-          </LEDGERENTRIES.LIST>${roundOffEntry}
+          </LEDGERENTRIES.LIST>${gstEntry}${roundOffEntry}
           ${itemEntries}
         </VOUCHER>
       </TALLYMESSAGE>

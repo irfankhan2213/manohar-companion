@@ -35,6 +35,7 @@ describe('Tally XML Templates', () => {
     expect(xml).toContain('NAME, PARENT');
     expect(xml).toContain('$Name');
     expect(xml).toContain('BILLREF');
+    expect(xml).toContain('CLOSINGBALANCE != 0');
   });
 
   it('generates vouchers query XML for challans and invoices', () => {
@@ -412,6 +413,35 @@ describe('Tally XML Templates', () => {
       expect(vchXml).toContain('<SVTODATE TYPE="Date">');
       expect(allXml).toContain('<SVFROMDATE TYPE="Date">');
       expect(allXml).toContain('<SVTODATE TYPE="Date">');
+      expect(allXml).not.toContain('AlterId &gt; 0');
+      expect(allXml).not.toContain('<FILTER>VoucherAlterFilter</FILTER>');
+      const filteredAllXml = buildAllVouchersQuery(25, '1234 (M T M)');
+      expect(filteredAllXml).toContain('AlterId &gt; 25');
+      expect(filteredAllXml).toContain('<FILTER>VoucherAlterFilter</FILTER>');
+    });
+
+    it('supports Alter action, GST ledger entry, and custom round-off ledger on challan XML', () => {
+      const xml = buildDeliveryChallanVoucherXml({
+        action: 'Alter',
+        companyName: '1234 (M T M)',
+        date: '20261212',
+        voucherNumber: 'DC/149/26-27',
+        partyName: 'Guru Nanak Sewing Machine',
+        narration: 'Updated dispatch (ch-123)',
+        voucherType: 'delivery',
+        gstAmountRupees: 180,
+        gstLedgerName: 'IGST',
+        roundOffRupees: 0.5,
+        roundOffLedgerName: 'ROUND OFF',
+        guid: 'manohar-ch-123',
+        items: [{ itemName: 'BROTHER TA-1', qty: 1, unit: 'pcs', rateRupees: 1000 }],
+      });
+      expect(xml).toContain('<VOUCHER VCHTYPE="Delivery Note" ACTION="Alter"');
+      expect(xml).toContain('<LEDGERNAME>IGST</LEDGERNAME>');
+      expect(xml).toContain('<AMOUNT>180.00</AMOUNT>');
+      expect(xml).toContain('<LEDGERNAME>ROUND OFF</LEDGERNAME>');
+      expect(xml).toContain('<AMOUNT>0.50</AMOUNT>');
+      expect(xml).toContain('<AMOUNT>-1180.50</AMOUNT>');
     });
   });
 });

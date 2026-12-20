@@ -1792,4 +1792,76 @@ describe('Manohar Backend API & Sync Server', () => {
     await request(app).delete('/api/challans/companion-only-draft').set('Authorization', `Bearer ${authToken}`).expect(200);
     await request(app).get('/api/challans/companion-only-draft').set('Authorization', `Bearer ${authToken}`).expect(404);
   });
+
+  it('acks outbox_items by refId even when outboxId is a challan id', async () => {
+    const db = getDB();
+    db.prepare("INSERT INTO challans (id, companyId, number, type, status, lines, createdBy) VALUES ('ch-ack-ref', 'c1', 'DC/ACK/26-27', 'delivery', 'queued', '[]', 'u1')").run();
+    db.prepare("INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts) VALUES ('out-ack-ref', 'c1', 'challan', 'ch-ack-ref', 'queued', 1)").run();
+
+    const res = await request(app)
+      .post('/api/sync/ack')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ challanId: 'ch-ack-ref', outboxId: 'ch-ack-ref', kind: 'challan', status: 'synced' });
+    expect(res.status).toBe(200);
+
+    const outboxRow = db.prepare('SELECT status FROM outbox_items WHERE id = ?').get('out-ack-ref') as any;
+    const challanRow = db.prepare('SELECT status FROM challans WHERE id = ?').get('ch-ack-ref') as any;
+    expect(outboxRow.status).toBe('synced');
+    expect(challanRow.status).toBe('synced');
+  });
+
+  it('re-queues a synced challan with action Alter in /api/sync/pull when edited and excludes tally_sync from sequence numbering', async () => {
+    const db = getDB();
+    const company = db.prepare("SELECT tenantId FROM companies WHERE id = 'c1'").get() as { tenantId: string };
+    db.prepare("INSERT OR REPLACE INTO challans (id, companyId, number, date, type, partyId, status, lines, createdBy) VALUES ('ch-edit-alter', 'c1', 'DC/099/26-27', '2026-12-10', 'delivery', 'p1', 'synced', '[]', 'u1')").run();
+    db.prepare("INSERT OR REPLACE INTO challans (id, companyId, number, date, type, partyId, status, lines, createdBy) VALUES ('ch-tally-seq-999', 'c1', 'DC/999/26-27', '2026-12-10', 'delivery', 'p1', 'synced', '[]', 'tally_sync')").run();
+    db.prepare('DELETE FROM agent_state WHERE key = ?').run(`agent_commands_${company.tenantId}`);
+
+    const editRes = await request(app)
+      .put('/api/challans/ch-edit-alter')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ narration: 'Corrected dispatch note' });
+    expect(editRes.status).toBe(200);
+    expect(editRes.body.status).toBe('queued');
+
+    const pullRes = await request(app)
+      .get('/api/sync/pull?companyId=c1')
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(pullRes.status).toBe(200);
+    const pulled = pullRes.body.find((item: any) => item.id === 'ch-edit-alter');
+    expect(pulled).toBeDefined();
+    expect(pulled.action).toBe('Alter');
+    expect(pulled.outboxId).toBeTruthy();
+
+    const createRes = await request(app)
+      .post('/api/challans')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ companyId: 'c1', type: 'delivery', partyId: 'p1', date: '2026-12-12', lines: [] });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.number).toMatch(/^DC\/100\//);
+  });
+
+  it('does not bump lastSyncedAt when tallyStatus is offline and drains commands across all tenant companies', async () => {
+    const db = getDB();
+    const company = db.prepare("SELECT tenantId FROM companies WHERE id = 'c1'").get() as { tenantId: string };
+    const staleSync = '2026-12-01T00:00:00.000Z';
+    db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online' WHERE id = 'c1'").run(staleSync);
+    db.prepare("INSERT OR REPLACE INTO companies (id, tenantId, name) VALUES ('c-cmd-other', ?, 'Other Branch')").run(company.tenantId);
+    db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(
+      'agent_commands_c-cmd-other',
+      JSON.stringify([{ type: 'SYNC_NOW', companyId: 'c-cmd-other' }])
+    );
+
+    const res = await request(app)
+      .post('/api/agent/sync')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ companyId: 'c1', tallyStatus: 'offline' });
+    expect(res.status).toBe(200);
+    expect(res.body.commands.some((c: any) => c.type === 'SYNC_NOW' && c.companyId === 'c-cmd-other')).toBe(true);
+
+    const compAfter = db.prepare("SELECT lastSyncedAt, agentStatus FROM companies WHERE id = 'c1'").get() as any;
+    expect(compAfter.lastSyncedAt).toBe(staleSync);
+    expect(compAfter.agentStatus).toBe('offline');
+    expect(db.prepare('SELECT value FROM agent_state WHERE key = ?').get('agent_commands_c-cmd-other')).toBeUndefined();
+  });
 });

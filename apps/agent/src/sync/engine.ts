@@ -223,7 +223,10 @@ export class SyncEngine {
       return null;
     });
     const ledgers = await this.client.getLedgers(0, queryTarget);
-    const bills = await this.client.getBills(undefined, queryTarget);
+    const bills = await this.client.getBills(undefined, queryTarget).catch((err: any) => {
+      console.warn(`[SyncEngine] Bills fetch notice: ${err?.message || err}`);
+      return [] as TallyBill[];
+    });
     const groups = await this.client.getGroups(queryTarget).catch((err: any) => {
       console.warn(`[SyncEngine] Groups fetch notice: ${err?.message || err}`);
       return [] as TallyGroup[];
@@ -253,7 +256,7 @@ export class SyncEngine {
 
     const relevant = this.client.isMockMode() || !manifestResult?.length
       ? null
-      : manifestResult.filter((item) => lastAlterId === 0 || item.alterId === 0 || item.alterId > lastAlterId);
+      : manifestResult.filter((item) => lastAlterId === 0 || item.alterId > lastAlterId);
 
     let vouchers: TallySyncVoucher[] = [];
     let challans: TallyChallanSync[] = [];
@@ -1118,17 +1121,34 @@ export class SyncEngine {
             ? rawPurchLedger
             : this.resolvePurchaseLedger(targetCompanyName);
           const ledgerToUse = isPurchase ? purchaseLedger : salesLedger;
-
-          result = await this.pushDeliveryChallan({
+          const rawRoundOffLedger = item.roundOffLedgerName;
+          const roundOffLedger = (rawRoundOffLedger && this.hasLedger(targetCompanyName, rawRoundOffLedger))
+            ? rawRoundOffLedger
+            : this.resolveRoundOffLedger(targetCompanyName);
+          const rawGstLedger = item.gstLedgerName;
+          const gstLedger = (rawGstLedger && this.hasLedger(targetCompanyName, rawGstLedger))
+            ? rawGstLedger
+            : this.resolveGstLedger(targetCompanyName);
+          const baseNarration = String(item.narration || '').trim();
+          const idTag = `(${item.id})`;
+          const narration = baseNarration
+            ? (baseNarration.includes(idTag) ? baseNarration : `${baseNarration} ${idTag}`)
+            : `Mobile Challan ${idTag}`;
+          const challanAction: 'Create' | 'Alter' = item.action === 'Alter' ? 'Alter' : 'Create';
+          const challanParams: DeliveryChallanVoucherParams = {
+            action: challanAction,
             companyName: targetCompanyName,
             date: formattedDate,
             voucherNumber: item.number || item.id,
             partyName: item.partyName || item.partyId,
-            narration: item.narration || `Mobile Challan (${item.id})`,
+            narration,
             vehicleNo: item.vehicleNo,
             voucherType: item.type || 'delivery',
             salesLedgerName: ledgerToUse,
+            gstAmountRupees: typeof item.gstAmount === 'number' ? item.gstAmount / 100 : 0,
+            gstLedgerName: gstLedger,
             roundOffRupees: typeof item.roundOff === 'number' ? item.roundOff / 100 : 0,
+            roundOffLedgerName: roundOffLedger,
             guid: `manohar-ch-${item.id}`,
             items: (item.lines || []).map((l: any) => ({
               itemName: l.itemName || l.description || l.itemId,
@@ -1138,7 +1158,20 @@ export class SyncEngine {
               unit: l.unit || 'pcs',
               rateRupees: (l.rate || 0) / 100,
             })),
-          });
+          };
+
+          result = await this.pushDeliveryChallan(challanParams);
+          if (challanAction === 'Alter' && (!result.success || result.errors > 0)) {
+            const retryErrLower = String(result.message || '').toLowerCase();
+            const isDup =
+              retryErrLower.includes('duplicate guid') ||
+              retryErrLower.includes('already exists') ||
+              retryErrLower.includes('remoteid already exists');
+            if (!isDup) {
+              console.warn(`[SyncEngine] Alter failed for challan ${item.id} (${result.message}); retrying as Create`);
+              result = await this.pushDeliveryChallan({ ...challanParams, action: 'Create' });
+            }
+          }
         } else {
           // Universal Voucher write (Receipt, Payment, Sales, Purchase, Journal) - Livekeeping Parity
           await this.ensureLedgersCached(targetCompanyName);
@@ -1213,6 +1246,23 @@ export class SyncEngine {
           msg.includes('ETIMEDOUT') ||
           msg.includes('aborted');
         if (isTransientNetworkError) {
+          try {
+            await fetchWithTimeout(`${this.cloudUrl}/api/sync/ack`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-agent-key': key,
+              },
+              body: JSON.stringify({
+                challanId: item.kind === 'challan' ? item.id : undefined,
+                outboxId: item.outboxId || item.id,
+                voucherId: item.id,
+                kind: item.kind || 'challan',
+                status: 'queued',
+                failureReason: msg,
+              }),
+            }, 10000);
+          } catch {}
           continue;
         }
         try {
@@ -1312,6 +1362,42 @@ export class SyncEngine {
     return 'PURCHASE';
   }
 
+  public resolveRoundOffLedger(companyName?: string): string {
+    const norm = companyName ? normalizeTallyCompanyName(companyName) : '';
+    const cached = this.companyLedgersCache.get(norm) || [];
+    const exact = cached.find((l) => l.name && l.name.trim().toLowerCase() === 'round off');
+    if (exact) return exact.name;
+    const alt = cached.find((l) => {
+      const n = (l.name || '').trim().toLowerCase();
+      return n === 'round of' || n === 'rounding off' || n === 'round-off';
+    });
+    if (alt) return alt.name;
+    const partial = cached.find((l) => {
+      const n = (l.name || '').trim().toLowerCase();
+      return n.includes('round off') || n.includes('round of');
+    });
+    if (partial) return partial.name;
+    return 'Round Off';
+  }
+
+  public resolveGstLedger(companyName?: string): string {
+    const norm = companyName ? normalizeTallyCompanyName(companyName) : '';
+    const cached = this.companyLedgersCache.get(norm) || [];
+    const exactGst = cached.find((l) => l.name && l.name.trim().toLowerCase() === 'gst');
+    if (exactGst) return exactGst.name;
+    const exactIgst = cached.find((l) => l.name && l.name.trim().toLowerCase() === 'igst');
+    if (exactIgst) return exactIgst.name;
+    const dutyGst = cached.find((l) => {
+      const p = (l.parent || '').toLowerCase();
+      const n = (l.name || '').toLowerCase();
+      return p.includes('duties') && n.includes('gst');
+    });
+    if (dutyGst) return dutyGst.name;
+    const anyGst = cached.find((l) => l.name && l.name.toLowerCase().includes('gst'));
+    if (anyGst) return anyGst.name;
+    return 'GST';
+  }
+
   // Push a Stock Item Master (Create/Alter) to Tally
   public async pushStockItemMaster(params: StockItemMasterParams): Promise<VoucherImportResult> {
     const xml = buildStockItemMasterXml(params);
@@ -1394,6 +1480,7 @@ export class SyncEngine {
               tallyStatus: state.status || 'online',
               tallyPort: this.client.getActivePort(),
               openTallyCompanies: state.openTallyCompanies || (state.companyName ? [state.companyName] : []),
+              bundleSha256: state.bundleSha256 || undefined,
             }),
           }, 15000);
           if (res.ok) {

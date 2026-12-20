@@ -2137,8 +2137,16 @@ export function createApp(dbPath?: string): express.Express {
     const companyId = targetComp?.id || req.body?.companyId || 'default';
     const resolvedTenantId = targetComp?.tenantId || user?.tenantId || agentAuth.tenantId;
 
+    const isTallyOffline = req.body?.tallyStatus === 'offline';
     if (targetComp?.id) {
-      if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
+      if (isTallyOffline) {
+        if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
+          const syncedName = req.body.companyName.trim();
+          db.prepare("UPDATE companies SET agentStatus = 'offline', tallyName = ?, name = ? WHERE id = ?").run(syncedName, syncedName, targetComp.id);
+        } else {
+          db.prepare("UPDATE companies SET agentStatus = 'offline' WHERE id = ?").run(targetComp.id);
+        }
+      } else if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
         const syncedName = req.body.companyName.trim();
         db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online', tallyName = ?, name = ? WHERE id = ?").run(now, syncedName, syncedName, targetComp.id);
       } else {
@@ -2181,9 +2189,14 @@ export function createApp(dbPath?: string): express.Express {
       ? (db.prepare('SELECT count(*) as cnt FROM stock_items WHERE companyId = ?').get(targetComp.id) as any).cnt
       : (db.prepare('SELECT count(*) as cnt FROM stock_items').get() as any).cnt;
 
-    // Check for pending remote commands for this company or tenant
+    const tenantCompanies = resolvedTenantId
+      ? (db.prepare('SELECT id as companyId, name as companyName, tallyName FROM companies WHERE tenantId = ?').all(resolvedTenantId) as any[])
+      : [];
+
+    // Check for pending remote commands for this company, any company in the tenant, or the tenant itself
     const commandKeys = [
       `agent_commands_${companyId}`,
+      ...tenantCompanies.map((tc) => `agent_commands_${tc.companyId}`),
       targetComp?.tenantId ? `agent_commands_${targetComp.tenantId}` : null,
       resolvedTenantId ? `agent_commands_${resolvedTenantId}` : null,
       'agent_commands_global',
@@ -2202,10 +2215,6 @@ export function createApp(dbPath?: string): express.Express {
         } catch {}
       }
     }
-
-    const tenantCompanies = resolvedTenantId
-      ? (db.prepare('SELECT id as companyId, name as companyName, tallyName FROM companies WHERE tenantId = ?').all(resolvedTenantId) as any[])
-      : [];
 
     const pendingChallanRow = resolvedTenantId
       ? (db.prepare("SELECT count(*) as cnt FROM challans WHERE status = 'queued' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)").get(resolvedTenantId) as any)
@@ -4383,8 +4392,8 @@ export function createApp(dbPath?: string): express.Express {
     const challanDate = body.date || getTodayIST();
     const fySuffix = getFinancialYearShort(compRow?.financialYear || defaultComp?.financialYear, challanDate);
 
-    // Atomic sequence numbering per company & challan type
-    const existingNumbers = db.prepare('SELECT number FROM challans WHERE companyId = ? AND type = ?').all(companyId, challanType) as Array<{ number: string }>;
+    // Atomic sequence numbering per company & challan type (exclude imported Tally Delivery Notes)
+    const existingNumbers = db.prepare("SELECT number FROM challans WHERE companyId = ? AND type = ? AND COALESCE(createdBy, '') != 'tally_sync'").all(companyId, challanType) as Array<{ number: string }>;
     let maxSeq = 45;
     for (const r of existingNumbers) {
       const m = String(r.number || '').match(/\/(\d+)\//);
@@ -4393,7 +4402,7 @@ export function createApp(dbPath?: string): express.Express {
         if (!isNaN(n) && n > maxSeq) maxSeq = n;
       }
     }
-    const nextSeq = Math.max(maxSeq + 1, existingNumbers.length + 46);
+    const nextSeq = maxSeq + 1;
     const autoNumber = `${prefix}/${String(nextSeq).padStart(3, '0')}/${fySuffix}`;
     const resolvedGodownId =
       body.godownId ||
@@ -4509,6 +4518,11 @@ export function createApp(dbPath?: string): express.Express {
           INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
           VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
         `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id);
+        const compTenantRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existing.companyId) as any;
+        const targetTenant = compTenantRow?.tenantId || user?.tenantId;
+        if (targetTenant) {
+          queueAgentCommand(targetTenant, { type: 'SYNC_NOW', companyId: existing.companyId });
+        }
       }
     } else if (prevWasDeducted && !nextIsDeducted) {
       // Reversing an active sales challan to cancelled or draft: restore stock balances and cancel outbox item
@@ -4620,6 +4634,24 @@ export function createApp(dbPath?: string): express.Express {
     const gstAmount = typeof body.gstAmount === 'number' ? Math.round(body.gstAmount) : (body.gstAmount === null ? 0 : null);
     const roundOff = typeof body.roundOff === 'number' ? Math.round(body.roundOff) : (body.roundOff === null ? 0 : null);
 
+    const isEditableNonTally = existing.createdBy !== 'tally_sync' && !String(existing.id).startsWith('ch-tally-');
+    const contentEdited =
+      body.lines !== undefined ||
+      body.partyId !== undefined ||
+      body.godownId !== undefined ||
+      body.date !== undefined ||
+      body.number !== undefined ||
+      body.type !== undefined ||
+      body.roundOff !== undefined ||
+      body.gstAmount !== undefined ||
+      body.narration !== undefined ||
+      body.vehicleNo !== undefined;
+    const requeueForSync = isEditableNonTally && contentEdited && (newStatus === 'queued' || newStatus === 'synced' || newStatus === 'failed');
+    const effectiveStatus = requeueForSync ? 'queued' : newStatus;
+    const effectiveFailureReason = requeueForSync
+      ? null
+      : (body.failureReason !== undefined ? (body.failureReason || null) : existing.failureReason);
+
     db.prepare(`
       UPDATE challans
       SET type = COALESCE(?, type),
@@ -4634,8 +4666,8 @@ export function createApp(dbPath?: string): express.Express {
           lrNo = COALESCE(?, lrNo),
           transporter = COALESCE(?, transporter),
           narration = COALESCE(?, narration),
-          status = COALESCE(?, status),
-          failureReason = COALESCE(?, failureReason)
+          status = ?,
+          failureReason = ?
       WHERE id = ?
     `).run(
       body.type ?? null,
@@ -4650,10 +4682,28 @@ export function createApp(dbPath?: string): express.Express {
       body.lrNo !== undefined ? (body.lrNo || null) : null,
       body.transporter !== undefined ? (body.transporter || null) : null,
       body.narration !== undefined ? (body.narration || null) : null,
-      body.status ?? null,
-      body.failureReason !== undefined ? (body.failureReason || null) : null,
+      effectiveStatus,
+      effectiveFailureReason,
       req.params.id
     );
+
+    if (requeueForSync) {
+      const actionPayload = JSON.stringify({ action: existing.status === 'synced' ? 'Alter' : 'Create' });
+      const existingOutboxRow = db.prepare("SELECT id FROM outbox_items WHERE refId = ? AND kind = 'challan' ORDER BY rowid DESC LIMIT 1").get(req.params.id) as any;
+      if (existingOutboxRow?.id) {
+        db.prepare("UPDATE outbox_items SET status = 'queued', lastError = NULL, payload = ? WHERE id = ?").run(actionPayload, existingOutboxRow.id);
+      } else {
+        db.prepare(`
+          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
+          VALUES (?, ?, 'challan', ?, 'queued', 1, NULL, ?)
+        `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id, actionPayload);
+      }
+      const compTenantRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existing.companyId) as any;
+      const targetTenant = compTenantRow?.tenantId || user?.tenantId;
+      if (targetTenant) {
+        queueAgentCommand(targetTenant, { type: 'SYNC_NOW', companyId: existing.companyId });
+      }
+    }
 
     const actorId = user?.id || 'staff';
     db.prepare(`
@@ -6667,17 +6717,35 @@ export function createApp(dbPath?: string): express.Express {
     let challanQuery = "SELECT * FROM challans WHERE status = 'queued'";
     let outboxQuery = "SELECT * FROM outbox_items WHERE status = 'queued' AND kind IN ('stock_item', 'party', 'ledger', 'stock_journal', 'voucher')";
     const params: any[] = [];
+    let challanOutboxQuery = "SELECT id, refId, payload FROM outbox_items WHERE status = 'queued' AND kind = 'challan'";
     if (companyId && companyId !== 'all') {
       challanQuery += ' AND companyId = ?';
       outboxQuery += ' AND companyId = ?';
+      challanOutboxQuery += ' AND companyId = ?';
       params.push(companyId);
     } else if (scopedTenantId) {
       challanQuery += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
       outboxQuery += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
+      challanOutboxQuery += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
       params.push(scopedTenantId);
     }
     const challanRows = db.prepare(challanQuery).all(...params) as any[];
     const allOutboxRows = db.prepare(outboxQuery).all(...params) as any[];
+    const challanOutboxRows = db.prepare(challanOutboxQuery).all(...params) as any[];
+    const challanOutboxMap = new Map<string, { outboxId: string; action?: string }>();
+    for (const o of challanOutboxRows) {
+      if (!o.refId) continue;
+      let action: string | undefined;
+      if (o.payload) {
+        try {
+          const parsed = JSON.parse(o.payload);
+          if (parsed?.action === 'Alter' || parsed?.action === 'Create') {
+            action = parsed.action;
+          }
+        } catch {}
+      }
+      challanOutboxMap.set(o.refId, { outboxId: o.id, action });
+    }
     const companyRows = db.prepare('SELECT id, name, tallyName FROM companies').all() as Array<{ id: string; name: string; tallyName?: string }>;
     const partyRows = db.prepare('SELECT id, name FROM parties').all() as Array<{ id: string; name: string }>;
     const godownRows = db.prepare('SELECT id, name FROM godowns').all() as Array<{ id: string; name: string }>;
@@ -6792,9 +6860,12 @@ export function createApp(dbPath?: string): express.Express {
         };
       }) : [];
       const partyName = partyNameMap.get(r.partyId) || r.partyId;
+      const outboxMeta = challanOutboxMap.get(r.id);
       return {
         ...r,
         kind: 'challan',
+        outboxId: outboxMeta?.outboxId,
+        action: outboxMeta?.action,
         companyName: companyNameMap.get(r.companyId),
         partyName,
         godownName: r.godownId ? (godownNameMap.get(r.godownId) || 'Main Location') : 'Main Location',
@@ -6862,18 +6933,14 @@ export function createApp(dbPath?: string): express.Express {
         challanId
       );
     }
-    if (outboxId) {
-      db.prepare('UPDATE outbox_items SET status = ?, lastError = ? WHERE id = ?').run(
-        nextStatus,
-        failureReason || null,
-        outboxId
-      );
-    } else if (targetId) {
+    const matchOutboxId = outboxId || targetId;
+    const matchRefId = challanId || targetId;
+    if (matchOutboxId || matchRefId) {
       db.prepare('UPDATE outbox_items SET status = ?, lastError = ? WHERE id = ? OR refId = ?').run(
         nextStatus,
         failureReason || null,
-        targetId,
-        targetId
+        matchOutboxId,
+        matchRefId
       );
     }
     res.json({ success: true, challanId: targetId, outboxId: outboxId || targetId, status: nextStatus });
