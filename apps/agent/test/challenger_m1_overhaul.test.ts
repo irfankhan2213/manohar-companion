@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import fs from 'fs';
 import { AddressInfo } from 'net';
@@ -270,6 +271,46 @@ describe('CHALLENGER M1-1: Desktop Tally Connector Empirical Verification', () =
       const client = new TallyClient({ url: `http://127.0.0.1:${serverPort}`, timeoutMs: 1000 });
       const discovered = await client.discoverActivePort();
       expect(discovered).toBeNull();
+    });
+
+    it('recovers complete XML envelope when Content-Length mismatches and socket closes early', async () => {
+      const tcpServer = net.createServer((socket) => {
+        socket.once('data', () => {
+          const body = '<ENVELOPE><BODY><DATA><COMPANYNAME>Broken CL Co</COMPANYNAME></DATA></BODY></ENVELOPE>';
+          socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 9999\r\n\r\n${body}`);
+          socket.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => tcpServer.listen(0, '127.0.0.1', () => resolve()));
+      const port = (tcpServer.address() as AddressInfo).port;
+      try {
+        const client = new TallyClient({ url: `http://127.0.0.1:${port}`, timeoutMs: 3000 });
+        const info = await client.getCompanyInfo();
+        expect(info.name).toBe('Broken CL Co');
+      } finally {
+        await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+      }
+    });
+
+    it('falls back to raw TCP when HTTP response headers are malformed', async () => {
+      const tcpServer = net.createServer((socket) => {
+        socket.once('data', () => {
+          const body = '<ENVELOPE><BODY><DATA><COMPANYNAME>Raw Tcp Co</COMPANYNAME></DATA></BODY></ENVELOPE>';
+          socket.write(`HTTP/1.1 200 OK\r\nBad\x00Header: x\r\n\r\n${body}`);
+          socket.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => tcpServer.listen(0, '127.0.0.1', () => resolve()));
+      const port = (tcpServer.address() as AddressInfo).port;
+      try {
+        const client = new TallyClient({ url: `http://127.0.0.1:${port}`, timeoutMs: 3000 });
+        const info = await client.getCompanyInfo();
+        expect(info.name).toBe('Raw Tcp Co');
+      } finally {
+        await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+      }
     });
   });
 

@@ -663,6 +663,14 @@ export function parseVoucherImportResponse(xmlString: string): VoucherImportResu
       .filter(Boolean);
     if (errMatches.length > 0) lineErrors = errMatches.join('; ');
   }
+  if (lineErrors) {
+    lineErrors = lineErrors
+      .replace(/&apos;/gi, "'")
+      .replace(/&quot;/gi, '"')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&amp;/gi, '&');
+  }
 
   return {
     success: errors === 0 && (created > 0 || altered > 0),

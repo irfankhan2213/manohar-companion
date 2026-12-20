@@ -816,4 +816,117 @@ describe('Sync Engine', () => {
       if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
     }
   });
+
+  it('retries challan without SVCURRENTCOMPANY when single matching company is open, and keeps queued when SVCurrentCompany still fails', async () => {
+    const store = new StateStore(testStatePath);
+    const client = new TallyClient({ mock: true });
+    const pushedXmls: string[] = [];
+    const ackBodies: any[] = [];
+
+    client.postVoucher = async (xml: string) => {
+      pushedXmls.push(xml);
+      if (xml.includes('<SVCURRENTCOMPANY>')) {
+        return {
+          success: false,
+          created: 0,
+          altered: 0,
+          errors: 1,
+          message: "Could not set 'SVCurrentCompany' to '1234 (M T M)'",
+        };
+      }
+      return { success: true, created: 1, altered: 0, errors: 0, message: '' };
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/sync/pull')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'ch-sv-single',
+              outboxId: 'out-sv-single',
+              kind: 'challan',
+              type: 'delivery',
+              number: 'DC/427/26-27',
+              companyName: '1234 (M T M)',
+              partyName: 'Guru Nanak Sewing Machine',
+              date: '2026-12-12',
+              lines: [{ itemName: 'BROTHER TA-1', qty: 1, unit: 'pcs', rate: 0 }],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/api/sync/ack')) {
+        ackBodies.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      return originalFetch(url, init);
+    };
+
+    try {
+      const engine = new SyncEngine({
+        client,
+        store,
+        cloudUrl: 'https://test-cloud.example.com',
+        companyId: 'c-1',
+        agentSecretKey: 'secret-key-1',
+      });
+
+      // Single matching open company: retries without SVCURRENTCOMPANY and succeeds
+      await engine.pullOutboxFromCloud('c-1', undefined, ['1234 (M T M)']);
+      expect(pushedXmls.length).toBe(2);
+      expect(pushedXmls[0]).toContain('<SVCURRENTCOMPANY>1234 (M T M)</SVCURRENTCOMPANY>');
+      expect(pushedXmls[1]).not.toContain('<SVCURRENTCOMPANY>');
+      expect(ackBodies[0]).toMatchObject({ challanId: 'ch-sv-single', status: 'synced' });
+
+      // Multiple open companies: does not drop SVCURRENTCOMPANY, keeps queued instead of failed
+      pushedXmls.length = 0;
+      ackBodies.length = 0;
+      await engine.pullOutboxFromCloud('c-1', undefined, ['1234 (M T M)', 'Chinese  Parts(M T M)']);
+      expect(pushedXmls.length).toBe(1);
+      expect(ackBodies[0]).toMatchObject({ challanId: 'ch-sv-single', status: 'queued' });
+      expect(ackBodies[0].failureReason).toContain('Waiting: open company');
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (fs.existsSync(testStatePath)) fs.unlinkSync(testStatePath);
+      const bakPath = `${testStatePath}.bak`;
+      if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+    }
+  });
+
+  it('bisects a failing date range in getAllVouchersChunked and merges results', async () => {
+    const client = new TallyClient({ mock: false });
+    const calls: string[] = [];
+
+    client.getAllVouchers = async (_min, _comp, fromDate, toDate) => {
+      const key = `${fromDate}-${toDate}`;
+      calls.push(key);
+      if (fromDate === '20260401' && toDate === '20260430') {
+        throw new Error('Tally HTTP response interrupted');
+      }
+      return {
+        vouchers: [
+          {
+            id: `v-${key}`,
+            masterId: key,
+            voucherType: 'Receipt',
+            voucherNumber: key,
+            date: `${fromDate!.slice(0, 4)}-${fromDate!.slice(4, 6)}-${fromDate!.slice(6, 8)}`,
+            amount: 10000,
+          } as any,
+        ],
+        maxAlterId: fromDate === '20260401' ? 10 : 20,
+      };
+    };
+
+    const res = await client.getAllVouchersChunked(0, '1234 (M T M)', ['Receipt'], [
+      { fromDate: '20260401', toDate: '20260430', voucherTypes: ['Receipt'] },
+    ]);
+
+    expect(calls).toEqual(['20260401-20260430', '20260401-20260415', '20260416-20260430']);
+    expect(res.vouchers.map((v) => v.id)).toEqual(['v-20260401-20260415', 'v-20260416-20260430']);
+    expect(res.maxAlterId).toBe(20);
+  });
 });

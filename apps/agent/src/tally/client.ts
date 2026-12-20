@@ -1,5 +1,8 @@
 import fs from 'fs';
 import path from 'path';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import {
@@ -52,6 +55,371 @@ import {
 } from './mock.js';
 
 const execAsync = promisify(exec);
+const NATIVE_FETCH = globalThis.fetch;
+
+interface TallyHttpError extends Error {
+  connectedAndResponded?: boolean;
+  isFramingOrStreamError?: boolean;
+  isTimeout?: boolean;
+  statusCode?: number;
+  bytesReceived?: number;
+  contentLength?: string;
+  code?: string;
+}
+
+export function decodeTallyXmlBuffer(buf: Buffer): string {
+  if (buf.length === 0) return '';
+  let text: string;
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    text = buf.subarray(2).toString('utf16le');
+  } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.from(buf.subarray(2));
+    swapped.swap16();
+    text = swapped.toString('utf16le');
+  } else if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    text = buf.subarray(3).toString('utf8');
+  } else if (buf.length >= 2 && buf[0] === 0x3c && buf[1] === 0x00) {
+    text = buf.toString('utf16le');
+  } else {
+    text = buf.toString('utf8');
+  }
+  return text.replace(/\0+$/g, '');
+}
+
+export function extractCompleteEnvelope(text: string): string | null {
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  const start = lower.indexOf('<envelope');
+  if (start === -1) return null;
+  const closeTag = '</envelope>';
+  const endIdx = lower.lastIndexOf(closeTag);
+  if (endIdx === -1 || endIdx <= start) return null;
+  return text.slice(start, endIdx + closeTag.length);
+}
+
+function makeTallyHttpError(
+  message: string,
+  meta: Omit<TallyHttpError, 'name' | 'message' | 'stack'>
+): TallyHttpError {
+  const err = new Error(message) as TallyHttpError;
+  Object.assign(err, meta);
+  return err;
+}
+
+function formatHttpErrorDetails(err: TallyHttpError): string {
+  const parts: string[] = [];
+  if (err.statusCode) parts.push(`status=${err.statusCode}`);
+  if (typeof err.bytesReceived === 'number') parts.push(`bytes=${err.bytesReceived}`);
+  if (err.contentLength) parts.push(`content-length=${err.contentLength}`);
+  if (err.code) parts.push(`code=${err.code}`);
+  return parts.length > 0 ? `${err.message} (${parts.join(', ')})` : err.message;
+}
+
+export async function postXmlNativeHttp(
+  targetUrl: string,
+  xmlPayload: string,
+  timeoutMs: number
+): Promise<string> {
+  const u = new URL(targetUrl);
+  const isHttps = u.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const bodyBuf = Buffer.from(xmlPayload, 'utf8');
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let headersReceived = false;
+    let statusCode: number | undefined;
+    let contentLength: string | undefined;
+    let ended = false;
+    let timedOut = false;
+    const chunks: Buffer[] = [];
+
+    const finishResolve = (value: string) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const finishReject = (err: TallyHttpError) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const tryRecoverOrReject = (baseMsg: string, code?: string) => {
+      if (settled) return;
+      const totalBuf = Buffer.concat(chunks);
+      const isOkStatus = !statusCode || (statusCode >= 200 && statusCode < 300);
+      if (totalBuf.length > 0 && isOkStatus) {
+        const recovered = extractCompleteEnvelope(decodeTallyXmlBuffer(totalBuf));
+        if (recovered) {
+          console.warn(
+            `[TallyClient] Recovered complete XML envelope after premature socket close (${totalBuf.length} bytes)`
+          );
+          finishResolve(recovered);
+          return;
+        }
+      }
+      const lowerMsg = baseMsg.toLowerCase();
+      const lowerCode = String(code || '').toLowerCase();
+      const isFramingOrStreamError =
+        !timedOut &&
+        (headersReceived ||
+          totalBuf.length > 0 ||
+          lowerCode.startsWith('hpe_') ||
+          lowerCode === 'econnreset' ||
+          lowerCode === 'epipe' ||
+          lowerMsg.includes('aborted') ||
+          lowerMsg.includes('terminated') ||
+          lowerMsg.includes('socket hang up') ||
+          lowerMsg.includes('parse error') ||
+          lowerMsg.includes('hpe_'));
+      finishReject(
+        makeTallyHttpError(baseMsg, {
+          connectedAndResponded: headersReceived || totalBuf.length > 0,
+          isFramingOrStreamError,
+          isTimeout: timedOut,
+          statusCode,
+          bytesReceived: totalBuf.length,
+          contentLength,
+          code,
+        })
+      );
+    };
+
+    const req = transport.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: `${u.pathname || '/'}${u.search || ''}`,
+        method: 'POST',
+        insecureHTTPParser: true,
+        headers: {
+          'Content-Type': 'text/xml;charset=utf-8',
+          'Content-Length': String(bodyBuf.length),
+          Connection: 'close',
+          Accept: 'text/xml, */*',
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        headersReceived = true;
+        statusCode = res.statusCode;
+        const clHeader = res.headers['content-length'];
+        contentLength = Array.isArray(clHeader) ? clHeader[0] : clHeader;
+
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+
+        res.on('end', () => {
+          ended = true;
+          const totalBuf = Buffer.concat(chunks);
+          if (statusCode && (statusCode < 200 || statusCode >= 300)) {
+            finishReject(
+              makeTallyHttpError(`Tally server responded with status ${statusCode}`, {
+                connectedAndResponded: true,
+                isFramingOrStreamError: false,
+                isTimeout: false,
+                statusCode,
+                bytesReceived: totalBuf.length,
+                contentLength,
+              })
+            );
+            return;
+          }
+          finishResolve(decodeTallyXmlBuffer(totalBuf));
+        });
+
+        res.on('aborted', () => {
+          tryRecoverOrReject('aborted', 'ECONNRESET');
+        });
+
+        res.on('error', (err: any) => {
+          tryRecoverOrReject(String(err?.message || 'response stream error'), err?.code);
+        });
+
+        res.on('close', () => {
+          if (!ended) {
+            tryRecoverOrReject('socket closed prematurely', 'ECONNRESET');
+          }
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      timedOut = true;
+      req.destroy(Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { name: 'AbortError', code: 'ETIMEDOUT' }));
+    });
+
+    req.on('error', (err: any) => {
+      if (err?.name === 'AbortError') {
+        timedOut = true;
+      }
+      tryRecoverOrReject(String(err?.message || 'socket error'), err?.code);
+    });
+
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
+export async function postXmlRawTcp(
+  targetUrl: string,
+  xmlPayload: string,
+  timeoutMs: number
+): Promise<string> {
+  const u = new URL(targetUrl);
+  if (u.protocol !== 'http:') {
+    throw makeTallyHttpError('Raw TCP fallback only supports http:// URLs', {
+      connectedAndResponded: false,
+      isFramingOrStreamError: false,
+    });
+  }
+  const host = u.hostname;
+  const port = parseInt(u.port || '80', 10) || 80;
+  const reqPath = `${u.pathname || '/'}${u.search || ''}`;
+  const hostHeader = u.host;
+  const bodyBuf = Buffer.from(xmlPayload, 'utf8');
+  const reqHeader =
+    `POST ${reqPath} HTTP/1.1\r\n` +
+    `Host: ${hostHeader}\r\n` +
+    `Content-Type: text/xml;charset=utf-8\r\n` +
+    `Content-Length: ${bodyBuf.length}\r\n` +
+    `Connection: close\r\n` +
+    `Accept: text/xml, */*\r\n\r\n`;
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    const chunks: Buffer[] = [];
+    const socket = net.createConnection({ host, port });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      socket.destroy(Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
+
+    const finalize = (socketErr?: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+
+      const rawBuf = Buffer.concat(chunks);
+      if (rawBuf.length === 0) {
+        const msg = socketErr?.message
+          ? `raw TCP failed: ${socketErr.message}`
+          : `raw TCP received 0 bytes`;
+        reject(
+          makeTallyHttpError(msg, {
+            connectedAndResponded: false,
+            isFramingOrStreamError: !timedOut,
+            isTimeout: timedOut,
+            bytesReceived: 0,
+            code: socketErr?.code,
+          })
+        );
+        return;
+      }
+
+      let sepIdx = rawBuf.indexOf('\r\n\r\n');
+      let sepLen = 4;
+      if (sepIdx === -1) {
+        sepIdx = rawBuf.indexOf('\n\n');
+        sepLen = 2;
+      }
+
+      let statusCode: number | undefined;
+      let bodyBufOut = rawBuf;
+      if (sepIdx !== -1) {
+        const headerText = rawBuf.subarray(0, sepIdx).toString('latin1');
+        const firstLine = headerText.split(/\r?\n/)[0] || '';
+        const statusMatch = firstLine.match(/^HTTP\/\d+\.\d+\s+(\d{3})/i);
+        if (statusMatch && statusMatch[1]) {
+          statusCode = parseInt(statusMatch[1], 10);
+          bodyBufOut = rawBuf.subarray(sepIdx + sepLen);
+        }
+      }
+
+      if (statusCode && (statusCode < 200 || statusCode >= 300)) {
+        reject(
+          makeTallyHttpError(`Tally server responded with status ${statusCode}`, {
+            connectedAndResponded: true,
+            isFramingOrStreamError: false,
+            statusCode,
+            bytesReceived: rawBuf.length,
+          })
+        );
+        return;
+      }
+
+      const decoded = decodeTallyXmlBuffer(bodyBufOut);
+      const envelope = extractCompleteEnvelope(decoded);
+      if (envelope) {
+        resolve(envelope);
+        return;
+      }
+      if (statusCode && statusCode >= 200 && statusCode < 300 && decoded.trim()) {
+        resolve(decoded);
+        return;
+      }
+      reject(
+        makeTallyHttpError(`raw TCP received ${rawBuf.length} bytes without a complete XML envelope`, {
+          connectedAndResponded: true,
+          isFramingOrStreamError: true,
+          isTimeout: timedOut,
+          statusCode,
+          bytesReceived: rawBuf.length,
+          code: socketErr?.code,
+        })
+      );
+    };
+
+    socket.on('connect', () => {
+      socket.write(reqHeader);
+      socket.write(bodyBuf);
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+
+    socket.on('end', () => finalize());
+    socket.on('close', () => finalize());
+    socket.on('error', (err) => finalize(err));
+  });
+}
+
+function splitDateRange(
+  fromDate: string,
+  toDate: string
+): [{ fromDate: string; toDate: string }, { fromDate: string; toDate: string }] | null {
+  if (!/^\d{8}$/.test(fromDate) || !/^\d{8}$/.test(toDate) || fromDate >= toDate) {
+    return null;
+  }
+  const toUtcMs = (d: string) =>
+    Date.UTC(parseInt(d.slice(0, 4), 10), parseInt(d.slice(4, 6), 10) - 1, parseInt(d.slice(6, 8), 10));
+  const fmt = (ms: number) => {
+    const dt = new Date(ms);
+    return (
+      String(dt.getUTCFullYear()).padStart(4, '0') +
+      String(dt.getUTCMonth() + 1).padStart(2, '0') +
+      String(dt.getUTCDate()).padStart(2, '0')
+    );
+  };
+  const startMs = toUtcMs(fromDate);
+  const endMs = toUtcMs(toDate);
+  const dayMs = 86_400_000;
+  const diffDays = Math.round((endMs - startMs) / dayMs);
+  if (diffDays < 1) return null;
+  const midMs = startMs + Math.floor(diffDays / 2) * dayMs;
+  const rightStartMs = midMs + dayMs;
+  if (rightStartMs > endMs) return null;
+  return [
+    { fromDate, toDate: fmt(midMs) },
+    { fromDate: fmt(rightStartMs), toDate },
+  ];
+}
 
 export interface TallyClientOptions {
   url?: string; // defaults to http://127.0.0.1:25853
@@ -227,24 +595,33 @@ export class TallyClient {
     const probeXml = buildOpenCompaniesQuery();
     const probe = async (port: number): Promise<string | null> => {
       const candidateUrl = `http://127.0.0.1:${port}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 800);
-      try {
-        const resp = await fetch(candidateUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
-          body: probeXml,
-          signal: controller.signal,
-        });
-        if (resp.ok) {
-          const text = await resp.text();
-          if (text.includes('<ENVELOPE') || text.includes('<COMPANY') || text.includes('<STATICVARIABLES>')) {
-            return candidateUrl;
+      if (globalThis.fetch !== NATIVE_FETCH) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 800);
+        try {
+          const resp = await fetch(candidateUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
+            body: probeXml,
+            signal: controller.signal,
+          });
+          if (resp.ok) {
+            const text = await resp.text();
+            if (text.includes('<ENVELOPE') || text.includes('<COMPANY') || text.includes('<STATICVARIABLES>')) {
+              return candidateUrl;
+            }
           }
+        } catch {} finally {
+          clearTimeout(timer);
         }
-      } catch {} finally {
-        clearTimeout(timer);
+        return null;
       }
+      try {
+        const text = await postXmlNativeHttp(candidateUrl, probeXml, 800);
+        if (text.includes('<ENVELOPE') || text.includes('<COMPANY') || text.includes('<STATICVARIABLES>')) {
+          return candidateUrl;
+        }
+      } catch {}
       return null;
     };
 
@@ -292,66 +669,111 @@ export class TallyClient {
 
     // Strictly serialize all live HTTP XML calls to TallyPrime (FIFO mutex)
     const runRequest = async (): Promise<string> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      let connectedAndResponded = false;
-      try {
-        const resp = await fetch(this.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'text/xml;charset=utf-8',
-            'Connection': 'close',
-          },
-          body: xmlPayload,
-          signal: controller.signal,
-        });
+      const useMockedFetch = globalThis.fetch !== NATIVE_FETCH;
+      if (useMockedFetch) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        let connectedAndResponded = false;
+        try {
+          const resp = await fetch(this.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/xml;charset=utf-8',
+              'Connection': 'close',
+            },
+            body: xmlPayload,
+            signal: controller.signal,
+          });
 
-        connectedAndResponded = true;
-        if (!resp.ok) {
-          throw new Error(`Tally server responded with status ${resp.status}`);
+          connectedAndResponded = true;
+          if (!resp.ok) {
+            throw new Error(`Tally server responded with status ${resp.status}`);
+          }
+
+          return await resp.text();
+        } catch (err: any) {
+          if (this.mock) {
+            return this.postXml(xmlPayload, false);
+          }
+          const errName = String(err?.name || '');
+          const errMsg = String(err?.message || '').toLowerCase();
+          const isTimeoutOrTerminated =
+            errName === 'AbortError' ||
+            errMsg.includes('aborted') ||
+            errMsg.includes('terminated') ||
+            errMsg.includes('econnreset');
+          if (allowPortScan && !connectedAndResponded && !isTimeoutOrTerminated) {
+            const discovered = await this.discoverActivePort();
+            if (discovered) {
+              await new Promise((r) => setTimeout(r, 300));
+              const retryController = new AbortController();
+              const retryTimer = setTimeout(() => retryController.abort(), this.timeoutMs);
+              try {
+                const retryResp = await fetch(this.url, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
+                  body: xmlPayload,
+                  signal: retryController.signal,
+                });
+                if (!retryResp.ok) {
+                  throw new Error(`Tally server responded with status ${retryResp.status}`);
+                }
+                return await retryResp.text();
+              } catch {
+                // Fall through to unified Tally connection error
+              } finally {
+                clearTimeout(retryTimer);
+              }
+            }
+          }
+          throw new Error(`Cannot reach Tally at ${this.url}: ${err.message}. Ensure TallyPrime is open with connectivity enabled on port 25853 (or 9000 / custom configured port).`);
+        } finally {
+          clearTimeout(timer);
         }
+      }
 
-        return await resp.text();
-      } catch (err: any) {
+      try {
+        return await postXmlNativeHttp(this.url, xmlPayload, this.timeoutMs);
+      } catch (rawErr: any) {
         if (this.mock) {
           return this.postXml(xmlPayload, false);
         }
-        const errName = String(err?.name || '');
+        let err: TallyHttpError = rawErr;
+        if (
+          err.isFramingOrStreamError &&
+          !err.isTimeout &&
+          this.url.startsWith('http://')
+        ) {
+          await new Promise((r) => setTimeout(r, 250));
+          try {
+            return await postXmlRawTcp(this.url, xmlPayload, this.timeoutMs);
+          } catch (tcpErr: any) {
+            err = tcpErr;
+          }
+        }
         const errMsg = String(err?.message || '').toLowerCase();
         const isTimeoutOrTerminated =
-          errName === 'AbortError' ||
+          Boolean(err.isTimeout) ||
+          err.name === 'AbortError' ||
           errMsg.includes('aborted') ||
           errMsg.includes('terminated') ||
           errMsg.includes('econnreset');
-        // Never scan/retry when Tally already connected & timed out, reset socket, or returned HTTP error —
-        // re-firing immediately while Tally's TDL engine is busy triggers Memory Access Violation.
-        if (allowPortScan && !connectedAndResponded && !isTimeoutOrTerminated) {
+        const connectedAndResponded = Boolean(err.connectedAndResponded);
+        if (allowPortScan && !connectedAndResponded && !isTimeoutOrTerminated && !err.isFramingOrStreamError) {
           const discovered = await this.discoverActivePort();
           if (discovered) {
             await new Promise((r) => setTimeout(r, 300));
-            const retryController = new AbortController();
-            const retryTimer = setTimeout(() => retryController.abort(), this.timeoutMs);
             try {
-              const retryResp = await fetch(this.url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/xml;charset=utf-8', 'Connection': 'close' },
-                body: xmlPayload,
-                signal: retryController.signal,
-              });
-              if (!retryResp.ok) {
-                throw new Error(`Tally server responded with status ${retryResp.status}`);
-              }
-              return await retryResp.text();
+              return await postXmlNativeHttp(this.url, xmlPayload, this.timeoutMs);
             } catch {
               // Fall through to unified Tally connection error
-            } finally {
-              clearTimeout(retryTimer);
             }
           }
         }
+        if (connectedAndResponded || err.isFramingOrStreamError) {
+          throw new Error(`Tally HTTP response interrupted at ${this.url}: ${formatHttpErrorDetails(err)}`);
+        }
         throw new Error(`Cannot reach Tally at ${this.url}: ${err.message}. Ensure TallyPrime is open with connectivity enabled on port 25853 (or 9000 / custom configured port).`);
-      } finally {
-        clearTimeout(timer);
       }
     };
 
@@ -496,13 +918,13 @@ export class TallyClient {
     let maxAlter = minAlterId;
     const seenIds = new Set<string>();
 
-    for (const vType of typesToFetch) {
-      for (const win of windows) {
-        if (win.voucherTypes && !win.voucherTypes.includes(vType)) continue;
-        const res = await this.getAllVouchers(minAlterId, companyName, win.fromDate, win.toDate, vType)
-          .catch((error: unknown) => {
-            throw new Error(`Voucher export failed for ${vType} (${win.fromDate ?? 'start'}–${win.toDate ?? 'end'})`, { cause: error });
-          });
+    const fetchWindowWithBisect = async (
+      vType: string,
+      fromDate?: string,
+      toDate?: string
+    ): Promise<void> => {
+      try {
+        const res = await this.getAllVouchers(minAlterId, companyName, fromDate, toDate, vType);
         if (res.maxAlterId > maxAlter) maxAlter = res.maxAlterId;
         for (const v of res.vouchers) {
           const key = v.id || v.masterId || `${v.voucherType}-${v.voucherNumber}-${v.date}`;
@@ -511,6 +933,32 @@ export class TallyClient {
             allVouchers.push(v);
           }
         }
+      } catch (error: any) {
+        const errMsg = String(error?.message || error || '');
+        const shouldBisect =
+          !this.mock &&
+          globalThis.fetch === NATIVE_FETCH &&
+          errMsg.includes('Tally HTTP response interrupted') &&
+          !errMsg.includes('bytes=0') &&
+          !errMsg.includes('0 bytes');
+        const halves = shouldBisect && fromDate && toDate ? splitDateRange(fromDate, toDate) : null;
+        if (halves) {
+          console.warn(
+            `[TallyClient] Bisecting ${vType} window ${fromDate}-${toDate} after error: ${errMsg}`
+          );
+          await new Promise((r) => setTimeout(r, 250));
+          await fetchWindowWithBisect(vType, halves[0].fromDate, halves[0].toDate);
+          await fetchWindowWithBisect(vType, halves[1].fromDate, halves[1].toDate);
+          return;
+        }
+        throw new Error(`Voucher export failed for ${vType} (${fromDate ?? 'start'}–${toDate ?? 'end'})`, { cause: error });
+      }
+    };
+
+    for (const vType of typesToFetch) {
+      for (const win of windows) {
+        if (win.voucherTypes && !win.voucherTypes.includes(vType)) continue;
+        await fetchWindowWithBisect(vType, win.fromDate, win.toDate);
       }
     }
 

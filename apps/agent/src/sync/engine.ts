@@ -694,12 +694,9 @@ export class SyncEngine {
           if (fallbackInfo?.name) openNames.push(fallbackInfo.name);
         }
         if (openNames.length === 0) {
-          const cached = this.store.get().openTallyCompanies || (this.store.get().companyName ? [this.store.get().companyName!] : []);
-          openNames.push(...cached);
+          return 0;
         }
-        if (openNames.length > 0) {
-          this.store.update({ openTallyCompanies: openNames });
-        }
+        this.store.update({ openTallyCompanies: openNames });
         return await this.pullOutboxFromCloud('all', undefined, openNames);
       } catch {
         return 0;
@@ -1040,6 +1037,11 @@ export class SyncEngine {
 
     const openList = openCompanyNames || this.store.get().openTallyCompanies || (overrideCompanyName ? [overrideCompanyName] : []);
 
+    const isSvCompanyError = (msg?: string): boolean => {
+      const m = String(msg || '').replace(/&apos;/gi, "'").toLowerCase();
+      return m.includes("could not set 'svcurrentcompany'") || m.includes('svcurrentcompany');
+    };
+
     for (const item of queuedItems) {
       try {
         const formattedDate = item.date
@@ -1172,6 +1174,16 @@ export class SyncEngine {
               result = await this.pushDeliveryChallan({ ...challanParams, action: 'Create' });
             }
           }
+          if ((!result.success || result.errors > 0) && isSvCompanyError(result.message)) {
+            if (
+              openList.length === 1 &&
+              openList[0] &&
+              normalizeTallyCompanyName(openList[0]) === normalizeTallyCompanyName(targetCompanyName || '')
+            ) {
+              console.warn(`[SyncEngine] Retrying challan ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+              result = await this.pushDeliveryChallan({ ...challanParams, companyName: undefined });
+            }
+          }
         } else {
           // Universal Voucher write (Receipt, Payment, Sales, Purchase, Journal) - Livekeeping Parity
           await this.ensureLedgersCached(targetCompanyName);
@@ -1218,7 +1230,19 @@ export class SyncEngine {
           errMsgLower.includes('duplicate guid') ||
           errMsgLower.includes('already exists') ||
           errMsgLower.includes('remoteid already exists');
-        const status = (result.success && result.errors === 0) || isAlreadyImportedDuplicate ? 'synced' : 'failed';
+        const isWaitingCompany = (!result.success || result.errors > 0) && isSvCompanyError(result.message);
+        const status =
+          (result.success && result.errors === 0) || isAlreadyImportedDuplicate
+            ? 'synced'
+            : isWaitingCompany
+              ? 'queued'
+              : 'failed';
+        const failureReason =
+          status === 'failed'
+            ? result.message || 'Tally XML import error'
+            : status === 'queued'
+              ? `Waiting: open company "${item.companyName || targetCompanyName}" in TallyPrime`
+              : null;
         await fetchWithTimeout(`${this.cloudUrl}/api/sync/ack`, {
           method: 'POST',
           headers: {
@@ -1231,7 +1255,7 @@ export class SyncEngine {
             voucherId: item.id,
             kind: item.kind || 'challan',
             status,
-            failureReason: status === 'failed' ? result.message || 'Tally XML import error' : null,
+            failureReason,
           }),
         }, 15000);
 
@@ -1242,6 +1266,7 @@ export class SyncEngine {
         // If Tally is temporarily unreachable/busy, leave queued so next poll retries automatically
         const isTransientNetworkError =
           msg.includes('Cannot reach Tally') ||
+          msg.includes('Tally HTTP response interrupted') ||
           msg.includes('ECONNREFUSED') ||
           msg.includes('ETIMEDOUT') ||
           msg.includes('aborted');
