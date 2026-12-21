@@ -8,7 +8,7 @@ services:
     environment:
       - CLOUD_URL=https://manohar.evolveexpert.com
       - COMPANY_ID=c-1793000752410
-      - AGENT_KEY=agt_a060dc3b5a57140ec88d95e9e7de47e0294fde6025bbaf77
-      - TALLY_URL=http://host.docker.internal:9000
+      - AGENT_KEY=${AGENT_KEY:-REPLACE_WITH_AGENT_SECRET_KEY}
+      - TALLY_URL=${TALLY_URL:-http://host.docker.internal:25853}
     extra_hosts:
       - "host.docker.internal:host-gateway"

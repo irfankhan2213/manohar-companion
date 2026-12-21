@@ -33,6 +33,58 @@ import {
   UniversalVoucherLedgerEntry,
 } from '../tally/templates.js';
 
+export const AGENT_VERSION = '1.5.0';
+
+function normalizeCloudUrl(url?: string): string | undefined {
+  if (!url || typeof url !== 'string') return undefined;
+  const trimmed = url.trim().replace(/\/+$/, '');
+  return trimmed || undefined;
+}
+
+function isSvCurrentCompanyError(msg?: string): boolean {
+  const m = String(msg || '').replace(/&apos;/gi, "'").toLowerCase();
+  return m.includes("could not set 'svcurrentcompany'") || m.includes('svcurrentcompany');
+}
+
+function formatOutboxDateForTally(rawDate?: unknown): string {
+  if (typeof rawDate === 'string') {
+    const trimmed = rawDate.trim();
+    if (/^\d{8}$/.test(trimmed)) return trimmed;
+    const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (isoMatch) return `${isoMatch[1]}${isoMatch[2]}${isoMatch[3]}`;
+  }
+  const now = new Date();
+  return (
+    String(now.getFullYear()).padStart(4, '0') +
+    String(now.getMonth() + 1).padStart(2, '0') +
+    String(now.getDate()).padStart(2, '0')
+  );
+}
+
+function findBestCompanyMatch<T>(
+  items: T[],
+  targetName: string | undefined,
+  getName: (item: T) => string | undefined
+): T | undefined {
+  if (!targetName) return undefined;
+  const norm = normalizeTallyCompanyName(targetName);
+  if (!norm) return undefined;
+
+  for (const item of items) {
+    const cNorm = normalizeTallyCompanyName(getName(item) || '');
+    if (cNorm && cNorm === norm) return item;
+  }
+  if (norm.length >= 3) {
+    for (const item of items) {
+      const cNorm = normalizeTallyCompanyName(getName(item) || '');
+      if (cNorm.length >= 3 && (cNorm.includes(norm) || norm.includes(cNorm))) {
+        return item;
+      }
+    }
+  }
+  return undefined;
+}
+
 async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 20000): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -82,25 +134,85 @@ export class SyncEngine {
   private activeSyncPromise: Promise<any> | null = null;
   private outboxSyncPromise: Promise<number> | null = null;
   private syncCount: number = 0;
-  private pendingAlterIdReset: boolean = false;
+  private pendingAlterIdResetCompanies: Set<string> = new Set();
   private prioritizedCompany: { companyId?: string; companyName?: string } | null = null;
   private preferredCompany: { companyId?: string; companyName?: string } | null = null;
   private lastTallyActiveCompanyName: string | null = null;
   private heartbeatInFlight: boolean = false;
+  private otaInFlight: Promise<boolean> | null = null;
+  private localBundleSha256?: string;
   private pendingFullSync: boolean = false;
   private companyLedgersCache: Map<string, TallyLedger[]> = new Map();
+  private openCompanyTallyNames: Map<string, string> = new Map();
   private onSyncComplete?: (payload: TallySyncPayload) => void;
   private onSyncError?: (error: Error) => void;
 
   constructor(options: SyncEngineOptions) {
     this.client = options.client;
     this.store = options.store;
-    this.cloudUrl = options.cloudUrl || process.env.CLOUD_URL || options.store.get().cloudUrl;
-    this.companyId = options.companyId || process.env.COMPANY_ID || options.store.get().companyId;
-    this.agentSecretKey = options.agentSecretKey || process.env.AGENT_KEY || options.store.get().agentSecretKey || 'dev-agent-secret-key';
-    this.pollIntervalMs = options.pollIntervalMs || 30000;
+    const saved = options.store.get();
+    this.cloudUrl = normalizeCloudUrl(options.cloudUrl || process.env.CLOUD_URL || saved.cloudUrl);
+    this.companyId = options.companyId || process.env.COMPANY_ID || saved.companyId;
+    this.agentSecretKey = options.agentSecretKey || process.env.AGENT_KEY || saved.agentSecretKey || 'dev-agent-secret-key';
+    this.pollIntervalMs = options.pollIntervalMs || saved.pollIntervalMs || 30000;
     this.onSyncComplete = options.onSyncComplete;
     this.onSyncError = options.onSyncError;
+
+    // Initialize local bundle hash at startup so heartbeats always advertise the true running bundle
+    const bundleInfo = this.computeLocalBundleSha256();
+    if (bundleInfo) {
+      this.localBundleSha256 = bundleInfo.sha256;
+      if (bundleInfo.isRunningBundled && saved.bundleSha256 !== bundleInfo.sha256) {
+        this.store.update({ bundleSha256: bundleInfo.sha256 });
+      }
+    }
+  }
+
+  private resolveLocalBundleInfo(): { mjsPath: string; isRunningBundled: boolean } | null {
+    let scriptPath = '';
+    try {
+      if (typeof import.meta !== 'undefined' && import.meta.url) {
+        scriptPath = fileURLToPath(import.meta.url);
+      }
+    } catch {}
+    if (scriptPath && scriptPath.endsWith('tally-agent.mjs') && fs.existsSync(scriptPath)) {
+      return { mjsPath: scriptPath, isRunningBundled: true };
+    }
+    const cwdBundle = path.resolve(process.cwd(), 'tally-agent.mjs');
+    if (fs.existsSync(cwdBundle)) {
+      return { mjsPath: cwdBundle, isRunningBundled: false };
+    }
+    return null;
+  }
+
+  private computeLocalBundleSha256(): { sha256: string; mjsPath: string; isRunningBundled: boolean } | null {
+    try {
+      const info = this.resolveLocalBundleInfo();
+      if (!info) return null;
+      const buf = fs.readFileSync(info.mjsPath);
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      return { sha256, mjsPath: info.mjsPath, isRunningBundled: info.isRunningBundled };
+    } catch {
+      return null;
+    }
+  }
+
+  private async waitForActiveWorkToDrain(maxWaitMs: number = 30000): Promise<void> {
+    const active: Array<Promise<any>> = [];
+    if (this.activeSyncPromise) active.push(this.activeSyncPromise.catch(() => {}));
+    if (this.outboxSyncPromise) active.push(this.outboxSyncPromise.catch(() => {}));
+    if (active.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.all(active),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, maxWaitMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /**
@@ -109,96 +221,96 @@ export class SyncEngine {
    */
   public async checkAndApplyOtaUpdate(): Promise<boolean> {
     if (!this.cloudUrl || this.client.isMockMode()) return false;
-    try {
-      let scriptPath = '';
+    if (this.otaInFlight) return this.otaInFlight;
+
+    this.otaInFlight = (async () => {
+      let tmpPath = '';
       try {
-        if (typeof import.meta !== 'undefined' && import.meta.url) {
-          scriptPath = fileURLToPath(import.meta.url);
+        const bundleInfo = this.computeLocalBundleSha256();
+        if (!bundleInfo) return false;
+        const { mjsPath, sha256: localSha } = bundleInfo;
+        this.localBundleSha256 = localSha;
+        if (this.store.get().bundleSha256 !== localSha) {
+          this.store.update({ bundleSha256: localSha });
         }
-      } catch {}
-      const mjsPath =
-        scriptPath && scriptPath.endsWith('tally-agent.mjs')
-          ? scriptPath
-          : path.resolve(process.cwd(), 'tally-agent.mjs');
-      if (!fs.existsSync(mjsPath)) return false;
 
-      const localBuf = fs.readFileSync(mjsPath);
-      const localSha = crypto.createHash('sha256').update(localBuf).digest('hex');
-
-      const key = this.agentSecretKey || this.store.get().agentSecretKey || 'dev-agent-secret-key';
-      const verRes = await fetch(`${this.cloudUrl}/api/agent/version`, {
-        headers: { 'x-agent-key': key },
-      });
-      if (!verRes.ok) return false;
-      const verData: any = await verRes.json();
-      if (!verData?.sha256 || verData.sha256 === 'unknown' || verData.sha256 === localSha) {
-        this.store.update({ bundleSha256: localSha });
-        return false;
-      }
-
-      // Download updated bundle
-      const bundleRes = await fetch(`${this.cloudUrl}/api/agent/bundle`, {
-        headers: { 'x-agent-key': key },
-      });
-      if (!bundleRes.ok) return false;
-      const newBuf = Buffer.from(await bundleRes.arrayBuffer());
-      const downloadedSha = crypto.createHash('sha256').update(newBuf).digest('hex');
-      if (downloadedSha !== verData.sha256 || newBuf.length < 1000) {
-        return false;
-      }
-      // Prevent OTA downgrade if cloud server is still serving an older bundle without extractXmlText
-      const downloadedText = newBuf.toString('utf8');
-      if (!downloadedText.includes('extractXmlText')) {
-        console.log('[OTA] Skipping cloud bundle because it is an older version than local tally-agent.mjs.');
-        return false;
-      }
-
-      const tmpPath = `${mjsPath}.tmp`;
-      fs.writeFileSync(tmpPath, newBuf);
-
-      // Create backup copy of currently working bundle before replacing
-      try {
-        if (fs.existsSync(mjsPath)) {
-          const bakPath = `${mjsPath}.bak`;
-          try {
-            if (fs.existsSync(bakPath)) {
-              fs.unlinkSync(bakPath);
-            }
-          } catch {}
-          fs.copyFileSync(mjsPath, bakPath);
+        const key = this.agentSecretKey || this.store.get().agentSecretKey || 'dev-agent-secret-key';
+        const verRes = await fetchWithTimeout(`${this.cloudUrl}/api/agent/version`, {
+          headers: { 'x-agent-key': key },
+        }, 15000);
+        if (!verRes.ok) return false;
+        const verData: any = await verRes.json();
+        if (!verData?.sha256 || verData.sha256 === 'unknown' || verData.sha256 === localSha) {
+          return false;
         }
-      } catch (backupErr: any) {
-        console.warn(`[OTA] Failed to create tally-agent.mjs.bak backup: ${backupErr.message}`);
-      }
 
-      try {
-        fs.renameSync(tmpPath, mjsPath);
-      } catch {
-        fs.copyFileSync(tmpPath, mjsPath);
+        // Download updated bundle
+        const bundleRes = await fetchWithTimeout(`${this.cloudUrl}/api/agent/bundle`, {
+          headers: { 'x-agent-key': key },
+        }, 60000);
+        if (!bundleRes.ok) return false;
+        const newBuf = Buffer.from(await bundleRes.arrayBuffer());
+        const downloadedSha = crypto.createHash('sha256').update(newBuf).digest('hex');
+        if (downloadedSha !== verData.sha256 || newBuf.length < 1000) {
+          return false;
+        }
+        // Prevent OTA downgrade if cloud server is still serving an older bundle without extractXmlText
+        const downloadedText = newBuf.toString('utf8');
+        if (!downloadedText.includes('extractXmlText')) {
+          console.log('[OTA] Skipping cloud bundle because it is an older version than local tally-agent.mjs.');
+          return false;
+        }
+
+        tmpPath = `${mjsPath}.${process.pid}.tmp`;
+        fs.writeFileSync(tmpPath, newBuf);
+
+        // Create backup copy of currently working bundle before replacing
         try {
-          fs.unlinkSync(tmpPath);
-        } catch {}
+          if (fs.existsSync(mjsPath)) {
+            const bakPath = `${mjsPath}.bak`;
+            try {
+              if (fs.existsSync(bakPath)) {
+                fs.unlinkSync(bakPath);
+              }
+            } catch {}
+            fs.copyFileSync(mjsPath, bakPath);
+          }
+        } catch (backupErr: any) {
+          console.warn(`[OTA] Failed to create tally-agent.mjs.bak backup: ${backupErr.message}`);
+        }
+
+        try {
+          fs.renameSync(tmpPath, mjsPath);
+        } catch {
+          fs.copyFileSync(tmpPath, mjsPath);
+        }
+        this.localBundleSha256 = downloadedSha;
+        this.store.update({ bundleSha256: downloadedSha });
+        console.log(`[OTA] Updated tally-agent.mjs to latest cloud bundle (${downloadedSha.slice(0, 8)}).`);
+        if (this.isRunning) {
+          this.stopPolling();
+          await this.waitForActiveWorkToDrain(30000);
+          console.log('[OTA] Exiting with code 42 so watchdog supervisor restarts updated agent...');
+          process.exit(42);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (tmpPath) {
+          try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          } catch {}
+        }
+        this.otaInFlight = null;
       }
-      this.store.update({ bundleSha256: downloadedSha });
-      console.log(`[OTA] Updated tally-agent.mjs to latest cloud bundle (${downloadedSha.slice(0, 8)}).`);
-      if (this.isRunning) {
-        console.log('[OTA] Exiting with code 42 so watchdog supervisor restarts updated agent...');
-        process.exit(42);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+    })();
+
+    return this.otaInFlight;
   }
 
   private findCompanyConfigByName(name: string | undefined, list: CompanySyncConfig[] = []): CompanySyncConfig | undefined {
-    if (!name) return undefined;
-    const norm = normalizeTallyCompanyName(name);
-    if (!norm) return undefined;
-    return list.find((c) => {
-      const cNorm = normalizeTallyCompanyName(c.tallyName || c.companyName);
-      return cNorm && (cNorm === norm || cNorm.includes(norm) || norm.includes(cNorm));
-    });
+    return findBestCompanyMatch(list, name, (c) => c.tallyName || c.companyName);
   }
 
   private async fetchCompanySnapshot(
@@ -219,15 +331,18 @@ export class SyncEngine {
     // Run TallyPrime XML exports strictly sequentially — TallyPrime's built-in XML server is
     // single-threaded/non-reentrant and throws "Memory Access Violation" on concurrent exports.
     const manifestResult = await this.client.getVoucherManifest(queryTarget).catch((err: any) => {
+      if (isSvCurrentCompanyError(err?.message)) throw err;
       console.warn(`[SyncEngine] Voucher manifest query notice: ${err?.message || err}`);
       return null;
     });
     const ledgers = await this.client.getLedgers(0, queryTarget);
     const bills = await this.client.getBills(undefined, queryTarget).catch((err: any) => {
+      if (isSvCurrentCompanyError(err?.message)) throw err;
       console.warn(`[SyncEngine] Bills fetch notice: ${err?.message || err}`);
       return [] as TallyBill[];
     });
     const groups = await this.client.getGroups(queryTarget).catch((err: any) => {
+      if (isSvCurrentCompanyError(err?.message)) throw err;
       console.warn(`[SyncEngine] Groups fetch notice: ${err?.message || err}`);
       return [] as TallyGroup[];
     });
@@ -348,6 +463,15 @@ export class SyncEngine {
 
       const openNamesSet = new Set<string>();
       const openCompanyNames: string[] = [];
+      this.openCompanyTallyNames.clear();
+      for (const oc of [...openCompanies, company]) {
+        if (oc?.name) {
+          const normKey = normalizeTallyCompanyName(oc.name);
+          if (normKey && (!this.openCompanyTallyNames.has(normKey) || oc.tallyName)) {
+            this.openCompanyTallyNames.set(normKey, oc.tallyName || oc.name);
+          }
+        }
+      }
       for (const oc of [company, ...openCompanies]) {
         if (oc?.name && !openNamesSet.has(oc.name.toLowerCase())) {
           openNamesSet.add(oc.name.toLowerCase());
@@ -383,13 +507,11 @@ export class SyncEngine {
           matchedCfgForPriority?.tallyName,
           matchedCfgForPriority?.companyName,
         ].filter(Boolean) as string[];
-        const matchedOpen = openCompanies.find((oc) =>
-          targetNames.some((tn) => {
-            const oNorm = normalizeTallyCompanyName(oc.name);
-            const tNorm = normalizeTallyCompanyName(tn);
-            return oNorm && tNorm && (oNorm === tNorm || oNorm.includes(tNorm) || tNorm.includes(oNorm));
-          })
-        );
+        let matchedOpen: TallyCompanyInfo | undefined;
+        for (const tn of targetNames) {
+          matchedOpen = findBestCompanyMatch(openCompanies, tn, (oc) => oc.tallyName || oc.name);
+          if (matchedOpen?.name) break;
+        }
         if (matchedOpen?.name) {
           company = matchedOpen;
         } else {
@@ -399,6 +521,10 @@ export class SyncEngine {
       }
 
       const targetCompany = company?.name;
+      const exactPrimaryTallyName =
+        company?.tallyName ||
+        (targetCompany ? this.openCompanyTallyNames.get(normalizeTallyCompanyName(targetCompany)) : undefined) ||
+        targetCompany;
       const activePort = this.client.getActivePort();
 
       // Always map the active Tally company to the paired companyId (or a previously synced entry for this Tally company)
@@ -428,7 +554,7 @@ export class SyncEngine {
         });
       }
 
-      const queryTarget = targetCompany;
+      const queryTarget = exactPrimaryTallyName;
 
       // 2. CRITICAL RACE FIX: Pull ALL queued mobile outbox items (masters, stock adjustments, challans & vouchers)
       // across the entire tenant FIRST and route each to its open Tally company BEFORE reading closing stock & ledger balances!
@@ -485,6 +611,10 @@ export class SyncEngine {
       if (targetCompany) syncedNamesNorm.add(normalizeTallyCompanyName(targetCompany));
       if (resolvedPrimaryId) syncedCompanyIds.add(resolvedPrimaryId);
 
+      const isPrimaryAlterResetRequested =
+        this.pendingAlterIdResetCompanies.has('all') ||
+        Boolean(resolvedPrimaryId && this.pendingAlterIdResetCompanies.has(resolvedPrimaryId));
+
       if (resolvedPrimaryId && targetCompany) {
         const existingIdx = knownList.findIndex(
           (c) => c.companyId === resolvedPrimaryId || normalizeTallyCompanyName(c.tallyName || c.companyName) === normalizeTallyCompanyName(targetCompany)
@@ -492,8 +622,8 @@ export class SyncEngine {
         const updatedEntry: CompanySyncConfig = {
           companyId: resolvedPrimaryId,
           companyName: targetCompany,
-          tallyName: targetCompany,
-          lastAlterId: this.pendingAlterIdReset ? 0 : snap.maxAlterId,
+          tallyName: exactPrimaryTallyName || targetCompany,
+          lastAlterId: isPrimaryAlterResetRequested ? 0 : snap.maxAlterId,
           voucherCheckpointPeriod: checkpointPeriod,
           lastSyncedAt: nowIso,
           activeVoucherMasterIds: snap.currentVoucherMasterIds.length > 0 ? snap.currentVoucherMasterIds : prevActiveIds,
@@ -519,7 +649,7 @@ export class SyncEngine {
             : undefined;
         additionalTargets.push({
           companyId: candidateId,
-          tallyName: openCompName,
+          tallyName: this.openCompanyTallyNames.get(openNorm) || openCompName,
           lastAlterId: matchedCfg?.lastAlterId || 0,
         });
         if (candidateId) syncedCompanyIds.add(candidateId);
@@ -564,22 +694,25 @@ export class SyncEngine {
             };
             let resolvedExtraId = extra.companyId;
             if (this.cloudUrl) {
-              const cloudId = await this.pushToCloud(extraPayload, extra.companyId);
+              const cloudId = await this.pushToCloud(extraPayload, extra.companyId, { isSecondary: true });
               if (cloudId) resolvedExtraId = cloudId;
               // If newly mapped by cloud, pull its outbox too
               if (!extra.companyId && resolvedExtraId) {
-                await this.pullOutboxFromCloud(resolvedExtraId, extraInfo.name);
+                await this.pullOutboxFromCloud(resolvedExtraId, extraTarget);
               }
             }
             if (resolvedExtraId) {
+              const isExtraResetRequested =
+                this.pendingAlterIdResetCompanies.has('all') ||
+                this.pendingAlterIdResetCompanies.has(resolvedExtraId);
               const idx = knownList.findIndex(
                 (c) => c.companyId === resolvedExtraId || normalizeTallyCompanyName(c.tallyName || c.companyName) === normalizeTallyCompanyName(extraInfo.name)
               );
               const entry: CompanySyncConfig = {
                 companyId: resolvedExtraId,
                 companyName: extraInfo.name,
-                tallyName: extraInfo.name,
-                lastAlterId: extraSnap.maxAlterId,
+                tallyName: extraTarget,
+                lastAlterId: isExtraResetRequested ? 0 : extraSnap.maxAlterId,
                 voucherCheckpointPeriod: checkpointPeriod,
                 lastSyncedAt: nowIso,
                 activeVoucherMasterIds: extraSnap.currentVoucherMasterIds.length > 0 ? extraSnap.currentVoucherMasterIds : previousExtraIds,
@@ -602,9 +735,13 @@ export class SyncEngine {
           knownList.push(lc);
         }
       }
-      const newAlterId = this.pendingAlterIdReset ? 0 : snap.maxAlterId;
-      this.pendingAlterIdReset = false;
+      const newAlterId = isPrimaryAlterResetRequested ? 0 : snap.maxAlterId;
+      this.pendingAlterIdResetCompanies.clear();
+      if (resolvedPrimaryId) {
+        this.companyId = resolvedPrimaryId;
+      }
       this.store.update({
+        ...(resolvedPrimaryId ? { companyId: resolvedPrimaryId } : {}),
         companyName: company.name,
         lastAlterId: newAlterId,
         voucherCheckpointPeriod: checkpointPeriod,
@@ -618,9 +755,10 @@ export class SyncEngine {
 
       return payload;
     } catch (err: any) {
-      this.store.update({ status: 'offline' });
+      this.openCompanyTallyNames.clear();
+      this.store.update({ status: 'offline', openTallyCompanies: [] });
       // Always notify SaaS Cloud that the agent process is online and connected,
-      // even when local Tally XML port (e.g. 127.0.0.1:9000) is closed or unreachable.
+      // even when local Tally XML port (e.g. 127.0.0.1:25853) is closed or unreachable.
       if (this.cloudUrl) {
         await this.sendCloudHeartbeat(false, err?.message || 'Local Tally unreachable');
       }
@@ -629,13 +767,76 @@ export class SyncEngine {
     }
   }
 
-  public async sendCloudHeartbeat(tallyOk: boolean, tallyError?: string): Promise<void> {
+  private resolveHeartbeatTarget(
+    state: ReturnType<StateStore['get']>,
+    overrideTarget?: { companyId?: string; companyName?: string }
+  ): { companyId?: string; companyName?: string } {
+    if (overrideTarget && (overrideTarget.companyId || overrideTarget.companyName)) {
+      return {
+        companyId: overrideTarget.companyId,
+        companyName: overrideTarget.companyName,
+      };
+    }
+    const knownList: CompanySyncConfig[] = Array.isArray(state.companies) ? state.companies : [];
+    if (state.companyName) {
+      const byName = this.findCompanyConfigByName(state.companyName, knownList);
+      if (byName) {
+        return {
+          companyId: byName.companyId,
+          companyName: state.companyName,
+        };
+      }
+    }
+    const configuredId = this.companyId || state.companyId;
+    if (configuredId) {
+      const byId = knownList.find((c) => c.companyId === configuredId);
+      if (byId) {
+        return {
+          companyId: configuredId,
+          companyName: byId.companyName || byId.tallyName,
+        };
+      }
+    }
+    return {
+      companyId: configuredId,
+      companyName: state.companyName,
+    };
+  }
+
+  private buildHeartbeatPayload(
+    tallyOk: boolean,
+    tallyError?: string,
+    overrideTarget?: { companyId?: string; companyName?: string }
+  ): Record<string, any> {
+    const state = this.store.get();
+    const target = this.resolveHeartbeatTarget(state, overrideTarget);
+    const openTallyCompanies = tallyOk
+      ? (state.openTallyCompanies && state.openTallyCompanies.length > 0
+          ? state.openTallyCompanies
+          : (target.companyName ? [target.companyName] : []))
+      : [];
+    return {
+      companyId: target.companyId,
+      companyName: target.companyName,
+      version: AGENT_VERSION,
+      tallyStatus: tallyOk ? 'online' : 'offline',
+      tallyError: tallyError || null,
+      tallyPort: this.client.getActivePort(),
+      openTallyCompanies,
+      bundleSha256: this.localBundleSha256 || state.bundleSha256 || undefined,
+    };
+  }
+
+  public async sendCloudHeartbeat(
+    tallyOk: boolean,
+    tallyError?: string,
+    overrideTarget?: { companyId?: string; companyName?: string }
+  ): Promise<void> {
     if (!this.cloudUrl || this.heartbeatInFlight) return;
     this.heartbeatInFlight = true;
     const state = this.store.get();
-    const companyId = this.companyId || state.companyId;
-    const companyName = state.companyName;
     const key = this.agentSecretKey || state.agentSecretKey || 'dev-agent-secret-key';
+    const bodyObj = this.buildHeartbeatPayload(tallyOk, tallyError, overrideTarget);
     try {
       const res = await fetchWithTimeout(`${this.cloudUrl}/api/agent/sync`, {
         method: 'POST',
@@ -643,15 +844,7 @@ export class SyncEngine {
           'Content-Type': 'application/json',
           'x-agent-key': key,
         },
-        body: JSON.stringify({
-          companyId,
-          companyName,
-          tallyStatus: tallyOk ? 'online' : 'offline',
-          tallyError: tallyError || null,
-          tallyPort: this.client.getActivePort(),
-          openTallyCompanies: state.openTallyCompanies || (companyName ? [companyName] : []),
-          bundleSha256: state.bundleSha256 || undefined,
-        }),
+        body: JSON.stringify(bodyObj),
       }, 15000);
       if (res.ok) {
         const syncRes: any = await res.json().catch(() => ({}));
@@ -688,10 +881,20 @@ export class SyncEngine {
     this.outboxSyncPromise = (async () => {
       try {
         const openList = await this.client.getOpenCompanies().catch(() => [] as TallyCompanyInfo[]);
+        for (const oc of openList) {
+          if (oc?.name) {
+            const norm = normalizeTallyCompanyName(oc.name);
+            if (norm) this.openCompanyTallyNames.set(norm, oc.tallyName || oc.name);
+          }
+        }
         const openNames = openList.map((c) => c.name).filter(Boolean);
         if (openNames.length === 0) {
           const fallbackInfo = await this.client.getCompanyInfo().catch(() => null);
-          if (fallbackInfo?.name) openNames.push(fallbackInfo.name);
+          if (fallbackInfo?.name) {
+            openNames.push(fallbackInfo.name);
+            const norm = normalizeTallyCompanyName(fallbackInfo.name);
+            if (norm) this.openCompanyTallyNames.set(norm, fallbackInfo.tallyName || fallbackInfo.name);
+          }
         }
         if (openNames.length === 0) {
           return 0;
@@ -725,22 +928,7 @@ export class SyncEngine {
         if (cmd.fullPull && this.isRunning) {
           this.pendingFullSync = true;
           if (!this.activeSyncPromise) {
-            if (this.pollTimer) {
-              clearTimeout(this.pollTimer);
-              this.pollTimer = null;
-            }
-            const p = this.runSyncOnce()
-              .catch(() => {})
-              .finally(() => {
-                this.activeSyncPromise = null;
-                if (this.isRunning && !this.pollTimer) {
-                  this.pollTimer = setTimeout(() => {
-                    this.pollTimer = null;
-                    this.triggerPollNow();
-                  }, this.pollIntervalMs);
-                }
-              });
-            this.activeSyncPromise = p;
+            this.triggerPollNow();
           }
         } else {
           void this.triggerFastOutboxSync();
@@ -748,7 +936,9 @@ export class SyncEngine {
       } else if (cmd.type === 'RESET_ALTER_ID') {
         const targetDesc = cmd.companyId ? `company ${cmd.companyId}` : 'all companies';
         console.log(`[SyncEngine] [REMOTE COMMAND] Received ${cmd.type} for ${targetDesc}. Resetting lastAlterId to 0.`);
-        this.pendingAlterIdReset = true;
+        if (this.activeSyncPromise) {
+          this.pendingAlterIdResetCompanies.add(cmd.companyId || 'all');
+        }
         const currentState = this.store.get();
         if (!cmd.companyId || cmd.companyId === this.companyId || cmd.companyId === currentState.companyId) {
           this.store.update({ lastAlterId: 0 });
@@ -780,11 +970,12 @@ export class SyncEngine {
           updates.companyName = cmd.companyName.trim();
         }
         if (typeof cmd.cloudUrl === 'string' && cmd.cloudUrl.trim()) {
-          this.cloudUrl = cmd.cloudUrl.trim();
-          updates.cloudUrl = this.cloudUrl;
+          this.cloudUrl = normalizeCloudUrl(cmd.cloudUrl);
+          if (this.cloudUrl) updates.cloudUrl = this.cloudUrl;
         }
         if (typeof cmd.pollIntervalMs === 'number' && cmd.pollIntervalMs >= 5000) {
           this.pollIntervalMs = cmd.pollIntervalMs;
+          updates.pollIntervalMs = cmd.pollIntervalMs;
         }
         if (updates.tallyUrl) {
           this.client.setUrl(updates.tallyUrl);
@@ -798,7 +989,10 @@ export class SyncEngine {
       } else if (cmd.type === 'RESTART_AGENT') {
         console.log('[SyncEngine] [REMOTE COMMAND] Received RESTART_AGENT. Exiting with code 42 for supervisor restart...');
         if (this.isRunning) {
-          process.exit(42);
+          this.stopPolling();
+          void this.waitForActiveWorkToDrain(30000).finally(() => {
+            process.exit(42);
+          });
         }
       } else if (cmd.type === 'EXEC_TALLY_XML' && typeof cmd.xml === 'string' && cmd.xml.trim()) {
         console.log('[SyncEngine] [REMOTE COMMAND] Received EXEC_TALLY_XML. Posting custom XML to TallyPrime...');
@@ -809,7 +1003,11 @@ export class SyncEngine {
     }
   }
 
-  public async pushToCloud(payload: TallySyncPayload, targetCompanyId?: string): Promise<string | undefined> {
+  public async pushToCloud(
+    payload: TallySyncPayload,
+    targetCompanyId?: string,
+    options?: { isSecondary?: boolean }
+  ): Promise<string | undefined> {
     if (!this.cloudUrl) return targetCompanyId;
 
     const state = this.store.get();
@@ -877,7 +1075,7 @@ export class SyncEngine {
       source: 'tally_bill',
     }));
 
-    // Map stock items with company-scoped IDs
+    // Map stock items with company-scoped IDs (preserve signed closingValue for negative stock)
     const stockItems = payload.stockItems.map((s) => ({
       id: `s-${companyPrefix}${slugify(s.name)}`,
       name: s.name,
@@ -886,7 +1084,7 @@ export class SyncEngine {
       group: s.parent || 'General',
       rate: s.closingRate || 0,
       closingQty: s.closingQty || 0,
-      closingValue: Math.abs(s.closingValue || 0),
+      closingValue: s.closingValue || 0,
       reorderLevel: 5,
       alias: null,
     }));
@@ -904,7 +1102,7 @@ export class SyncEngine {
         number: c.number,
         date: c.date,
         type: c.type,
-        status: c.status || 'delivered',
+        status: c.status || 'synced',
         lines: c.lines || [],
         roundOff: c.roundOff || 0,
         notes: c.notes,
@@ -977,20 +1175,33 @@ export class SyncEngine {
       this.store.update({ companies: currentList });
     }
 
-    this.store.update({
-      cloudStatus: 'connected',
-      companyName: pushData?.companyName || companyName || this.store.get().companyName,
-      lastCloudSyncAt: new Date().toISOString(),
-      lastSyncStats: {
-        partiesUpdated: pushData.partiesUpdated || 0,
-        billsUpdated: pushData.billsUpdated || 0,
-        stockUpdated: pushData.stockUpdated || 0,
-      },
-    });
+    const resolvedId = pushData?.companyId || companyId;
+    const resolvedName = pushData?.companyName || companyName;
+    if (options?.isSecondary) {
+      this.store.update({
+        cloudStatus: 'connected',
+        lastCloudSyncAt: new Date().toISOString(),
+      });
+    } else {
+      this.store.update({
+        cloudStatus: 'connected',
+        ...(resolvedId ? { companyId: resolvedId } : {}),
+        companyName: resolvedName || this.store.get().companyName,
+        lastCloudSyncAt: new Date().toISOString(),
+        lastSyncStats: {
+          partiesUpdated: pushData.partiesUpdated || 0,
+          billsUpdated: pushData.billsUpdated || 0,
+          stockUpdated: pushData.stockUpdated || 0,
+        },
+      });
+    }
 
-    // Ping agent state
-    await this.sendCloudHeartbeat(true);
-    return pushData?.companyId || companyId;
+    // Ping agent state with the exact matched (companyId, companyName) pair just pushed
+    await this.sendCloudHeartbeat(true, undefined, {
+      companyId: resolvedId,
+      companyName: resolvedName,
+    });
+    return resolvedId;
   }
 
   private async ensureLedgersCached(companyName?: string): Promise<void> {
@@ -1037,28 +1248,22 @@ export class SyncEngine {
 
     const openList = openCompanyNames || this.store.get().openTallyCompanies || (overrideCompanyName ? [overrideCompanyName] : []);
 
-    const isSvCompanyError = (msg?: string): boolean => {
-      const m = String(msg || '').replace(/&apos;/gi, "'").toLowerCase();
-      return m.includes("could not set 'svcurrentcompany'") || m.includes('svcurrentcompany');
-    };
+    const canDropSvCompany = (targetComp?: string): boolean =>
+      openList.length === 1 &&
+      Boolean(openList[0]) &&
+      normalizeTallyCompanyName(openList[0]!) === normalizeTallyCompanyName(targetComp || '');
 
     for (const item of queuedItems) {
       try {
-        const formattedDate = item.date
-          ? item.date.replace(/-/g, '')
-          : new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const formattedDate = formatOutboxDateForTally(item.date);
 
         let targetCompanyName = overrideCompanyName || item.companyName || this.store.get().companyName;
 
         // Multi-company verification: check if item's target company is actually loaded in TallyPrime
         if (openList.length > 0 && item.companyName) {
-          const matchedOpen = openList.find((oc) => {
-            const ocNorm = normalizeTallyCompanyName(oc);
-            const itNorm = normalizeTallyCompanyName(item.companyName);
-            return ocNorm && itNorm && (ocNorm === itNorm || ocNorm.includes(itNorm) || itNorm.includes(ocNorm));
-          });
+          const matchedOpen = findBestCompanyMatch(openList, item.companyName, (oc) => oc);
           if (matchedOpen) {
-            targetCompanyName = matchedOpen;
+            targetCompanyName = this.openCompanyTallyNames.get(normalizeTallyCompanyName(matchedOpen)) || matchedOpen;
           } else if (openList.length > 0 && !overrideCompanyName) {
             console.log(
               `[SyncEngine] Outbox item ${item.number || item.name || item.id} is for company "${item.companyName}", but open in Tally: [${openList.join(
@@ -1067,11 +1272,13 @@ export class SyncEngine {
             );
             continue;
           }
+        } else if (targetCompanyName) {
+          targetCompanyName = this.openCompanyTallyNames.get(normalizeTallyCompanyName(targetCompanyName)) || targetCompanyName;
         }
 
         let result: VoucherImportResult;
         if (item.kind === 'stock_item') {
-          result = await this.pushStockItemMaster({
+          const stockParams: StockItemMasterParams = {
             action: item.action === 'Create' ? 'Create' : 'Alter',
             name: item.name || item.itemName,
             oldName: item.oldName,
@@ -1084,9 +1291,14 @@ export class SyncEngine {
             description: item.description,
             rateRupees: typeof item.rate === 'number' ? item.rate / 100 : undefined,
             companyName: targetCompanyName,
-          });
+          };
+          result = await this.pushStockItemMaster(stockParams);
+          if ((!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message) && canDropSvCompany(targetCompanyName)) {
+            console.warn(`[SyncEngine] Retrying stock_item ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+            result = await this.pushStockItemMaster({ ...stockParams, companyName: undefined });
+          }
         } else if (item.kind === 'party' || item.kind === 'ledger') {
-          result = await this.pushLedgerMaster({
+          const ledgerParams: LedgerMasterParams = {
             action: item.action === 'Create' ? 'Create' : 'Alter',
             name: item.name || item.partyName,
             oldName: item.oldName,
@@ -1097,9 +1309,14 @@ export class SyncEngine {
             creditDays: typeof item.creditDays === 'number' ? item.creditDays : undefined,
             openingBalanceRupees: typeof item.openingBalance === 'number' ? item.openingBalance / 100 : undefined,
             companyName: targetCompanyName,
-          });
+          };
+          result = await this.pushLedgerMaster(ledgerParams);
+          if ((!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message) && canDropSvCompany(targetCompanyName)) {
+            console.warn(`[SyncEngine] Retrying ledger ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+            result = await this.pushLedgerMaster({ ...ledgerParams, companyName: undefined });
+          }
         } else if (item.kind === 'stock_journal') {
-          result = await this.pushStockAdjustment({
+          const sjParams: StockAdjustmentVoucherParams = {
             companyName: targetCompanyName,
             date: formattedDate,
             voucherNumber: item.number || item.id,
@@ -1110,7 +1327,12 @@ export class SyncEngine {
             unit: item.unit || 'pcs',
             rateRupees: (item.rate || 0) / 100,
             guid: `manohar-sj-${item.outboxId || item.id}`,
-          });
+          };
+          result = await this.pushStockAdjustment(sjParams);
+          if ((!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message) && canDropSvCompany(targetCompanyName)) {
+            console.warn(`[SyncEngine] Retrying stock_journal ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+            result = await this.pushStockAdjustment({ ...sjParams, companyName: undefined });
+          }
         } else if (item.kind === 'challan') {
           await this.ensureLedgersCached(targetCompanyName);
           const isPurchase = item.type === 'receipt_note' || item.type === 'purchase';
@@ -1169,20 +1391,14 @@ export class SyncEngine {
               retryErrLower.includes('duplicate guid') ||
               retryErrLower.includes('already exists') ||
               retryErrLower.includes('remoteid already exists');
-            if (!isDup) {
+            if (!isDup && !isSvCurrentCompanyError(result.message)) {
               console.warn(`[SyncEngine] Alter failed for challan ${item.id} (${result.message}); retrying as Create`);
               result = await this.pushDeliveryChallan({ ...challanParams, action: 'Create' });
             }
           }
-          if ((!result.success || result.errors > 0) && isSvCompanyError(result.message)) {
-            if (
-              openList.length === 1 &&
-              openList[0] &&
-              normalizeTallyCompanyName(openList[0]) === normalizeTallyCompanyName(targetCompanyName || '')
-            ) {
-              console.warn(`[SyncEngine] Retrying challan ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
-              result = await this.pushDeliveryChallan({ ...challanParams, companyName: undefined });
-            }
+          if ((!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message) && canDropSvCompany(targetCompanyName)) {
+            console.warn(`[SyncEngine] Retrying challan ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+            result = await this.pushDeliveryChallan({ ...challanParams, companyName: undefined });
           }
         } else {
           // Universal Voucher write (Receipt, Payment, Sales, Purchase, Journal) - Livekeeping Parity
@@ -1205,7 +1421,7 @@ export class SyncEngine {
                           ? 'Debit Note'
                           : 'Sales';
 
-          result = await this.pushUniversalVoucher({
+          const vchParams: UniversalVoucherParams = {
             companyName: targetCompanyName,
             voucherType: tallyVchType,
             voucherNumber: item.number || item.voucherNumber || item.id,
@@ -1213,16 +1429,21 @@ export class SyncEngine {
             partyLedgerName: item.partyName || item.partyLedgerName,
             narration: item.narration || `Mobile ${tallyVchType} (${item.id})`,
             guid: `manohar-vch-${item.outboxId || item.id}`,
-            ledgerEntries: item.ledgerEntries && item.ledgerEntries.length > 0 ? item.ledgerEntries : this.buildDefaultLedgerEntries(item),
+            ledgerEntries: item.ledgerEntries && item.ledgerEntries.length > 0 ? item.ledgerEntries : this.buildDefaultLedgerEntries(item, targetCompanyName),
             inventoryEntries: (item.lines || item.inventoryEntries || []).map((l: any) => ({
-              itemName: l.description || l.itemName || l.itemId,
+              itemName: l.itemName || l.description || l.itemId,
               godownName: l.godownName || item.godownName || 'Main Location',
               qty: l.qty || 1,
               unit: l.unit || 'pcs',
               rateRupees: typeof l.rateRupees === 'number' ? l.rateRupees : (l.rate || 0) / 100,
               amountRupees: typeof l.amountRupees === 'number' ? l.amountRupees : (l.amount || 0) / 100,
             })),
-          });
+          };
+          result = await this.pushUniversalVoucher(vchParams);
+          if ((!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message) && canDropSvCompany(targetCompanyName)) {
+            console.warn(`[SyncEngine] Retrying voucher ${item.id} without SVCURRENTCOMPANY (single open company matches)`);
+            result = await this.pushUniversalVoucher({ ...vchParams, companyName: undefined });
+          }
         }
 
         const errMsgLower = String(result.message || '').toLowerCase();
@@ -1230,7 +1451,7 @@ export class SyncEngine {
           errMsgLower.includes('duplicate guid') ||
           errMsgLower.includes('already exists') ||
           errMsgLower.includes('remoteid already exists');
-        const isWaitingCompany = (!result.success || result.errors > 0) && isSvCompanyError(result.message);
+        const isWaitingCompany = (!result.success || result.errors > 0) && isSvCurrentCompanyError(result.message);
         const status =
           (result.success && result.errors === 0) || isAlreadyImportedDuplicate
             ? 'synced'
@@ -1262,14 +1483,21 @@ export class SyncEngine {
         if (status === 'synced') syncedCount++;
       } catch (err: any) {
         const msg = String(err?.message || 'Tally XML import error');
+        const lowerMsg = msg.toLowerCase();
         console.error(`[SyncEngine] Failed to import item ${item.id} to Tally:`, msg);
         // If Tally is temporarily unreachable/busy, leave queued so next poll retries automatically
         const isTransientNetworkError =
           msg.includes('Cannot reach Tally') ||
           msg.includes('Tally HTTP response interrupted') ||
-          msg.includes('ECONNREFUSED') ||
-          msg.includes('ETIMEDOUT') ||
-          msg.includes('aborted');
+          lowerMsg.includes('econnrefused') ||
+          lowerMsg.includes('econnreset') ||
+          lowerMsg.includes('epipe') ||
+          lowerMsg.includes('etimedout') ||
+          lowerMsg.includes('timed out') ||
+          lowerMsg.includes('terminated') ||
+          lowerMsg.includes('socket hang up') ||
+          lowerMsg.includes('fetch failed') ||
+          lowerMsg.includes('aborted');
         if (isTransientNetworkError) {
           try {
             await fetchWithTimeout(`${this.cloudUrl}/api/sync/ack`, {
@@ -1291,7 +1519,7 @@ export class SyncEngine {
           continue;
         }
         try {
-          await fetch(`${this.cloudUrl}/api/sync/ack`, {
+          await fetchWithTimeout(`${this.cloudUrl}/api/sync/ack`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -1305,7 +1533,7 @@ export class SyncEngine {
               status: 'failed',
               failureReason: msg,
             }),
-          });
+          }, 15000);
         } catch {}
       }
     }
@@ -1313,11 +1541,12 @@ export class SyncEngine {
     return syncedCount;
   }
 
-  private buildDefaultLedgerEntries(item: any): UniversalVoucherLedgerEntry[] {
+  private buildDefaultLedgerEntries(item: any, targetCompanyName?: string): UniversalVoucherLedgerEntry[] {
     const vType = (item.voucherType || item.type || item.kind || '').toLowerCase();
     const amountRupees = typeof item.amountRupees === 'number' ? item.amountRupees : ((item.amount || 0) / 100);
     const partyName = item.partyName || item.partyLedgerName || 'Cash';
     const secondLedger = item.secondLedger || item.bankLedger || 'Cash';
+    const effectiveCompanyName = targetCompanyName || item.companyName;
 
     if (vType === 'receipt') {
       return [
@@ -1342,13 +1571,13 @@ export class SyncEngine {
         { ledgerName: secondLedger, amount: amountRupees, isDeemedPositive: false },
       ];
     } else if (vType === 'purchase') {
-      const purchLedger = item.purchaseLedger || item.purchaseLedgerName || this.resolvePurchaseLedger(item.companyName);
+      const purchLedger = item.purchaseLedger || item.purchaseLedgerName || this.resolvePurchaseLedger(effectiveCompanyName);
       return [
         { ledgerName: purchLedger, amount: amountRupees, isDeemedPositive: true },
         { ledgerName: partyName, amount: amountRupees, isDeemedPositive: false, isPartyLedger: true },
       ];
     } else {
-      const sLedger = item.salesLedger || item.salesLedgerName || this.resolveSalesLedger(item.companyName);
+      const sLedger = item.salesLedger || item.salesLedgerName || this.resolveSalesLedger(effectiveCompanyName);
       return [
         { ledgerName: partyName, amount: amountRupees, isDeemedPositive: true, isPartyLedger: true },
         { ledgerName: sLedger, amount: amountRupees, isDeemedPositive: false },
@@ -1475,6 +1704,10 @@ export class SyncEngine {
       }
 
       if (this.isRunning) {
+        if (this.pollTimer) {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = null;
+        }
         const nextDelay = this.pendingFullSync ? 500 : this.pollIntervalMs;
         this.pollTimer = setTimeout(poll, nextDelay);
       }
@@ -1489,43 +1722,52 @@ export class SyncEngine {
     // Fast lightweight outbox/heartbeat loop (every 5s) so newly queued challans & company switches sync immediately
     const fastOutboxPoll = async () => {
       if (!this.isRunning) return;
-      if (!this.activeSyncPromise && !this.outboxSyncPromise && this.cloudUrl) {
+      if (!this.activeSyncPromise && !this.outboxSyncPromise && !this.heartbeatInFlight && this.cloudUrl) {
+        this.heartbeatInFlight = true;
         try {
           const state = this.store.get();
           const key = this.agentSecretKey || state.agentSecretKey || 'dev-agent-secret-key';
+          const tallyOk = state.status === 'online';
+          const bodyObj = this.buildHeartbeatPayload(tallyOk);
           const res = await fetchWithTimeout(`${this.cloudUrl}/api/agent/sync`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               'x-agent-key': key,
             },
-            body: JSON.stringify({
-              companyId: this.companyId || state.companyId,
-              companyName: state.companyName,
-              tallyStatus: state.status || 'online',
-              tallyPort: this.client.getActivePort(),
-              openTallyCompanies: state.openTallyCompanies || (state.companyName ? [state.companyName] : []),
-              bundleSha256: state.bundleSha256 || undefined,
-            }),
+            body: JSON.stringify(bodyObj),
           }, 15000);
           if (res.ok) {
             const syncRes: any = await res.json().catch(() => ({}));
+            this.store.update({
+              cloudStatus: 'connected',
+              lastCloudSyncAt: new Date().toISOString(),
+            });
             if (Array.isArray(syncRes?.commands) && syncRes.commands.length > 0) {
               this.handleCloudCommands(syncRes.commands);
             }
             if (typeof syncRes?.pendingOutboxCount === 'number' && syncRes.pendingOutboxCount > 0) {
+              this.heartbeatInFlight = false;
               await this.triggerFastOutboxSync();
             }
           }
         } catch {}
+        finally {
+          this.heartbeatInFlight = false;
+        }
       }
       if (this.isRunning) {
+        if (this.outboxTimer) {
+          clearTimeout(this.outboxTimer);
+          this.outboxTimer = null;
+        }
         this.outboxTimer = setTimeout(fastOutboxPoll, this.outboxPollIntervalMs);
       }
     };
 
     // Run first sync immediately, and start fast outbox watcher
     this.triggerPollNow();
+    if (this.outboxTimer) clearTimeout(this.outboxTimer);
     this.outboxTimer = setTimeout(fastOutboxPoll, this.outboxPollIntervalMs);
   }
 

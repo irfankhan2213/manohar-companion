@@ -21,6 +21,135 @@ const xmlParser = new XMLParser({
   parseTagValue: false, // Keep values as strings to avoid floating point truncation
 });
 
+// Non-trimming parser used exclusively where Tally requires exact byte-for-byte names (e.g. SVCURRENTCOMPANY with trailing spaces)
+const rawXmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  textNodeName: '#text',
+  trimValues: false,
+  parseTagValue: false,
+});
+
+function decodeBasicXmlEntities(text: string): string {
+  return text
+    .replace(/&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+/**
+ * Strip illegal XML 1.0 control characters (including Tally's `&#4;` SysName marker for
+ * Primary / Not Applicable / Any and raw NUL/control bytes) before parsing.
+ */
+export function sanitizeTallyXml(xmlString: string): string {
+  if (!xmlString || typeof xmlString !== 'string') return '';
+  return xmlString
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '')
+    .replace(/&#0*(?:[0-8]|1[12]|1[4-9]|2\d|3[01]|6553[45]);/g, '')
+    .replace(/&#[xX]0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]|[fF]{3}[eEfF]);/g, '');
+}
+
+function parseSanitizedXml(xmlString: string, preserveSpaces: boolean = false): { cleanXml: string; parsed: any } {
+  const cleanXml = sanitizeTallyXml(xmlString);
+  if (!cleanXml.trim()) {
+    return { cleanXml, parsed: {} };
+  }
+  const parser = preserveSpaces ? rawXmlParser : xmlParser;
+  return { cleanXml, parsed: parser.parse(cleanXml) };
+}
+
+function extractTallyLineError(parsed: any, xmlString: string): string | null {
+  const envelope = parsed?.ENVELOPE || parsed?.envelope;
+  const body = envelope?.BODY || envelope?.body;
+  const data = body?.DATA || body?.data;
+  const candidates = [
+    data?.LINEERROR,
+    data?.IMPORTRESULT?.LINEERROR,
+    body?.LINEERROR,
+    body?.IMPORTRESULT?.LINEERROR,
+    envelope?.LINEERROR,
+    parsed?.LINEERROR,
+    parsed?.RESPONSE?.LINEERROR,
+    parsed?.IMPORTRESULT?.LINEERROR,
+  ];
+  for (const cand of candidates) {
+    if (cand !== undefined && cand !== null) {
+      const msg = toArray(cand).map(extractXmlText).filter(Boolean).join('; ');
+      if (msg) return decodeBasicXmlEntities(msg);
+    }
+  }
+  if (typeof xmlString === 'string' && /<LINEERROR\b/i.test(xmlString)) {
+    const matches = Array.from(xmlString.matchAll(/<LINEERROR[^>]*>([^<]+)<\/LINEERROR>/gi))
+      .map((m) => m[1]?.trim())
+      .filter((s): s is string => Boolean(s));
+    if (matches.length > 0) {
+      return decodeBasicXmlEntities(matches.join('; '));
+    }
+  }
+  return null;
+}
+
+function assertNoTallyLineError(parsed: any, xmlString: string, context: string): void {
+  const lineError = extractTallyLineError(parsed, xmlString);
+  if (lineError) {
+    throw new Error(`Tally ${context} error: ${lineError}`);
+  }
+}
+
+function extractRawXmlText(node: any): string {
+  if (node === undefined || node === null) return '';
+  if (typeof node === 'string') {
+    if (!node.trim()) return '';
+    return /[\r\n]/.test(node) ? node.trim() : node;
+  }
+  if (typeof node === 'number' || typeof node === 'boolean') return String(node);
+  if (typeof node === 'object') {
+    if (node['#text'] !== undefined) return extractRawXmlText(node['#text']);
+    if (node._ !== undefined) return extractRawXmlText(node._);
+    for (const k of Object.keys(node)) {
+      if (!k.startsWith('@_')) {
+        const val = extractRawXmlText(node[k]);
+        if (val && val.trim()) return val;
+      }
+    }
+  }
+  return '';
+}
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+function addDaysToIsoDate(isoDate: string, days: number): string {
+  const [yStr, mStr, dStr] = isoDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return '';
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  if (isNaN(dt.getTime())) return '';
+  return (
+    String(dt.getUTCFullYear()).padStart(4, '0') +
+    '-' +
+    String(dt.getUTCMonth() + 1).padStart(2, '0') +
+    '-' +
+    String(dt.getUTCDate()).padStart(2, '0')
+  );
+}
+
 // Helper to safely extract string text from any fast-xml-parser node (string, object with #text or attributes)
 export function extractXmlText(node: any): string {
   if (node === undefined || node === null) return '';
@@ -57,48 +186,65 @@ export function parseTallyAmount(amountStr?: any): number {
   const isCr = /(?:cr|credit)\.?$/i.test(raw);
   const isDr = /(?:dr|debit)\.?$/i.test(raw);
   const isTrailingMinus = /-\s*$/.test(raw) || raw.endsWith('-');
-  const isLeadingMinus = raw.startsWith('-');
-  const numOnly = raw.replace(/[^\d.-]/g, '');
-  const parsed = parseFloat(numOnly);
+  const isLeadingMinus = /^[-−]/.test(raw) || /^\(\s*-\s*\)/.test(raw);
+  const numMatch = raw.match(/\d+(?:\.\d+)?|\.\d+/);
+  if (!numMatch) return 0;
+  const parsed = parseFloat(numMatch[0]);
   if (isNaN(parsed)) return 0;
 
   const paise = rupeesToPaise(Math.abs(parsed));
+  if (paise === 0) return 0;
   // In Tally, debit is positive (receivable), credit is negative
-  if (isCr || isTrailingMinus || isLeadingMinus) return -paise;
+  if (isCr) return -paise;
   if (isDr) return paise;
-  return parsed < 0 ? -paise : paise;
+  if (isTrailingMinus || isLeadingMinus) return -paise;
+  return paise;
 }
 
 // Convert Tally Ledger balance to paise integer with correct debtor/creditor sign convention.
 // In Tally XML, Debit balances (money customers owe) are exported with a minus sign or "Dr" (e.g. "-329430.00" or "329430.00 Dr").
 // In business terms and SaaS collections, Debit is POSITIVE (money receivable from customers).
-// Credit balances (money owed to suppliers or customer advance) are exported without minus or with "Cr".
+// Credit balances (money owed to suppliers or customer advance) are exported without minus (with TYPE="Amount") or with "Cr".
 export function parseTallyLedgerBalance(amountStr?: any, isDebtor: boolean = true): number {
   if (amountStr === undefined || amountStr === null || amountStr === '') return 0;
+  const isTypedAmountNode = Boolean(
+    amountStr &&
+      typeof amountStr === 'object' &&
+      String(amountStr['@_TYPE'] || '').trim().toLowerCase() === 'amount'
+  );
   const text = extractXmlText(amountStr);
   if (!text) return 0;
   const raw = text.replace(/,/g, '').trim();
 
   const isCr = /(?:cr|credit)\.?$/i.test(raw);
   const isDr = /(?:dr|debit)\.?$/i.test(raw);
-  const isNegativeInXml = raw.startsWith('-') || /-\s*$/.test(raw) || raw.endsWith('-');
-  const numOnly = raw.replace(/[^\d.]/g, '');
-  const parsed = parseFloat(numOnly);
+  const isNegativeInXml = /^[-−]/.test(raw) || /-\s*$/.test(raw) || raw.endsWith('-');
+  const numMatch = raw.match(/\d+(?:\.\d+)?|\.\d+/);
+  if (!numMatch) return 0;
+  const parsed = parseFloat(numMatch[0]);
   if (isNaN(parsed) || parsed === 0) return 0;
 
   const paise = rupeesToPaise(parsed);
+  if (paise === 0) return 0;
 
   if (isDebtor) {
     // For Sundry Debtors (Customers):
-    // Standard Debit balance (money customer owes us) is exported in Tally XML as negative (e.g. "-329430.00"), "Dr", or unsigned.
-    // In SaaS / Collections, money receivable from customers must be POSITIVE (+32943000).
-    // Only if customer has an explicit credit balance (advance payment / credit note marked "Cr") is it negative.
+    // - Explicit Cr -> negative (customer advance)
+    // - Explicit Dr or leading/trailing minus in Tally XML -> positive (receivable)
+    // - Native Tally XML TYPE="Amount" positive value without Dr/minus -> Credit (customer advance -> negative)
+    // - Plain untyped unsigned number -> positive receivable (for formatted/mock fixtures)
     if (isCr) {
+      return -paise;
+    }
+    if (isDr || isNegativeInXml) {
+      return paise;
+    }
+    if (isTypedAmountNode) {
       return -paise;
     }
     return paise;
   } else {
-    // For Sundry Creditors (Suppliers):
+    // For Sundry Creditors (Suppliers) and non-debtor ledgers:
     // In double-entry convention: Debit is +, Credit is -
     // A normal creditor has a Credit balance (we owe supplier) -> -paise.
     // If explicitly Dr or negative in Tally XML (advance paid to supplier) -> +paise.
@@ -109,7 +255,7 @@ export function parseTallyLedgerBalance(amountStr?: any, isDebtor: boolean = tru
   }
 }
 
-// Convert Tally date string (e.g. "20261015" or "15-Oct-2026") to YYYY-MM-DD without UTC timezone drift
+// Convert Tally date string (e.g. "20261015", "15-Oct-2026", "15-Oct-26") to YYYY-MM-DD without UTC timezone drift
 export function parseTallyDate(dateStr?: any): string {
   const text = extractXmlText(dateStr);
   if (!text) return new Date().toISOString().slice(0, 10);
@@ -120,6 +266,18 @@ export function parseTallyDate(dateStr?: any): string {
   }
   if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
     return clean;
+  }
+  const dmyMatch = clean.match(/^(\d{1,2})[-\s/]([A-Za-z]{3,9})[-\s/](\d{2,4})$/);
+  if (dmyMatch) {
+    const dayNum = parseInt(dmyMatch[1]!, 10);
+    const monthNum = MONTH_NAME_MAP[dmyMatch[2]!.toLowerCase()];
+    let yearNum = parseInt(dmyMatch[3]!, 10);
+    if (dmyMatch[3]!.length === 2) {
+      yearNum = yearNum < 70 ? 2000 + yearNum : 1900 + yearNum;
+    }
+    if (monthNum && dayNum >= 1 && dayNum <= 31 && yearNum >= 1900 && yearNum <= 2999) {
+      return `${String(yearNum).padStart(4, '0')}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+    }
   }
   // Try JS Date using local calendar components so IST (+05:30) midnight does not shift back 1 day in UTC
   const d = new Date(clean);
@@ -133,60 +291,64 @@ export function parseTallyDate(dateStr?: any): string {
 }
 
 export function parseCompanyInfoResponse(xmlString: string): TallyCompanyInfo {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString, true);
+  assertNoTallyLineError(parsed, cleanXml, 'company info export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
 
-  // Prefer exact current company name from Tally (structured parse)
-  let companyName =
-    extractXmlText(data?.COMPNAMEFIELD) ||
-    extractXmlText(data?.COMPANYINFOLINE?.COMPNAMEFIELD) ||
-    extractXmlText(data?.LINE?.COMPNAMEFIELD) ||
-    extractXmlText(data?.COLLECTION?.COMPANYINFOLINE?.COMPNAMEFIELD) ||
-    extractXmlText(data?.COMPANYNAME) ||
-    extractXmlText(data?.['COMPANYNAME.LIST']?.COMPANYNAME) ||
-    extractXmlText(envelope?.['COMPANYNAME.LIST']?.COMPANYNAME) ||
-    extractXmlText(body?.DESC?.STATICVARIABLES?.SVCURRENTCOMPANY) ||
-    extractXmlText(data?.TALLYMESSAGE?.COMPANY?.NAME) ||
-    extractXmlText(data?.COMPANY?.NAME) ||
+  // Prefer exact current company name from Tally (structured parse preserving single-line spaces for SVCURRENTCOMPANY)
+  let rawCompanyName =
+    extractRawXmlText(data?.COMPNAMEFIELD) ||
+    extractRawXmlText(data?.COMPANYINFOLINE?.COMPNAMEFIELD) ||
+    extractRawXmlText(data?.LINE?.COMPNAMEFIELD) ||
+    extractRawXmlText(data?.COLLECTION?.COMPANYINFOLINE?.COMPNAMEFIELD) ||
+    extractRawXmlText(data?.COMPANYNAME) ||
+    extractRawXmlText(data?.['COMPANYNAME.LIST']?.COMPANYNAME) ||
+    extractRawXmlText(envelope?.['COMPANYNAME.LIST']?.COMPANYNAME) ||
+    extractRawXmlText(body?.DESC?.STATICVARIABLES?.SVCURRENTCOMPANY) ||
+    extractRawXmlText(data?.TALLYMESSAGE?.COMPANY?.NAME) ||
+    extractRawXmlText(data?.COMPANY?.NAME) ||
     '';
 
-  // Fallback to regex on raw XML string if structured node was nested or wrapped differently
-  if (!companyName && typeof xmlString === 'string') {
-    const fieldMatch = xmlString.match(/<COMPNAMEFIELD[^>]*>([^<]+)<\/COMPNAMEFIELD>/i);
+  // Fallback to regex on sanitized XML string if structured node was nested or wrapped differently
+  if (!rawCompanyName.trim() && typeof cleanXml === 'string') {
+    const fieldMatch = cleanXml.match(/<COMPNAMEFIELD[^>]*>([^<]+)<\/COMPNAMEFIELD>/i);
     if (fieldMatch && fieldMatch[1] && fieldMatch[1].trim()) {
-      companyName = fieldMatch[1].trim();
+      rawCompanyName = decodeBasicXmlEntities(/[\r\n]/.test(fieldMatch[1]) ? fieldMatch[1].trim() : fieldMatch[1]);
     } else {
-      const compNameMatch = xmlString.match(/<COMPANYNAME[^>]*>([^<]+)<\/COMPANYNAME>/i);
+      const compNameMatch = cleanXml.match(/<COMPANYNAME[^>]*>([^<]+)<\/COMPANYNAME>/i);
       if (compNameMatch && compNameMatch[1] && compNameMatch[1].trim()) {
-        companyName = compNameMatch[1].trim();
+        rawCompanyName = decodeBasicXmlEntities(/[\r\n]/.test(compNameMatch[1]) ? compNameMatch[1].trim() : compNameMatch[1]);
       } else {
-        const compAttrMatch = xmlString.match(/<COMPANY\s+[^>]*NAME="([^"]+)"/i);
+        const compAttrMatch = cleanXml.match(/<COMPANY\s+[^>]*NAME="([^"]+)"/i);
         if (compAttrMatch && compAttrMatch[1] && compAttrMatch[1].trim()) {
-          companyName = compAttrMatch[1].trim();
+          rawCompanyName = decodeBasicXmlEntities(compAttrMatch[1]);
         } else {
-          const svCompMatch = xmlString.match(/<SVCURRENTCOMPANY[^>]*>([^<]+)<\/SVCURRENTCOMPANY>/i);
+          const svCompMatch = cleanXml.match(/<SVCURRENTCOMPANY[^>]*>([^<]+)<\/SVCURRENTCOMPANY>/i);
           if (svCompMatch && svCompMatch[1] && svCompMatch[1].trim()) {
-            companyName = svCompMatch[1].trim();
+            rawCompanyName = decodeBasicXmlEntities(/[\r\n]/.test(svCompMatch[1]) ? svCompMatch[1].trim() : svCompMatch[1]);
           }
         }
       }
     }
   }
 
+  const cleanName = rawCompanyName.trim();
   const fromDate = parseTallyDate(extractXmlText(data?.COMPYEARFIELD || data?.COMPANYINFOLINE?.COMPYEARFIELD) || '20260401');
   const booksFrom = parseTallyDate(extractXmlText(data?.COMPBOOKSFIELD || data?.COMPANYINFOLINE?.COMPBOOKSFIELD) || fromDate);
 
   return {
-    name: companyName.trim(),
+    name: cleanName,
+    ...(rawCompanyName && rawCompanyName !== cleanName ? { tallyName: rawCompanyName } : {}),
     financialYearFrom: fromDate,
     booksFrom: booksFrom,
   };
 }
 
 export function parseOpenCompaniesResponse(xmlString: string): TallyCompanyInfo[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString, true);
+  assertNoTallyLineError(parsed, cleanXml, 'open companies export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -205,11 +367,11 @@ export function parseOpenCompaniesResponse(xmlString: string): TallyCompanyInfo[
     const rawComp = msg?.COMPANY || msg;
     if (!rawComp) continue;
 
-    const name = typeof rawComp === 'string'
-      ? rawComp
-      : extractXmlText(rawComp['@_NAME'] || rawComp.NAME || rawComp.COMPANYNAME);
-    if (!name) continue;
-    const cleanName = name.trim();
+    const rawName = typeof rawComp === 'string'
+      ? extractRawXmlText(rawComp)
+      : (extractRawXmlText(rawComp['@_NAME']) || extractRawXmlText(rawComp.NAME) || extractRawXmlText(rawComp.COMPANYNAME));
+    if (!rawName) continue;
+    const cleanName = rawName.trim();
     if (!cleanName || cleanName === '[object Object]' || seen.has(cleanName.toLowerCase())) continue;
     seen.add(cleanName.toLowerCase());
 
@@ -219,6 +381,7 @@ export function parseOpenCompaniesResponse(xmlString: string): TallyCompanyInfo[
 
     companies.push({
       name: cleanName,
+      ...(rawName !== cleanName ? { tallyName: rawName } : {}),
       financialYearFrom: fromDate,
       booksFrom,
       guid,
@@ -226,19 +389,21 @@ export function parseOpenCompaniesResponse(xmlString: string): TallyCompanyInfo[
   }
 
   // Regex fallback if structured collection parsing did not capture anything
-  if (companies.length === 0 && typeof xmlString === 'string') {
+  if (companies.length === 0 && typeof cleanXml === 'string') {
     const regexList = [
       /<COMPANY\s+[^>]*NAME="([^"]+)"/gi,
       /<COMPANYNAME[^>]*>([^<]+)<\/COMPANYNAME>/gi,
     ];
     for (const re of regexList) {
       let m: RegExpExecArray | null;
-      while ((m = re.exec(xmlString)) !== null) {
-        const cName = m[1]?.trim();
+      while ((m = re.exec(cleanXml)) !== null) {
+        const rawMatch = m[1] ? decodeBasicXmlEntities(/[\r\n]/.test(m[1]) ? m[1].trim() : m[1]) : '';
+        const cName = rawMatch.trim();
         if (cName && !seen.has(cName.toLowerCase())) {
           seen.add(cName.toLowerCase());
           companies.push({
             name: cName,
+            ...(rawMatch !== cName ? { tallyName: rawMatch } : {}),
             financialYearFrom: '2026-04-01',
             booksFrom: '2026-04-01',
           });
@@ -251,7 +416,8 @@ export function parseOpenCompaniesResponse(xmlString: string): TallyCompanyInfo[
 }
 
 export function parseLedgersResponse(xmlString: string): TallyLedger[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'ledgers export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -299,7 +465,8 @@ export function parseLedgersResponse(xmlString: string): TallyLedger[] {
 }
 
 export function parseBillsResponse(xmlString: string, today: string = new Date().toISOString().slice(0, 10)): TallyBill[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'bills export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -333,14 +500,28 @@ export function parseBillsResponse(xmlString: string, today: string = new Date()
 
     const rawBillDate = rawBill.BILLDATE || rawBill.DATE;
     const billDate = extractXmlText(rawBillDate) ? parseTallyDate(rawBillDate) : '';
-    const dueDateText = extractXmlText(rawBill.BILLDUE);
-    const dueDate = dueDateText ? parseTallyDate(dueDateText) : '';
+    const dueDateText = extractXmlText(
+      rawBill.BILLDUE || rawBill.DUEON || rawBill.DUEDATE || rawBill.BILLCREDITPERIOD
+    );
+    let dueDate = '';
+    if (dueDateText) {
+      const relDaysMatch = dueDateText.match(/^(\d+)\s*(?:days?|d)\.?$/i);
+      if (relDaysMatch && relDaysMatch[1] && /^\d{4}-\d{2}-\d{2}$/.test(billDate)) {
+        dueDate = addDaysToIsoDate(billDate, parseInt(relDaysMatch[1], 10));
+      } else {
+        const parsedDue = parseTallyDate(dueDateText);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(parsedDue)) {
+          dueDate = parsedDue;
+        }
+      }
+    }
 
     const isDebit = extractXmlText(rawBill.ISDEBIT ?? rawBill['@_ISDEBIT']).toLowerCase();
     const readBalance = (raw: unknown) => {
       const value = extractXmlText(raw);
       if (!/\d/.test(value)) return undefined;
       const paise = Math.abs(parseTallyAmount(value));
+      if (paise === 0) return 0;
       if (/(?:cr|credit)\.?$/i.test(value)) return -paise;
       if (/(?:dr|debit)\.?$/i.test(value)) return paise;
       return /^(no|false|0)$/.test(isDebit) ? -paise : paise;
@@ -410,9 +591,11 @@ function extractVoucherInventoryItems(v: any): Array<{ itemName: string; qty: nu
     const rawQtyStr = extractXmlText(
       inv.BILLEDQTY || inv.ACTUALQTY || inv.QTY || firstBatch?.BILLEDQTY || firstBatch?.ACTUALQTY
     );
-    const qtyMatch = rawQtyStr.match(/([-+]?\d+(\.\d+)?)/);
+    const primaryQtyPart = rawQtyStr.split(/[=(]/)[0] || rawQtyStr;
+    const normalizedQtyStr = primaryQtyPart.replace(/,/g, '');
+    const qtyMatch = normalizedQtyStr.match(/([-+]?\d+(?:\.\d+)?)/);
     const qty = qtyMatch && qtyMatch[1] ? Math.abs(parseFloat(qtyMatch[1])) : 1;
-    const unit = rawQtyStr.replace(/[-+]?\d+(\.\d+)?/g, '').trim() || 'pcs';
+    const unit = normalizedQtyStr.replace(/[-+]?\d+(?:\.\d+)?/g, '').trim() || 'pcs';
 
     const exportedRate = readInventoryPrice(inv.RATE) ?? readInventoryPrice(firstBatch?.RATE) ?? readInventoryPrice(firstAcct?.RATE);
     const allocationTotal = (entries: any[]) => {
@@ -448,7 +631,8 @@ export function parseVouchersResponse(
   xmlString: string,
   today: string = new Date().toISOString().slice(0, 10)
 ): { challans: TallyChallanSync[]; bills: TallyBill[]; maxAlterId?: number } {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'vouchers export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -533,7 +717,7 @@ export function parseVouchersResponse(
         date: dateStr,
         partyName: partyName.trim(),
         type: isDeliveryChallan ? 'sales' : 'purchase',
-        status: 'delivered',
+        status: 'synced',
         lines,
         notes: narration || undefined,
         roundOff: roundOffPaise,
@@ -548,7 +732,8 @@ export function parseVouchersResponse(
 }
 
 export function parseVoucherManifestResponse(xmlString: string): VoucherManifestItem[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'voucher manifest export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -589,7 +774,8 @@ export function parseVoucherManifestResponse(xmlString: string): VoucherManifest
 }
 
 export function parseStockItemsResponse(xmlString: string): TallyStockItem[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'stock items export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -604,9 +790,9 @@ export function parseStockItemsResponse(xmlString: string): TallyStockItem[] {
     const name = extractXmlText(rawItem['@_NAME'] || rawItem.NAME);
     if (!name || name === '[object Object]') continue;
 
-    // e.g. "100 pcs" -> 100
-    const rawQtyStr = extractXmlText(rawItem.CLOSINGBALANCE);
-    const qtyMatch = rawQtyStr.match(/([-+]?\d+(\.\d+)?)/);
+    // e.g. "1,250 pcs" or "-712 pcs" -> 1250 / -712
+    const rawQtyStr = extractXmlText(rawItem.CLOSINGBALANCE).replace(/,/g, '');
+    const qtyMatch = rawQtyStr.match(/([-+]?\d+(?:\.\d+)?)/);
     const closingQty = qtyMatch && qtyMatch[1] ? parseFloat(qtyMatch[1]) : 0;
 
     const rawUnits = extractXmlText(rawItem.BASEUNITS);
@@ -618,8 +804,20 @@ export function parseStockItemsResponse(xmlString: string): TallyStockItem[] {
     const rawPartNo = extractXmlText(rawItem.PARTNO);
     const partNo = rawPartNo && rawPartNo !== '[object Object]' ? rawPartNo : undefined;
 
-    const closingRate = parseTallyAmount(rawItem.CLOSINGRATE);
-    const closingValue = Math.abs(parseTallyAmount(rawItem.CLOSINGVALUE));
+    const closingRate = Math.abs(parseTallyAmount(rawItem.CLOSINGRATE));
+    const rawClosingValText = extractXmlText(rawItem.CLOSINGVALUE);
+    const absClosingVal = Math.abs(parseTallyAmount(rawItem.CLOSINGVALUE));
+    const isExplicitCrVal = /(?:cr|credit)\.?$/i.test(rawClosingValText);
+    let closingValue: number;
+    if (absClosingVal === 0) {
+      closingValue = 0;
+    } else if (closingQty < 0) {
+      closingValue = -absClosingVal;
+    } else if (closingQty > 0) {
+      closingValue = isExplicitCrVal ? -absClosingVal : absClosingVal;
+    } else {
+      closingValue = parseTallyLedgerBalance(rawItem.CLOSINGVALUE, false);
+    }
     const alterId = parseInt(extractXmlText(rawItem.ALTERID) || '0', 10) || 0;
 
     stockItems.push({
@@ -638,38 +836,30 @@ export function parseStockItemsResponse(xmlString: string): TallyStockItem[] {
 }
 
 export function parseVoucherImportResponse(xmlString: string): VoucherImportResult {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
   const resp = parsed?.RESPONSE || parsed?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT || parsed?.ENVELOPE?.BODY?.IMPORTRESULT || parsed?.IMPORTRESULT;
 
   let created = parseInt(extractXmlText(resp?.CREATED) || '0', 10) || 0;
   let altered = parseInt(extractXmlText(resp?.ALTERED) || '0', 10) || 0;
   let errors = parseInt(extractXmlText(resp?.ERRORS) || '0', 10) || 0;
+  let ignored = parseInt(extractXmlText(resp?.IGNORED) || '0', 10) || 0;
 
   // Regex fallback if fast-xml-parser structure differs
-  if (created === 0 && altered === 0 && errors === 0 && typeof xmlString === 'string') {
-    const cMatch = xmlString.match(/<CREATED[^>]*>(\d+)<\/CREATED>/i);
-    const aMatch = xmlString.match(/<ALTERED[^>]*>(\d+)<\/ALTERED>/i);
-    const eMatch = xmlString.match(/<ERRORS[^>]*>(\d+)<\/ERRORS>/i);
+  if (created === 0 && altered === 0 && errors === 0 && typeof cleanXml === 'string') {
+    const cMatch = cleanXml.match(/<CREATED[^>]*>(\d+)<\/CREATED>/i);
+    const aMatch = cleanXml.match(/<ALTERED[^>]*>(\d+)<\/ALTERED>/i);
+    const eMatch = cleanXml.match(/<ERRORS[^>]*>(\d+)<\/ERRORS>/i);
+    const iMatch = cleanXml.match(/<IGNORED[^>]*>(\d+)<\/IGNORED>/i);
     if (cMatch && cMatch[1]) created = parseInt(cMatch[1], 10);
     if (aMatch && aMatch[1]) altered = parseInt(aMatch[1], 10);
     if (eMatch && eMatch[1]) errors = parseInt(eMatch[1], 10);
+    if (iMatch && iMatch[1]) ignored = parseInt(iMatch[1], 10);
   }
 
   // Check for error lines
-  let lineErrors = resp?.LINEERROR ? toArray(resp.LINEERROR).map(extractXmlText).join('; ') : undefined;
-  if (!lineErrors && typeof xmlString === 'string') {
-    const errMatches = Array.from(xmlString.matchAll(/<LINEERROR[^>]*>([^<]+)<\/LINEERROR>/gi))
-      .map((m) => m[1]?.trim())
-      .filter(Boolean);
-    if (errMatches.length > 0) lineErrors = errMatches.join('; ');
-  }
-  if (lineErrors) {
-    lineErrors = lineErrors
-      .replace(/&apos;/gi, "'")
-      .replace(/&quot;/gi, '"')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&amp;/gi, '&');
+  let lineErrors = extractTallyLineError(parsed, cleanXml) || undefined;
+  if (!lineErrors && errors === 0 && created === 0 && altered === 0 && ignored > 0) {
+    lineErrors = `Tally ignored import (0 created, 0 altered, ${ignored} ignored)`;
   }
 
   return {
@@ -682,7 +872,8 @@ export function parseVoucherImportResponse(xmlString: string): VoucherImportResu
 }
 
 export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySyncVoucher[]; maxAlterId: number } {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'all vouchers export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;
@@ -701,20 +892,21 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
 
   for (const v of messages) {
     if (!v || typeof v !== 'object') continue;
-    const vAlterId = parseInt(extractXmlText(v.ALTERID || v['@_ALTERID']) || '0', 10);
+    const vAlterId = parseInt(extractXmlText(v.ALTERID || v['@_ALTERID']) || '0', 10) || 0;
     if (vAlterId > maxAlterId) maxAlterId = vAlterId;
 
     const vchType = extractXmlText(v.VOUCHERTYPENAME || v['@_VCHTYPE'] || v.VCHTYPE);
-    const vchNumber = extractXmlText(v.VOUCHERNUMBER || v['@_VOUCHERNUMBER'] || v.NAME);
-    if (!vchNumber || vchNumber === '[object Object]') continue;
+    const masterId = extractXmlText(v.MASTERID || v['@_MASTERID'] || v.GUID) || undefined;
+    const guid = extractXmlText(v.GUID || v['@_GUID']) || undefined;
+    const rawVchNumber = extractXmlText(v.VOUCHERNUMBER || v['@_VOUCHERNUMBER'] || v.NAME);
+    const vchNumber = rawVchNumber && rawVchNumber !== '[object Object]' ? rawVchNumber : (masterId || '');
+    if (!vchNumber) continue;
 
     const dateStr = parseTallyDate(v.DATE || v['@_DATE']);
     const partyName = extractXmlText(
       v.PARTYLEDGERNAME || v.PARTYNAME || v.BASICBUYERNAME || v['@_PARTYLEDGERNAME']
     );
     const narration = extractXmlText(v.NARRATION);
-    const masterId = extractXmlText(v.MASTERID || v['@_MASTERID'] || v.GUID) || undefined;
-    const guid = extractXmlText(v.GUID || v['@_GUID']) || undefined;
     const id = guid || (masterId ? `vch-${masterId}` : `vch-${vchType}-${vchNumber}-${dateStr}`);
 
     const isCancelledStr = extractXmlText(v.ISCANCELLED);
@@ -722,10 +914,10 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
     const isOptionalStr = extractXmlText(v.ISOPTIONAL);
     const isOptional = isOptionalStr.toLowerCase() === 'yes';
 
-    // Parse ledger entries
-    const rawLedgerList = toArray(
-      v['LEDGERENTRIES.LIST'] || v.LEDGERENTRIES || v['ALLLEDGERENTRIES.LIST'] || v.ALLLEDGERENTRIES
-    );
+    // Parse ledger entries (prefer ALLLEDGERENTRIES when richer than LEDGERENTRIES)
+    const allLedList = toArray(v['ALLLEDGERENTRIES.LIST'] || v.ALLLEDGERENTRIES);
+    const regLedList = toArray(v['LEDGERENTRIES.LIST'] || v.LEDGERENTRIES);
+    const rawLedgerList = allLedList.length > regLedList.length ? allLedList : (regLedList.length > 0 ? regLedList : allLedList);
     const ledgerEntries: NonNullable<TallySyncVoucher['ledgerEntries']> = [];
     let voucherAmount = 0;
 
@@ -749,6 +941,47 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
       });
       if (Math.abs(amountPaise) > voucherAmount) {
         voucherAmount = Math.abs(amountPaise);
+      }
+    }
+
+    // In Tally Invoice View (Sales/Purchase), contra Sales/Purchase ledgers live inside
+    // ALLINVENTORYENTRIES.LIST -> ACCOUNTINGALLOCATIONS.LIST rather than top-level LEDGERENTRIES.LIST.
+    const existingLedgerKeys = new Set(
+      ledgerEntries.map((le) => `${le.ledger.trim().toLowerCase()}|${le.isDebit ? 'D' : 'C'}`)
+    );
+    const rawInvNodes = toArray(
+      v['ALLINVENTORYENTRIES.LIST'] ||
+      v['INVENTORYENTRIES.LIST'] ||
+      v.ALLINVENTORYENTRIES ||
+      v.INVENTORYENTRIES
+    );
+    const contraAllocTotals = new Map<string, { ledger: string; amount: number; isDebit: boolean }>();
+    for (const inv of rawInvNodes) {
+      if (!inv || typeof inv !== 'object') continue;
+      const allocs = toArray(inv['ACCOUNTINGALLOCATIONS.LIST'] || inv.ACCOUNTINGALLOCATIONS);
+      for (const alloc of allocs) {
+        if (!alloc || typeof alloc !== 'object') continue;
+        const allocLedger = extractXmlText(alloc.LEDGERNAME);
+        if (!allocLedger || allocLedger === '[object Object]') continue;
+        const allocAmountPaise = parseTallyAmount(alloc.AMOUNT);
+        const absAlloc = Math.abs(allocAmountPaise);
+        if (absAlloc === 0) continue;
+        const allocDir = extractXmlText(alloc.ISDEEMEDPOSITIVE).toLowerCase();
+        const isDebit = allocDir ? allocDir === 'yes' : allocAmountPaise < 0;
+        const key = `${allocLedger.trim().toLowerCase()}|${isDebit ? 'D' : 'C'}`;
+        if (existingLedgerKeys.has(key)) continue;
+        const prev = contraAllocTotals.get(key);
+        if (prev) {
+          prev.amount += absAlloc;
+        } else {
+          contraAllocTotals.set(key, { ledger: allocLedger, amount: absAlloc, isDebit });
+        }
+      }
+    }
+    for (const contra of contraAllocTotals.values()) {
+      ledgerEntries.push(contra);
+      if (contra.amount > voucherAmount) {
+        voucherAmount = contra.amount;
       }
     }
 
@@ -795,7 +1028,8 @@ export function parseAllVouchersResponse(xmlString: string): { vouchers: TallySy
 }
 
 export function parseGroupsResponse(xmlString: string): TallyGroup[] {
-  const parsed = xmlParser.parse(xmlString);
+  const { cleanXml, parsed } = parseSanitizedXml(xmlString);
+  assertNoTallyLineError(parsed, cleanXml, 'groups export');
   const envelope = parsed?.ENVELOPE || parsed?.envelope;
   const body = envelope?.BODY || envelope?.body;
   const data = body?.DATA || body?.data;

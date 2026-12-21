@@ -2,6 +2,7 @@ import { Paise } from '@saas/shared';
 
 export interface TallyCompanyInfo {
   name: string;
+  tallyName?: string;
   financialYearFrom: string;
   booksFrom: string;
   guid?: string;
@@ -152,6 +153,7 @@ export interface AgentState {
   lastSyncedAt?: string;
   status: 'online' | 'offline';
   tallyPort?: number;
+  pollIntervalMs?: number;
   openTallyCompanies?: string[];
   bundleSha256?: string;
   cloudStatus?: 'connected' | 'disconnected' | 'error';

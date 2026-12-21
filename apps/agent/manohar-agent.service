@@ -14,8 +14,8 @@ StandardError=append:/var/log/manohar-agent.log
 Environment=NODE_ENV=production
 Environment=CLOUD_URL=https://manohar.evolveexpert.com
 Environment=COMPANY_ID=c-1793000752410
-Environment=AGENT_KEY=agt_a060dc3b5a57140ec88d95e9e7de47e0294fde6025bbaf77
-Environment=TALLY_URL=http://127.0.0.1:9000
+Environment=AGENT_KEY=REPLACE_WITH_AGENT_SECRET_KEY
+Environment=TALLY_URL=http://127.0.0.1:25853
 
 [Install]
 WantedBy=multi-user.target

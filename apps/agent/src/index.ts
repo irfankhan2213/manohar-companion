@@ -11,25 +11,31 @@ import { formatINR } from '@saas/shared';
 const args = process.argv.slice(2);
 const command = args[0] || 'help';
 
-const isMock = args.includes('--mock');
-const intervalArg = args.find((a) => a.startsWith('--interval='));
-const pollIntervalMs = intervalArg ? parseInt(intervalArg.split('=')[1]!, 10) : 30000;
+function getArgValue(prefix: string): string | undefined {
+  const found = args.find((a) => a.startsWith(prefix));
+  return found !== undefined ? found.slice(prefix.length) : undefined;
+}
 
-const cloudArg = args.find((a) => a.startsWith('--cloud='));
-const companyArg = args.find((a) => a.startsWith('--company='));
-const keyArg = args.find((a) => a.startsWith('--key='));
-const tallyArg = args.find((a) => a.startsWith('--tally='));
+const isMock = args.includes('--mock');
+const intervalRaw = getArgValue('--interval=');
+const cloudArgVal = getArgValue('--cloud=');
+const companyArgVal = getArgValue('--company=');
+const keyArgVal = getArgValue('--key=');
+const tallyArgVal = getArgValue('--tally=');
 
 const store = new StateStore();
 const savedState = store.get();
 
-const cloudUrl = cloudArg ? cloudArg.split('=')[1] : (process.env.CLOUD_URL || savedState.cloudUrl || 'https://manohar.evolveexpert.com');
-const companyId = companyArg ? companyArg.split('=')[1] : (process.env.COMPANY_ID || savedState.companyId || '');
-const agentSecretKey = keyArg ? keyArg.split('=')[1] : (process.env.AGENT_KEY || savedState.agentSecretKey || 'dev-agent-secret-key');
-const rawTallyUrl = tallyArg ? tallyArg.split('=')[1] : (process.env.TALLY_URL || savedState.tallyUrl || 'http://127.0.0.1:25853');
+const parsedInterval = intervalRaw !== undefined ? parseInt(intervalRaw, 10) : (savedState.pollIntervalMs || 30000);
+const pollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 5000 ? parsedInterval : 30000;
+
+const cloudUrl = (cloudArgVal ?? (process.env.CLOUD_URL || savedState.cloudUrl || 'https://manohar.evolveexpert.com')).trim().replace(/\/+$/, '');
+const companyId = (companyArgVal ?? (process.env.COMPANY_ID || savedState.companyId || '')).trim();
+const agentSecretKey = (keyArgVal ?? (process.env.AGENT_KEY || savedState.agentSecretKey || 'dev-agent-secret-key')).trim();
+const rawTallyUrl = tallyArgVal ?? (process.env.TALLY_URL || savedState.tallyUrl || 'http://127.0.0.1:25853');
 const customPort = (savedState as any)?.tallyPort || (savedState as any)?.port;
-let tallyUrl = rawTallyUrl || 'http://127.0.0.1:25853';
-if (customPort && !tallyArg) {
+let tallyUrl = (rawTallyUrl || 'http://127.0.0.1:25853').trim();
+if (customPort && tallyArgVal === undefined) {
   try {
     const u = new URL(tallyUrl);
     u.port = String(customPort);
@@ -73,8 +79,8 @@ const engine = new SyncEngine({
   },
 });
 
-async function main() {
-  if (cloudUrl && !isMock && (command === 'start' || command === 'sync' || command === 'status')) {
+async function runStartupOtaCheck(): Promise<void> {
+  if (cloudUrl && !isMock) {
     try {
       const updated = await engine.checkAndApplyOtaUpdate();
       if (updated) {
@@ -82,6 +88,12 @@ async function main() {
         process.exit(42);
       }
     } catch {}
+  }
+}
+
+async function main() {
+  if (command === 'status') {
+    await runStartupOtaCheck();
   }
 
   switch (command) {
@@ -106,6 +118,7 @@ async function main() {
       try {
         const infoRes = await fetch(`${cloudUrl}/api/sync/info`, {
           headers: { 'x-agent-key': agentSecretKey || '' },
+          signal: AbortSignal.timeout(15000),
         });
         if (infoRes.ok) {
           const info: any = await infoRes.json();
@@ -131,10 +144,16 @@ async function main() {
 
     case 'config': {
       const patch: any = {};
-      if (cloudArg) patch.cloudUrl = cloudArg.split('=')[1];
-      if (companyArg) patch.companyId = companyArg.split('=')[1];
-      if (keyArg) patch.agentSecretKey = keyArg.split('=')[1];
-      if (tallyArg) patch.tallyUrl = tallyArg.split('=')[1];
+      if (cloudArgVal !== undefined) patch.cloudUrl = cloudArgVal.trim().replace(/\/+$/, '');
+      if (companyArgVal !== undefined) patch.companyId = companyArgVal.trim();
+      if (keyArgVal !== undefined) patch.agentSecretKey = keyArgVal.trim();
+      if (tallyArgVal !== undefined) {
+        patch.tallyUrl = tallyArgVal.trim();
+        try {
+          const parsedPort = parseInt(new URL(patch.tallyUrl).port, 10);
+          if (parsedPort > 0 && parsedPort < 65536) patch.tallyPort = parsedPort;
+        } catch {}
+      }
       store.update(patch);
       console.log('Configuration updated:');
       console.log(store.get());
@@ -148,6 +167,7 @@ async function main() {
       try {
         const res = await fetch(`${cloudUrl}/api/sync/info`, {
           headers: { 'x-agent-key': agentSecretKey || '' },
+          signal: AbortSignal.timeout(15000),
         });
         if (res.ok) {
           console.log(`2. Cloud SaaS API:         SUCCESS (${cloudUrl})`);
@@ -171,6 +191,7 @@ async function main() {
       }
       const lockPath = path.resolve(path.dirname(store.getFilePath()), 'agent.lock');
       const releaseSyncLock = acquireSingleInstanceLock(lockPath);
+      await runStartupOtaCheck();
       console.log(`Starting 2-way sync (Mode: ${client.isMockMode() ? 'Mock' : 'Live'})...`);
       try {
         const payload = await engine.runSyncOnce();
@@ -218,9 +239,10 @@ async function main() {
         process.exit(1);
       }
 
-      // Single-instance mutex check to prevent multiple agent instances from competing over Tally
+      // Single-instance mutex check BEFORE OTA update so a duplicate instance never mutates tally-agent.mjs
       const lockPath = path.resolve(path.dirname(store.getFilePath()), 'agent.lock');
       const releaseLock = acquireSingleInstanceLock(lockPath);
+      await runStartupOtaCheck();
 
       console.log(`Starting Tally Sync Agent daemon (Poll Interval: ${pollIntervalMs}ms)...`);
       console.log(`Tally URL:  ${tallyUrl}`);
@@ -238,6 +260,7 @@ async function main() {
       };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
+      process.on('SIGBREAK', shutdown);
       break;
     }
 
@@ -248,7 +271,7 @@ async function main() {
         process.exit(1);
       }
       const pairCode = code.trim();
-      const targetCloudUrl = cloudArg ? cloudArg.split('=')[1] : (process.env.CLOUD_URL || savedState.cloudUrl || 'https://manohar.evolveexpert.com');
+      const targetCloudUrl = (cloudArgVal ?? (process.env.CLOUD_URL || savedState.cloudUrl || 'https://manohar.evolveexpert.com')).trim().replace(/\/+$/, '');
       console.log(`Connecting to Cloud SaaS: ${targetCloudUrl}`);
       console.log(`Submitting pairing code:  ${pairCode}...`);
       try {
@@ -256,6 +279,7 @@ async function main() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: pairCode }),
+          signal: AbortSignal.timeout(15000),
         });
         const data: any = await res.json();
         if (!res.ok || !data.success) {
