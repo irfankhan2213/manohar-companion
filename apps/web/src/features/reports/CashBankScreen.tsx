@@ -1,18 +1,18 @@
 import React from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, RefreshCw, Printer, Landmark, Wallet } from 'lucide-react';
-import { formatINR } from '@saas/shared';
+import { RefreshCw, Printer, Landmark, Wallet } from 'lucide-react';
+import { formatINR, getTodayIST } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
+import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
+import { Button } from '../../components/ui/Button.js';
 import { triggerNativePrint } from '../../utils/printUtils.js';
 
 export const CashBankScreen: React.FC = () => {
-  const navigate = useNavigate();
   const { currentCompanyId } = useAppStore();
 
-  const { data: cb, isLoading, refetch, isRefetching } = useQuery({
+  const { data: cb, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ['cash-bank', currentCompanyId],
     queryFn: () => (api.reports?.cashBank ? api.reports.cashBank(currentCompanyId) : null),
   });
@@ -22,30 +22,31 @@ export const CashBankScreen: React.FC = () => {
     queryFn: () => api.companies.list(),
   });
   const currentCompany = companies.find((c) => c.id === currentCompanyId);
+  const companyLabel =
+    currentCompanyId === 'all' ? 'All companies' : currentCompany?.name || 'Company';
 
   const handlePrint = () => {
-    triggerNativePrint(`Cash & Bank - ${currentCompany?.name || 'Company'}`);
+    triggerNativePrint(`Cash & Bank - ${companyLabel}`);
   };
 
   const cashAccounts = (cb?.accounts || []).filter((a: any) => a.type === 'cash');
   const bankAccounts = (cb?.accounts || []).filter((a: any) => a.type === 'bank');
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6">
-      {/* Top Navigation */}
-      <div className="flex items-center justify-between mb-4 no-print print:hidden">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-label-2 hover:text-label font-medium text-subhead transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Back</span>
-        </button>
-
-        <div className="flex items-center gap-2">
+    <LargeTitleScreen
+      title="Cash & Bank Summary"
+      subtitle={
+        <div className="text-footnote text-label-3">
+          {companyLabel} · Real-time ledger balances as at {cb?.asOfDate || getTodayIST()}
+        </div>
+      }
+      showBack
+      contentClassName="min-w-0 max-w-4xl"
+      headerAction={
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
+            aria-label="Refresh Cash and Bank"
             onClick={() => refetch()}
             disabled={isRefetching}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
@@ -55,6 +56,7 @@ export const CashBankScreen: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-label="Print Cash and Bank Summary"
             onClick={handlePrint}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
             title="Print Summary"
@@ -62,23 +64,10 @@ export const CashBankScreen: React.FC = () => {
             <Printer className="w-4 h-4" />
           </button>
         </div>
-      </div>
-
-      {/* Screen Title */}
-      <div className="mb-6">
-        <div className="text-caption font-semibold uppercase tracking-wider text-accent">
-          Liquidity &amp; Treasury
-        </div>
-        <h1 className="text-title-1 font-bold text-label tracking-tight">
-          Cash &amp; Bank Summary
-        </h1>
-        <div className="text-footnote text-label-3 mt-0.5">
-          {currentCompany?.name || 'Company'} · Real-time ledger balances as at {cb?.asOfDate || new Date().toISOString().slice(0, 10)}
-        </div>
-      </div>
-
+      }
+    >
       {/* Key Balances Grid */}
-      <div className={`grid grid-cols-1 ${bankAccounts.length > 0 ? 'sm:grid-cols-2' : ''} gap-4 mb-6`}>
+      <div className={`grid grid-cols-1 ${bankAccounts.length > 0 ? 'sm:grid-cols-2' : ''} gap-4`}>
         <div className="bg-surface rounded-ios-card p-4 border border-separator/40 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-caption uppercase tracking-wider text-label-3 font-semibold">
@@ -113,6 +102,18 @@ export const CashBankScreen: React.FC = () => {
       {isLoading ? (
         <div className="p-12 text-center text-label-2 text-subhead animate-pulse">
           Loading Cash accounts...
+        </div>
+      ) : isError ? (
+        <div
+          role="alert"
+          className="p-8 text-center bg-surface rounded-ios-card border border-separator/40 flex flex-col items-center gap-3"
+        >
+          <span className="text-subhead font-semibold text-danger">
+            Could not load Cash &amp; Bank balances.
+          </span>
+          <Button variant="tinted" size="small" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       ) : (
         <div className="flex flex-col gap-6">
@@ -167,6 +168,6 @@ export const CashBankScreen: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+    </LargeTitleScreen>
   );
 };

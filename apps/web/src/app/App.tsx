@@ -77,20 +77,33 @@ const RequireAuth: React.FC<{ standalone?: boolean; children?: React.ReactElemen
   standalone,
   children,
 }) => {
-  const { authToken, currentUser, currentTenant, currentCompanyId, setUser, logout } = useAppStore();
-  const prevScopeRef = React.useRef<string>(`${currentTenant?.id || ''}_${currentCompanyId}`);
+  const { authToken, currentUser, currentTenant, currentCompanyId, language, setUser, logout } = useAppStore();
+  const prevTenantRef = React.useRef<string>(currentTenant?.id || '');
+  const prevCompanyRef = React.useRef<string>(currentCompanyId);
 
-  // Flush TanStack Query cache on logout or tenant/branch switch to prevent cross-tenant cache bleed
+  // Sync persisted i18n language on mount/updates
+  React.useEffect(() => {
+    if (typeof document !== 'undefined' && language) {
+      document.documentElement.lang = language;
+    }
+  }, [language]);
+
+  // Flush TanStack Query cache on logout or tenant switch (clear), and invalidate on company branch switch
   React.useEffect(() => {
     if (!authToken) {
       queryClient.clear();
+      prevTenantRef.current = '';
+      prevCompanyRef.current = currentCompanyId;
       return;
     }
-    const nextScope = `${currentTenant?.id || ''}_${currentCompanyId}`;
-    if (prevScopeRef.current && prevScopeRef.current !== nextScope) {
+    const nextTenant = currentTenant?.id || '';
+    if (prevTenantRef.current && prevTenantRef.current !== nextTenant) {
+      queryClient.clear();
+    } else if (prevCompanyRef.current && prevCompanyRef.current !== currentCompanyId) {
       queryClient.invalidateQueries();
     }
-    prevScopeRef.current = nextScope;
+    prevTenantRef.current = nextTenant;
+    prevCompanyRef.current = currentCompanyId;
   }, [authToken, currentTenant?.id, currentCompanyId]);
 
   React.useEffect(() => {
@@ -151,7 +164,12 @@ export const App: React.FC = () => {
   return (
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
-        <BrowserRouter>
+        <BrowserRouter
+          future={{
+            v7_startTransition: true,
+            v7_relativeSplatPath: true,
+          }}
+        >
           <Routes>
             {/* Public Login Route */}
             <Route path="/login" element={<LoginScreen />} />

@@ -113,13 +113,30 @@ export const RemindersScreen: React.FC = () => {
       ? FIXED_TODAY
       : getTodayIST();
 
-  // Calculate overdue balances
+  const getPartyPhones = (p: Party): string[] => {
+    const combined = [...(p.phones ?? []), ...(p.customPhones ?? [])];
+    return Array.from(new Set(combined.filter(Boolean)));
+  };
+
+  // Calculate overdue balances (strictly for customer debtors; exclude suppliers & on-account entries)
   const overdueItems = React.useMemo(() => {
     return parties
+      .filter((party) => {
+        const isCreditor =
+          party.partyType === 'creditor' ||
+          Boolean(party.parentGroup && party.parentGroup.toLowerCase().includes('creditor')) ||
+          Boolean(party.notes && party.notes.toLowerCase().includes('creditor'));
+        return !isCreditor;
+      })
       .map((party) => {
         const partyBills = bills.filter((b) => b.partyId === party.id);
         const overdueBills = partyBills.filter(
-          (b) => b.pending > 0 && getDaysOverdue(b.dueDate, effectiveToday) > 0
+          (b) =>
+            !b.onAccount &&
+            b.pendingKnown !== false &&
+            b.pending > 0 &&
+            Boolean(b.dueDate) &&
+            getDaysOverdue(b.dueDate, effectiveToday) > 0
         );
         const totalOverdue = overdueBills.reduce((sum, b) => sum + b.pending, 0);
         let maxDaysLate = 0;
@@ -132,8 +149,10 @@ export const RemindersScreen: React.FC = () => {
           }
         }
         const collector = users.find((u) => u.id === party.collectorId);
+        const allPhones = getPartyPhones(party);
         return {
           party,
+          allPhones,
           overdueBills,
           totalOverdue,
           maxDaysLate,
@@ -153,7 +172,7 @@ export const RemindersScreen: React.FC = () => {
         (item) =>
           item.party.name.toLowerCase().includes(q) ||
           item.party.city.toLowerCase().includes(q) ||
-          item.party.phones.some((p) => p.includes(q)) ||
+          item.allPhones.some((p) => p.toLowerCase().includes(q)) ||
           (item.collector?.name.toLowerCase().includes(q) ?? false)
       );
     }
@@ -167,6 +186,7 @@ export const RemindersScreen: React.FC = () => {
 
   const totalOverdueAmount = overdueItems.reduce((sum, item) => sum + item.totalOverdue, 0);
   const pausedParties = parties.filter((p) => p.remindersPaused);
+  const overduePausedCount = overdueItems.filter((item) => item.party.remindersPaused).length;
   const unreadCount = threads.reduce((sum, t) => sum + t.unread, 0);
 
   const updateRulesMutation = useMutation({
@@ -177,6 +197,12 @@ export const RemindersScreen: React.FC = () => {
       showToast({
         message: 'Reminder configuration updated',
         variant: 'success',
+      });
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not update reminder settings',
+        variant: 'danger',
       });
     },
   });
@@ -195,6 +221,12 @@ export const RemindersScreen: React.FC = () => {
       setNewPersonName('');
       setNewPersonPhone('');
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not update customer contact',
+        variant: 'danger',
+      });
+    },
   });
 
   const createPartyMutation = useMutation({
@@ -211,16 +243,21 @@ export const RemindersScreen: React.FC = () => {
       setNewPartyName('');
       setNewPersonPhone('');
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not add customer',
+        variant: 'danger',
+      });
+    },
   });
 
   const toggleStep = (index: number) => {
     if (!rules || !canConfigure) return;
-    const newSteps = [...rules.steps];
-    const target = newSteps[index];
-    if (target) {
-      target.enabled = !target.enabled;
-      updateRulesMutation.mutate({ steps: newSteps });
-    }
+    if (!rules.steps[index]) return;
+    const newSteps = rules.steps.map((step, i) =>
+      i === index ? { ...step, enabled: !step.enabled } : step
+    );
+    updateRulesMutation.mutate({ steps: newSteps });
   };
 
   const handleOpenAddPerson = (party?: Party) => {
@@ -277,11 +314,13 @@ export const RemindersScreen: React.FC = () => {
   };
 
   const handleSendOneClickReminder = (item: typeof overdueItems[0]) => {
-    const primaryPhone = item.party.phones[0] || '';
+    const primaryPhone = item.allPhones[0] || '';
     if (!primaryPhone) {
       showToast({ message: `No phone number on record for ${item.party.name}` });
       return;
     }
+    const partyCompanyName =
+      companies.find((c) => c.id === item.party.companyId)?.name || activeCompany?.name;
     openWhatsAppReminderUrl({
       phone: primaryPhone,
       partyName: item.party.name,
@@ -289,7 +328,7 @@ export const RemindersScreen: React.FC = () => {
       oldestBillNo: item.oldestBill?.billNo,
       daysLate: item.maxDaysLate,
       dueDate: item.oldestBill?.dueDate ?? undefined,
-      companyName: activeCompany?.name,
+      companyName: partyCompanyName,
     });
     showToast({
       message: `Opening WhatsApp with built reminder for ${item.party.name}...`,
@@ -361,6 +400,7 @@ export const RemindersScreen: React.FC = () => {
           </div>
           <input
             type="checkbox"
+            aria-label="Enable WhatsApp Reminder System"
             checked={isWhatsAppActive}
             disabled={!canConfigure}
             onChange={(e) =>
@@ -398,6 +438,7 @@ export const RemindersScreen: React.FC = () => {
           <Search className="w-4 h-4 text-label-3 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="search"
+            aria-label="Search overdue customers"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search customer, city, phone, or staff..."
@@ -412,7 +453,7 @@ export const RemindersScreen: React.FC = () => {
               value: 'urgent',
               label: `Urgent >30d (${overdueItems.filter((i) => i.maxDaysLate > 30).length})`,
             },
-            { value: 'paused', label: `Paused (${pausedParties.length})` },
+            { value: 'paused', label: `Paused (${overduePausedCount})` },
           ]}
           value={tabFilter}
           onChange={(val) => setTabFilter(val as typeof tabFilter)}
@@ -464,11 +505,11 @@ export const RemindersScreen: React.FC = () => {
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="flex items-center gap-1 font-mono text-label font-medium bg-fill/50 px-2 py-0.5 rounded-md">
                     <Phone className="w-3.5 h-3.5 text-label-3" />
-                    {item.party.phones[0] || 'No phone'}
+                    {item.allPhones[0] || 'No phone'}
                   </span>
-                  {item.party.phones.length > 1 && (
+                  {item.allPhones.length > 1 && (
                     <span className="text-caption text-label-3">
-                      +{item.party.phones.length - 1} more
+                      +{item.allPhones.length - 1} more
                     </span>
                   )}
                   <button
@@ -494,9 +535,9 @@ export const RemindersScreen: React.FC = () => {
 
               {/* Direct Action Buttons on One Side */}
               <div className="flex items-center justify-end gap-2 pt-1">
-                {item.party.phones[0] && (
+                {item.allPhones[0] && (
                   <a
-                    href={`tel:${item.party.phones[0]}`}
+                    href={`tel:${item.allPhones[0].replace(/\s+/g, '')}`}
                     className="h-9 px-3 rounded-xl bg-surface border border-separator/60 text-subhead font-semibold text-label flex items-center gap-1.5 hover:bg-fill/40 active:scale-95 transition-all shadow-sm"
                   >
                     <Phone className="w-4 h-4 text-label-2" />
@@ -535,6 +576,7 @@ export const RemindersScreen: React.FC = () => {
           </div>
           <input
             type="checkbox"
+            aria-label="Enable Automatic Reminders"
             checked={rules?.enabled ?? true}
             disabled={!canConfigure}
             onChange={(e) =>
@@ -696,7 +738,7 @@ export const RemindersScreen: React.FC = () => {
                   Existing Contact Numbers
                 </span>
                 <div className="flex flex-wrap gap-2 pt-1">
-                  {selectedPartyForEdit.phones.map((p, idx) => (
+                  {getPartyPhones(selectedPartyForEdit).map((p, idx) => (
                     <span
                       key={idx}
                       className="px-2.5 py-1 bg-surface border border-separator/50 rounded-lg text-subhead font-mono text-label"
@@ -755,8 +797,15 @@ export const RemindersScreen: React.FC = () => {
             </select>
           </div>
 
-          <Button fullWidth onClick={handleSavePerson} className="h-12 mt-2">
-            Save Person &amp; Details
+          <Button
+            fullWidth
+            disabled={updatePartyMutation.isPending || createPartyMutation.isPending}
+            onClick={handleSavePerson}
+            className="h-12 mt-2"
+          >
+            {updatePartyMutation.isPending || createPartyMutation.isPending
+              ? 'Saving...'
+              : 'Save Person & Details'}
           </Button>
         </div>
       </Sheet>
@@ -872,6 +921,7 @@ export const RemindersScreen: React.FC = () => {
                 </span>
                 <input
                   type="checkbox"
+                  aria-label={label}
                   checked={isEnabled}
                   disabled={!canConfigure}
                   onChange={() => toggleStep(idx)}

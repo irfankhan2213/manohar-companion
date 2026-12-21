@@ -80,7 +80,12 @@ export const PartyDetailScreen: React.FC = () => {
   const [selectedBillsForPdf, setSelectedBillsForPdf] = useState<string[]>([]);
 
   // Fetch party data
-  const { data: party, isLoading: partyLoading } = useQuery({
+  const {
+    data: party,
+    isLoading: partyLoading,
+    isError: partyError,
+    refetch: refetchParty,
+  } = useQuery({
     queryKey: ['party', partyId],
     queryFn: () => api.parties.get(partyId),
   });
@@ -122,7 +127,7 @@ export const PartyDetailScreen: React.FC = () => {
     queryKey: ['companies'],
     queryFn: () => api.companies.list(),
   });
-  const activeCompany = companies.find((c) => c.id === currentCompanyId);
+  const activeCompany = companies.find((c) => c.id === (party?.companyId || currentCompanyId));
 
   const partyThread = threads.find((t) => t.partyId === partyId);
 
@@ -130,15 +135,24 @@ export const PartyDetailScreen: React.FC = () => {
   const updatePartyMutation = useMutation({
     mutationFn: (updates: Partial<Party>) =>
       api.parties.update(partyId, updates),
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
       queryClient.setQueryData(['party', partyId], updated);
+      queryClient.invalidateQueries({ queryKey: ['parties'] });
+      if (variables.remindersPaused !== undefined) {
+        showToast({
+          message: updated.remindersPaused
+            ? 'Reminders paused for this customer'
+            : 'Reminders resumed',
+          undoAction: () => {
+            updatePartyMutation.mutate({ remindersPaused: !updated.remindersPaused });
+          },
+        });
+      }
+    },
+    onError: (err: Error) => {
       showToast({
-        message: updated.remindersPaused
-          ? 'Reminders paused for this customer'
-          : 'Reminders resumed',
-        undoAction: () => {
-          updatePartyMutation.mutate({ remindersPaused: !updated.remindersPaused });
-        },
+        message: err.message || 'Could not update party details',
+        variant: 'danger',
       });
     },
   });
@@ -228,19 +242,42 @@ export const PartyDetailScreen: React.FC = () => {
     );
   };
 
+  const oldestPendingBill =
+    invoices.find((b) => b.pendingKnown !== false && balanceFor(b) > 0) ?? invoices[0];
+
+  const computeReminderDueDateIso = (bill?: Bill): string | undefined => {
+    if (bill?.date) {
+      const parsed = Date.parse(bill.date);
+      if (!Number.isNaN(parsed)) {
+        return new Date(parsed + reminderDueDays * 86400000).toISOString().slice(0, 10);
+      }
+    }
+    return bill?.dueDate || undefined;
+  };
+
+  const formattedReminderDueDate = (() => {
+    const iso = computeReminderDueDateIso(oldestPendingBill);
+    if (!iso) return '—';
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) return iso;
+    return new Date(parsed).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  })();
+
   const handleSendReminder = () => {
     setReminderSheetOpen(false);
     if (party && !isCreditor) {
-      const computedDueDate = bills[0]?.date
-        ? new Date(Date.parse(bills[0].date) + reminderDueDays * 86400000).toISOString().slice(0, 10)
-        : bills[0]?.dueDate;
+      const computedDueDate = computeReminderDueDateIso(oldestPendingBill);
       openWhatsAppReminderUrl({
         phone: targetPhone,
         partyName: party.name,
         overdueAmountPaise: totalOwed,
-        oldestBillNo: bills[0]?.billNo,
+        oldestBillNo: oldestPendingBill?.billNo,
         daysLate: maxDaysLate,
-        dueDate: computedDueDate ?? undefined,
+        dueDate: computedDueDate,
         companyName: activeCompany?.name,
       });
       showToast({
@@ -250,11 +287,33 @@ export const PartyDetailScreen: React.FC = () => {
     }
   };
 
-  if (partyLoading || !party) {
+  if (partyLoading) {
     return (
       <LargeTitleScreen title="Customer" showBack>
         <div className="p-8 text-center text-label-2 animate-pulse">
           Loading customer records...
+        </div>
+      </LargeTitleScreen>
+    );
+  }
+
+  if (partyError || !party) {
+    return (
+      <LargeTitleScreen title="Customer" showBack>
+        <div className="p-8 text-center flex flex-col items-center justify-center gap-3">
+          <span className="text-subhead font-semibold text-label">
+            {partyError ? 'Could not load customer records' : 'Customer not found'}
+          </span>
+          <div className="flex items-center gap-2">
+            {partyError && (
+              <Button variant="tinted" size="small" onClick={() => refetchParty()}>
+                Retry
+              </Button>
+            )}
+            <Button variant="plain" size="small" onClick={() => navigate('/collections')}>
+              Back to Collections
+            </Button>
+          </div>
         </div>
       </LargeTitleScreen>
     );
@@ -588,7 +647,7 @@ export const PartyDetailScreen: React.FC = () => {
                           {ch.type === 'purchase' ? 'Purchase' : 'Sales / Delivery'}
                         </span>
                         <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-fill text-label-2 capitalize">
-                          {ch.status}
+                          {(ch.status as string) === 'delivered' ? 'Synced' : ch.status}
                         </span>
                       </div>
                     }
@@ -674,26 +733,34 @@ export const PartyDetailScreen: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="block divide-y divide-separator/30 text-body sm:table-row-group">
-                  {ledgerWithBalance.map((line: any, idx) => (
+                  {ledgerWithBalance.map((line: any, idx) => {
+                    const openVoucherDetail = () =>
+                      setSelectedVoucherDetail({
+                        voucherType: line.voucherType,
+                        voucherNo: line.voucherNo,
+                        billNo: line.voucherNo,
+                        date: line.date,
+                        amount: line.debit || line.credit || 0,
+                        debit: line.debit,
+                        credit: line.credit,
+                        items: line.items || [],
+                        taxEntries: line.taxEntries || [],
+                        gstAmount: line.gstAmount || 0,
+                        narration: line.narration,
+                      });
+                    return (
                     <tr
-                      key={idx}
-                        onClick={() =>
-                          setSelectedVoucherDetail({
-                            voucherType: line.voucherType,
-                            voucherNo: line.voucherNo,
-                            billNo: line.voucherNo,
-                            date: line.date,
-                            amount: line.debit || line.credit || 0,
-                            debit: line.debit,
-                            credit: line.credit,
-                            items: line.items || [],
-                            taxEntries: line.taxEntries || [],
-                            gstAmount: line.gstAmount || 0,
-                            narration: line.narration,
-                          })
+                      key={`${line.date}-${line.voucherType}-${line.voucherNo}-${idx}`}
+                      tabIndex={0}
+                      onClick={openVoucherDetail}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openVoucherDetail();
                         }
-                        className="grid grid-cols-2 gap-x-3 gap-y-1 px-4 py-3 hover:bg-fill/30 cursor-pointer transition-colors sm:table-row sm:p-0"
-                      >
+                      }}
+                      className="grid grid-cols-2 gap-x-3 gap-y-1 px-4 py-3 hover:bg-fill/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent cursor-pointer transition-colors sm:table-row sm:p-0"
+                    >
                         <td className="col-span-2 text-footnote text-label-2 whitespace-nowrap align-top sm:px-3 sm:py-3">
                           {line.date}
                         </td>
@@ -762,7 +829,8 @@ export const PartyDetailScreen: React.FC = () => {
                         {formatINR(line.balance, { drCr: true })}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -831,6 +899,7 @@ export const PartyDetailScreen: React.FC = () => {
             </div>
             <input
               type="checkbox"
+              aria-label="Pause reminders"
               checked={party.remindersPaused}
               disabled={!canEdit}
               onChange={(e) =>
@@ -926,6 +995,7 @@ export const PartyDetailScreen: React.FC = () => {
               <div className="flex items-center gap-2 p-2 bg-fill/40 rounded-xl border border-separator/40">
                 <input
                   type="tel"
+                  aria-label="New local contact number"
                   placeholder="+91 98140 00000"
                   value={newPhoneInput}
                   onChange={(e) => setNewPhoneInput(e.target.value)}
@@ -1058,18 +1128,16 @@ export const PartyDetailScreen: React.FC = () => {
               <span>WhatsApp</span>
             </div>
             <p className="text-body leading-relaxed">
-              Hello <strong className="font-semibold">{party.name}</strong>, invoice{' '}
-              <strong className="font-semibold">{bills[0]?.billNo ?? 'GST/004/26-27'}</strong> for{' '}
-              <strong className="font-semibold">{formatINR(totalOwed)}</strong> was due on{' '}
-              <strong className="font-semibold">
-                {bills[0]?.date
-                  ? new Date(Date.parse(bills[0].date) + reminderDueDays * 86400000).toLocaleDateString('en-IN', {
-                      day: '2-digit',
-                      month: 'short',
-                      year: 'numeric',
-                    })
-                  : '—'}
-              </strong>{' '}
+              Hello <strong className="font-semibold">{party.name}</strong>,{' '}
+              {oldestPendingBill?.billNo ? (
+                <>
+                  invoice <strong className="font-semibold">{oldestPendingBill.billNo}</strong> for{' '}
+                </>
+              ) : (
+                'your overdue balance of '
+              )}
+              <strong className="font-semibold">{formatINR(Math.abs(totalOwed))}</strong> was due on{' '}
+              <strong className="font-semibold">{formattedReminderDueDate}</strong>{' '}
               (applied after {reminderDueDays} days credit terms) and is still unpaid. Please arrange payment at the earliest, or reach out to our office if there is any clarification needed. Thank you.
             </p>
             <div className="text-right text-caption text-label-2">
@@ -1266,7 +1334,7 @@ export const PartyDetailScreen: React.FC = () => {
                 fullWidth
                 onClick={() => {
                   const billNo = selectedVoucherDetail.billNo || selectedVoucherDetail.voucherNo || selectedVoucherDetail.number || '';
-                  navigate(`/print/statement/${party.id}?bills=${billNo}`);
+                  navigate(`/print/statement/${encodeURIComponent(party.id)}?bills=${encodeURIComponent(billNo)}`);
                 }}
               >
                 <Printer className="w-4 h-4 mr-2" />
@@ -1283,7 +1351,7 @@ export const PartyDetailScreen: React.FC = () => {
                     .join('\n');
                   const text = `*Invoice: ${party.name}*\nBill No: ${billNo}\nDate: ${selectedVoucherDetail.date}\nTotal: ${total}\n\n*Items Sent:*\n${itemsList || total}\n\nOutstanding: ${selectedVoucherDetail.pendingKnown === false || selectedVoucherDetail.balance === undefined ? 'Unavailable' : formatINR(Math.abs(selectedVoucherDetail.balance))}`;
                   const url = `https://wa.me/${cleanPhoneForWhatsApp(targetPhone)}?text=${encodeURIComponent(text)}`;
-                  window.open(url, '_blank');
+                  window.open(url, '_blank', 'noopener,noreferrer');
                 }}
               >
                 <MessageSquare className="w-4 h-4 mr-2" />
@@ -1352,17 +1420,28 @@ export const PartyDetailScreen: React.FC = () => {
                 const totalQty = items.reduce((sum: number, it: any) => sum + (it.qty || 0), 0);
                 const effPending = balanceFor(b);
 
+                const toggleBillSelection = () => {
+                  if (isSelected) {
+                    setSelectedBillsForPdf(selectedBillsForPdf.filter((no) => no !== b.billNo));
+                  } else {
+                    setSelectedBillsForPdf([...selectedBillsForPdf, b.billNo]);
+                  }
+                };
+
                 return (
                   <div
                     key={b.id}
-                    onClick={() => {
-                      if (isSelected) {
-                        setSelectedBillsForPdf(selectedBillsForPdf.filter((no) => no !== b.billNo));
-                      } else {
-                        setSelectedBillsForPdf([...selectedBillsForPdf, b.billNo]);
+                    role="checkbox"
+                    aria-checked={isSelected}
+                    tabIndex={0}
+                    onClick={toggleBillSelection}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleBillSelection();
                       }
                     }}
-                    className={`p-3 rounded-xl border transition-all cursor-pointer flex items-start gap-3 ${
+                    className={`p-3 rounded-xl border transition-all cursor-pointer flex items-start gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                       isSelected
                         ? 'bg-accent/5 border-accent shadow-xs'
                         : 'bg-surface border-separator/40 hover:bg-fill/20'
@@ -1409,7 +1488,7 @@ export const PartyDetailScreen: React.FC = () => {
               disabled={selectedBillsForPdf.length === 0}
               onClick={() => {
                 setSelectBillsModalOpen(false);
-                navigate(`/print/statement/${party.id}?bills=${selectedBillsForPdf.join(',')}`);
+                navigate(`/print/statement/${encodeURIComponent(party.id)}?bills=${encodeURIComponent(selectedBillsForPdf.join(','))}`);
               }}
             >
               <Printer className="w-4 h-4 mr-2" />

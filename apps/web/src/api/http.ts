@@ -58,7 +58,21 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
       useAppStore.getState().logout();
     }
     const errorText = await res.text();
-    throw new Error(`API Error ${res.status}: ${errorText}`);
+    let parsedMessage: string | undefined;
+    try {
+      const parsed = JSON.parse(errorText);
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        parsedMessage = parsed.error.trim();
+      } else if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+        parsedMessage = parsed.message.trim();
+      }
+    } catch {
+      // Plain text error body
+    }
+    throw new Error(parsedMessage || (errorText.trim() ? errorText.trim() : `Request failed (${res.status})`));
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return res.json();
 }
@@ -66,11 +80,11 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
 export const httpApiClient: ApiClient = {
   companies: {
     list: () => fetchJSON<Company[]>('/companies'),
-    get: (id: Id) => fetchJSON<Company>(`/companies/${id}`),
+    get: (id: Id) => fetchJSON<Company>(`/companies/${encodeURIComponent(id)}`),
     create: (data: Partial<Company>) =>
       fetchJSON<Company>('/companies', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: Id, updates: Partial<Company>) =>
-      fetchJSON<Company>(`/companies/${id}`, { method: 'PUT', body: JSON.stringify(updates) }),
+      fetchJSON<Company>(`/companies/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(updates) }),
   },
   agent: {
     status: () => fetchJSON<Agent>('/agent/status'),
@@ -91,25 +105,28 @@ export const httpApiClient: ApiClient = {
       }),
   },
   home: {
-    summary: (companyId: Id | 'all') => fetchJSON<HomeSummary>(`/home/summary?companyId=${companyId}`),
+    summary: (companyId: Id | 'all') =>
+      fetchJSON<HomeSummary>(`/home/summary?companyId=${encodeURIComponent(companyId)}`),
   },
   parties: {
     list: (companyId: Id | 'all', query?: string, type?: 'debtor' | 'creditor') => {
-      const q = query ? `&q=${encodeURIComponent(query)}` : '';
-      const t = type ? `&type=${encodeURIComponent(type)}` : '';
-      return fetchJSON<Party[]>(`/parties?companyId=${companyId}${q}${t}`);
+      const params = new URLSearchParams();
+      params.set('companyId', companyId);
+      if (query) params.set('q', query);
+      if (type) params.set('type', type);
+      return fetchJSON<Party[]>(`/parties?${params.toString()}`);
     },
     get: async (id: Id) => {
       try {
-        return await fetchJSON<Party>(`/parties/${id}`);
+        return await fetchJSON<Party>(`/parties/${encodeURIComponent(id)}`);
       } catch {
-        return null as any;
+        return null;
       }
     },
     create: (data: Partial<Party>) =>
       fetchJSON<Party>('/parties', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: Id, updates: Partial<Party>) =>
-      fetchJSON<Party>(`/parties/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+      fetchJSON<Party>(`/parties/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(updates) }),
   },
   bills: {
     list: (
@@ -135,7 +152,7 @@ export const httpApiClient: ApiClient = {
     },
   },
   ledger: {
-    get: (partyId: Id) => fetchJSON<LedgerLine[]>(`/ledger/${partyId}`),
+    get: (partyId: Id) => fetchJSON<LedgerLine[]>(`/ledger/${encodeURIComponent(partyId)}`),
   },
   reminders: {
     rules: {
@@ -149,12 +166,14 @@ export const httpApiClient: ApiClient = {
         body: JSON.stringify({ partyId, billId }),
       }),
     messages: {
-      list: (companyId: Id | 'all') => fetchJSON<ReminderMessage[]>(`/reminders/messages?companyId=${companyId}`),
+      list: (companyId: Id | 'all') =>
+        fetchJSON<ReminderMessage[]>(`/reminders/messages?companyId=${encodeURIComponent(companyId)}`),
     },
     replies: {
-      list: (companyId: Id | 'all') => fetchJSON<ReplyThread[]>(`/reminders/replies?companyId=${companyId}`),
+      list: (companyId: Id | 'all') =>
+        fetchJSON<ReplyThread[]>(`/reminders/replies?companyId=${encodeURIComponent(companyId)}`),
       send: (threadId: Id, text: string) =>
-        fetchJSON<void>(`/reminders/replies/${threadId}/messages`, {
+        fetchJSON<void>(`/reminders/replies/${encodeURIComponent(threadId)}/messages`, {
           method: 'POST',
           body: JSON.stringify({ text }),
         }),
@@ -172,25 +191,25 @@ export const httpApiClient: ApiClient = {
       },
       get: async (id: Id) => {
         try {
-          const detail = await fetchJSON<{ item: StockItem; balances: StockBalance[] }>(`/stock/${id}`);
+          const detail = await fetchJSON<{ item: StockItem; balances: StockBalance[] }>(`/stock/${encodeURIComponent(id)}`);
           return detail;
         } catch {
           return null;
         }
       },
-      history: (id: Id) => fetchJSON<any>(`/stock/items/${id}/history`),
+      history: (id: Id) => fetchJSON<any>(`/stock/items/${encodeURIComponent(id)}/history`),
       create: (data: any) =>
         fetchJSON<StockItem>('/stock', {
           method: 'POST',
           body: JSON.stringify(data),
         }),
       update: (id: Id, data: any) =>
-        fetchJSON<StockItem>(`/stock/${id}`, {
+        fetchJSON<StockItem>(`/stock/${encodeURIComponent(id)}`, {
           method: 'PUT',
           body: JSON.stringify(data),
         }),
       delete: (id: Id) =>
-        fetchJSON<{ success: boolean }>(`/stock/${id}`, {
+        fetchJSON<{ success: boolean }>(`/stock/${encodeURIComponent(id)}`, {
           method: 'DELETE',
         }),
     },
@@ -228,19 +247,19 @@ export const httpApiClient: ApiClient = {
       const qs = params.toString() ? `?${params.toString()}` : '';
       return fetchJSON<Challan[]>(`/challans${qs}`);
     },
-    get: (id: Id) => fetchJSON<Challan>(`/challans/${id}`),
+    get: (id: Id) => fetchJSON<Challan>(`/challans/${encodeURIComponent(id)}`),
     create: (data: Omit<Challan, 'id'>) =>
       fetchJSON<Challan>('/challans', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: Id, updates: Partial<Challan>) =>
-      fetchJSON<Challan>(`/challans/${id}`, { method: 'PUT', body: JSON.stringify(updates) }),
-    retry: (id: Id) => fetchJSON<Challan>(`/challans/${id}/retry`, { method: 'POST' }),
+      fetchJSON<Challan>(`/challans/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(updates) }),
+    retry: (id: Id) => fetchJSON<Challan>(`/challans/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
     updateStatus: (id: Id, status: Challan['status'], failureReason?: string) =>
-      fetchJSON<Challan>(`/challans/${id}/status`, {
+      fetchJSON<Challan>(`/challans/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         body: JSON.stringify({ status, failureReason }),
       }),
     delete: (id: Id) =>
-      fetchJSON<{ success: boolean; id: string }>(`/challans/${id}`, { method: 'DELETE' }),
+      fetchJSON<{ success: boolean; id: string }>(`/challans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   tasks: {
     list: (
@@ -258,52 +277,54 @@ export const httpApiClient: ApiClient = {
       if (filter?.assignedToUserId) params.append('assignedToUserId', filter.assignedToUserId);
       if (filter?.assignedByUserId) params.append('assignedByUserId', filter.assignedByUserId);
       if (filter?.status) params.append('status', filter.status);
-      return fetchJSON<Task[]>(`/tasks?${params.toString()}`);
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      return fetchJSON<Task[]>(`/tasks${qs}`);
     },
-    get: (id: Id) => fetchJSON<Task>(`/tasks/${id}`),
+    get: (id: Id) => fetchJSON<Task>(`/tasks/${encodeURIComponent(id)}`),
     create: (data: Omit<Task, 'id' | 'createdAt'>) =>
       fetchJSON<Task>('/tasks', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: Id, updates: Partial<Task>) =>
-      fetchJSON<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+      fetchJSON<Task>(`/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(updates) }),
   },
   notifications: {
     list: (userId?: string, companyId?: Id | 'all') => {
       const params = new URLSearchParams();
       if (userId) params.append('userId', userId);
       if (companyId && companyId !== 'all') params.append('companyId', companyId);
-      return fetchJSON<Notification[]>(`/notifications?${params.toString()}`);
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      return fetchJSON<Notification[]>(`/notifications${qs}`);
     },
-    markAsRead: (id: string) => fetchJSON<void>(`/notifications/${id}/read`, { method: 'POST' }),
+    markAsRead: (id: string) => fetchJSON<void>(`/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
     markAllAsRead: (userId?: string) =>
       fetchJSON<void>('/notifications/read-all', { method: 'POST', body: JSON.stringify({ userId }) }),
   },
   notebooks: {
     list: (companyId: Id | 'all') => fetchJSON<Notebook[]>(`/notebooks?companyId=${encodeURIComponent(companyId)}&starter=0`),
-    get: (id: Id) => fetchJSON<Notebook>(`/notebooks/${id}`),
+    get: (id: Id) => fetchJSON<Notebook>(`/notebooks/${encodeURIComponent(id)}`),
     save: (notebook: Notebook) =>
       fetchJSON<Notebook>('/notebook', { method: 'PUT', body: JSON.stringify(notebook) }),
     delete: (id: Id) =>
-      fetchJSON<{ success: boolean }>(`/notebooks/${id}`, { method: 'DELETE' }),
+      fetchJSON<{ success: boolean }>(`/notebooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   activity: {
-    list: (companyId: Id | 'all') => fetchJSON<ActivityEvent[]>(`/activity?companyId=${companyId}`),
+    list: (companyId: Id | 'all') => fetchJSON<ActivityEvent[]>(`/activity?companyId=${encodeURIComponent(companyId)}`),
   },
   godowns: {
-    list: (companyId: Id | 'all') => fetchJSON<Godown[]>(`/godowns?companyId=${companyId}`),
+    list: (companyId: Id | 'all') => fetchJSON<Godown[]>(`/godowns?companyId=${encodeURIComponent(companyId)}`),
   },
   outbox: {
-    list: (companyId: Id | 'all') => fetchJSON<OutboxItem[]>(`/outbox?companyId=${companyId}`),
+    list: (companyId: Id | 'all') => fetchJSON<OutboxItem[]>(`/outbox?companyId=${encodeURIComponent(companyId)}`),
   },
   users: {
     list: () => fetchJSON<User[]>('/users'),
     update: (id: Id, data: Partial<User>) =>
-      fetchJSON<User>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+      fetchJSON<User>(`/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(data) }),
     updateRole: (id: Id, role: Role) =>
-      fetchJSON<User>(`/users/${id}/role`, { method: 'PATCH', body: JSON.stringify({ role }) }),
+      fetchJSON<User>(`/users/${encodeURIComponent(id)}/role`, { method: 'PATCH', body: JSON.stringify({ role }) }),
     create: (data: Partial<User> & { name: string; phone: string; role: Role }) =>
       fetchJSON<User>('/users', { method: 'POST', body: JSON.stringify(data) }),
     delete: (id: Id) =>
-      fetchJSON<{ success: boolean }>(`/users/${id}`, { method: 'DELETE' }),
+      fetchJSON<{ success: boolean }>(`/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   permissions: {
     get: async () => {
@@ -358,7 +379,9 @@ export const httpApiClient: ApiClient = {
   },
   reports: {
     balanceSheet: (companyId?: string) =>
-      fetchJSON<any>(`/reports/balance-sheet${companyId ? `?companyId=${companyId}` : ''}`),
+      fetchJSON<any>(
+        `/reports/balance-sheet${companyId && companyId !== 'all' ? `?companyId=${encodeURIComponent(companyId)}` : ''}`
+      ),
     profitAndLoss: (companyId?: string, fromDate?: string, toDate?: string) => {
       const params = new URLSearchParams();
       if (companyId && companyId !== 'all') params.set('companyId', companyId);
@@ -368,7 +391,9 @@ export const httpApiClient: ApiClient = {
       return fetchJSON<any>(`/reports/profit-and-loss${qs}`);
     },
     trialBalance: (companyId?: string) =>
-      fetchJSON<any>(`/reports/trial-balance${companyId && companyId !== 'all' ? `?companyId=${companyId}` : ''}`),
+      fetchJSON<any>(
+        `/reports/trial-balance${companyId && companyId !== 'all' ? `?companyId=${encodeURIComponent(companyId)}` : ''}`
+      ),
     daybook: (params?: { companyId?: string; date?: string; startDate?: string; endDate?: string; voucherType?: string; q?: string }) => {
       const sp = new URLSearchParams();
       if (params?.companyId && params.companyId !== 'all') sp.set('companyId', params.companyId);
@@ -380,7 +405,7 @@ export const httpApiClient: ApiClient = {
       const qs = sp.toString() ? `?${sp.toString()}` : '';
       return fetchJSON<any>(`/reports/daybook${qs}`);
     },
-    daybookDetail: (id: string) => fetchJSON<any>(`/reports/daybook/${id}`),
+    daybookDetail: (id: string) => fetchJSON<any>(`/reports/daybook/${encodeURIComponent(id)}`),
     salesRegister: (companyId?: string, year?: string) => {
       const sp = new URLSearchParams();
       if (companyId && companyId !== 'all') sp.set('companyId', companyId);
@@ -396,6 +421,8 @@ export const httpApiClient: ApiClient = {
       return fetchJSON<any>(`/reports/purchase-register${qs}`);
     },
     cashBank: (companyId?: string) =>
-      fetchJSON<any>(`/reports/cash-bank${companyId && companyId !== 'all' ? `?companyId=${companyId}` : ''}`),
+      fetchJSON<any>(
+        `/reports/cash-bank${companyId && companyId !== 'all' ? `?companyId=${encodeURIComponent(companyId)}` : ''}`
+      ),
   },
 };

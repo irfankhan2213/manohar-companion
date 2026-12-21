@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import clsx from 'clsx';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -31,6 +31,7 @@ import { StatusText } from '../../components/ui/StatusText.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { Badge } from '../../components/ui/badge.js';
 import { FIXED_TODAY } from '../../mock/seed.js';
+import { getISTDateRangePreset } from '../../utils/syncStatus.js';
 
 interface PartyWithAging {
   party: Party;
@@ -49,7 +50,7 @@ const PREFIX_REGEX = /^(?:M\/S\.?|SHREE|SHRI|SMT\.?|MR\.?)\s+/i;
 
 export const CollectionsScreen: React.FC = () => {
   const navigate = useNavigate();
-  const { currentCompanyId, currentRole, currentUser } = useAppStore();
+  const { currentCompanyId, currentTenant, currentRole, currentUser } = useAppStore();
   const { showToast } = useToast();
 
   // View Mode: Receivables (parties) vs Bills History
@@ -66,6 +67,7 @@ export const CollectionsScreen: React.FC = () => {
   const [isMultiSelect, setIsMultiSelect] = useState(false);
   const [selectedPartyIds, setSelectedPartyIds] = useState<Set<string>>(new Set());
   const [confirmSheetOpen, setConfirmSheetOpen] = useState(false);
+  const [isQueuingReminders, setIsQueuingReminders] = useState(false);
 
   // R4: Bills History View State
   const [billSearchQuery, setBillSearchQuery] = useState('');
@@ -74,8 +76,21 @@ export const CollectionsScreen: React.FC = () => {
   const [billEndDate, setBillEndDate] = useState('');
   const [billFilterSheetOpen, setBillFilterSheetOpen] = useState(false);
 
+  // Reset company-scoped selection and party filter whenever company or tenant switches
+  useEffect(() => {
+    setSelectedPartyIds(new Set());
+    setIsMultiSelect(false);
+    setConfirmSheetOpen(false);
+    setBillPartyId('');
+  }, [currentCompanyId, currentTenant?.id]);
+
   // Fetch parties with partyType filtering
-  const { data: parties = [], isLoading: partiesLoading } = useQuery({
+  const {
+    data: parties = [],
+    isLoading: partiesLoading,
+    isError: partiesError,
+    refetch: refetchParties,
+  } = useQuery({
     queryKey: ['parties', currentCompanyId, partyTypeTab],
     queryFn: () =>
       api.parties.list(
@@ -86,13 +101,23 @@ export const CollectionsScreen: React.FC = () => {
   });
 
   // Fetch all open bills to compute amounts and aging per party
-  const { data: bills = [], isLoading: billsLoading } = useQuery({
+  const {
+    data: bills = [],
+    isLoading: billsLoading,
+    isError: billsError,
+    refetch: refetchBills,
+  } = useQuery({
     queryKey: ['bills', currentCompanyId],
     queryFn: () => api.bills.list(currentCompanyId),
   });
 
   // Fetch bills for History View with party and date range filters
-  const { data: historyBills = [], isLoading: historyBillsLoading } = useQuery({
+  const {
+    data: historyBills = [],
+    isLoading: historyBillsLoading,
+    isError: historyBillsError,
+    refetch: refetchHistoryBills,
+  } = useQuery({
     queryKey: [
       'bills-history',
       currentCompanyId,
@@ -263,6 +288,7 @@ export const CollectionsScreen: React.FC = () => {
   };
 
   const handleQueueBatchReminders = async () => {
+    if (isQueuingReminders) return;
     // Only queue reminders for customer debtors who owe money
     const validPartyIds = Array.from(selectedPartyIds).filter((pid) => {
       const pItem = partyWithAgingList.find((item) => item.party.id === pid);
@@ -281,11 +307,12 @@ export const CollectionsScreen: React.FC = () => {
     }
 
     const count = validPartyIds.length;
-    setConfirmSheetOpen(false);
-    setIsMultiSelect(false);
-    setSelectedPartyIds(new Set());
+    setIsQueuingReminders(true);
     try {
       await Promise.all(validPartyIds.map((pid) => api.reminders.send(pid)));
+      setConfirmSheetOpen(false);
+      setIsMultiSelect(false);
+      setSelectedPartyIds(new Set());
       showToast({
         message: `${count} payment reminders queued for sending`,
         variant: 'success',
@@ -295,6 +322,8 @@ export const CollectionsScreen: React.FC = () => {
         message: 'Failed to queue reminders',
         variant: 'danger',
       });
+    } finally {
+      setIsQueuingReminders(false);
     }
   };
 
@@ -492,6 +521,23 @@ export const CollectionsScreen: React.FC = () => {
               <div className="p-8 text-center text-label-2 text-subhead animate-pulse">
                 Loading receivables...
               </div>
+            ) : partiesError || billsError ? (
+              <div className="p-8 text-center flex flex-col items-center justify-center gap-3">
+                <AlertCircle className="w-7 h-7 text-danger" />
+                <span className="text-subhead font-semibold text-label">
+                  Could not load receivables
+                </span>
+                <Button
+                  variant="tinted"
+                  size="small"
+                  onClick={() => {
+                    refetchParties();
+                    refetchBills();
+                  }}
+                >
+                  Retry
+                </Button>
+              </div>
             ) : filteredList.length === 0 ? (
               <div className="p-10 text-center flex flex-col items-center justify-center gap-2">
                 <Search className="w-8 h-8 text-label-3 opacity-50" />
@@ -671,6 +717,20 @@ export const CollectionsScreen: React.FC = () => {
             {historyBillsLoading ? (
               <div className="p-8 text-center text-label-2 text-subhead animate-pulse">
                 Loading bills history...
+              </div>
+            ) : historyBillsError ? (
+              <div className="p-8 text-center flex flex-col items-center justify-center gap-3">
+                <AlertCircle className="w-7 h-7 text-danger" />
+                <span className="text-subhead font-semibold text-label">
+                  Could not load bills history
+                </span>
+                <Button
+                  variant="tinted"
+                  size="small"
+                  onClick={() => refetchHistoryBills()}
+                >
+                  Retry
+                </Button>
               </div>
             ) : historyBills.length === 0 ? (
               <div className="p-8 text-center text-label-2 text-subhead">
@@ -869,9 +929,9 @@ export const CollectionsScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const today = new Date().toISOString().split('T')[0] ?? '';
-                  setBillStartDate(today);
-                  setBillEndDate(today);
+                  const range = getISTDateRangePreset('today');
+                  setBillStartDate(range.startDate);
+                  setBillEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >
@@ -880,11 +940,9 @@ export const CollectionsScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const now = new Date();
-                  const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0] ?? '';
-                  const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0] ?? '';
-                  setBillStartDate(firstDay);
-                  setBillEndDate(lastDay);
+                  const range = getISTDateRangePreset('this_month');
+                  setBillStartDate(range.startDate);
+                  setBillEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >
@@ -893,11 +951,9 @@ export const CollectionsScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const now = new Date();
-                  const past30 = new Date(now.getTime() - 30 * 86400000).toISOString().split('T')[0] ?? '';
-                  const today = now.toISOString().split('T')[0] ?? '';
-                  setBillStartDate(past30);
-                  setBillEndDate(today);
+                  const range = getISTDateRangePreset('last_30_days');
+                  setBillStartDate(range.startDate);
+                  setBillEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >
@@ -945,8 +1001,13 @@ export const CollectionsScreen: React.FC = () => {
             </div>
           </div>
 
-          <Button fullWidth onClick={handleQueueBatchReminders} className="h-[50px] mt-2">
-            Confirm and Queue
+          <Button
+            fullWidth
+            disabled={isQueuingReminders}
+            onClick={handleQueueBatchReminders}
+            className="h-[50px] mt-2"
+          >
+            {isQueuingReminders ? 'Queueing...' : 'Confirm and Queue'}
           </Button>
         </div>
       </Sheet>

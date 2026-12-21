@@ -4,13 +4,15 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAppStore } from '../../app/store.js';
 import { api } from '../../api/index.js';
+import { resolveSyncStatus } from '../../utils/syncStatus.js';
 
 export const CompanyMenu: React.FC = () => {
-  const { currentCompanyId, setCompanyId, currentUser } = useAppStore();
+  const { currentCompanyId, setCompanyId, currentUser, currentTenant } = useAppStore();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
 
   const handleSelectCompany = (id: string) => {
+    if (useAppStore.getState().currentCompanyId === id) return;
     setCompanyId(id);
     void api.agent?.triggerSync?.(id !== 'all' ? id : undefined).catch(() => {});
     void queryClient.invalidateQueries();
@@ -19,6 +21,12 @@ export const CompanyMenu: React.FC = () => {
   const { data: rawCompanies = [] } = useQuery({
     queryKey: ['companies'],
     queryFn: () => api.companies.list(),
+  });
+
+  const { data: agent } = useQuery({
+    queryKey: ['agentStatus', currentTenant?.id || 'default'],
+    queryFn: () => api.agent.status(),
+    staleTime: 1000 * 30,
   });
 
   const companies =
@@ -36,11 +44,14 @@ export const CompanyMenu: React.FC = () => {
           agentStatus: companies[0]?.agentStatus || 'offline',
         };
 
-  const isOnline = currentCompany.agentStatus === 'online';
-  const syncLabel = isOnline ? 'Tally Online' : 'Tally Offline';
-  const dotColor = isOnline
-    ? 'bg-ok'
-    : 'bg-label-3';
+  const resolvedCompanyId =
+    currentCompanyId === 'all' && canSelectAll
+      ? 'all'
+      : companies.find((c) => c.id === currentCompanyId)?.id ?? companies[0]?.id ?? currentCompanyId;
+
+  const sync = resolveSyncStatus(agent, companies, resolvedCompanyId);
+  const syncLabel = sync.label;
+  const dotColor = sync.dotClass;
 
   return (
     <DropdownMenu.Root open={open} onOpenChange={setOpen}>
@@ -48,6 +59,7 @@ export const CompanyMenu: React.FC = () => {
         <button
           type="button"
           aria-label="Select company"
+          title={sync.detail || syncLabel}
           className="flex items-center gap-1.5 sm:gap-2 h-10 px-2 sm:px-2.5 -ml-1 sm:-ml-1.5 rounded-lg text-left border border-transparent hover:border-separator hover:bg-bg active:scale-[0.98] transition-[transform,background-color,border-color,box-shadow] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none min-w-0 max-w-full"
         >
           <div className="flex flex-col min-w-0">

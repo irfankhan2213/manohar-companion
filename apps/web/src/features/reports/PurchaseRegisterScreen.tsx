@@ -1,49 +1,74 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, RefreshCw, Printer, TrendingDown } from 'lucide-react';
+import { RefreshCw, Printer, TrendingDown } from 'lucide-react';
 import { formatINR } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
+import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
+import { Button } from '../../components/ui/Button.js';
 import { triggerNativePrint } from '../../utils/printUtils.js';
+import { getDefaultFinancialYearStart } from '../../utils/syncStatus.js';
 
 export const PurchaseRegisterScreen: React.FC = () => {
-  const navigate = useNavigate();
   const { currentCompanyId } = useAppStore();
-  const [year] = useState('2026');
-
-  const { data: reg, isLoading, refetch, isRefetching } = useQuery({
-    queryKey: ['purchase-register', currentCompanyId, year],
-    queryFn: () => (api.reports?.purchaseRegister ? api.reports.purchaseRegister(currentCompanyId, year) : null),
-  });
 
   const { data: companies = [] } = useQuery({
     queryKey: ['companies'],
     queryFn: () => api.companies.list(),
   });
   const currentCompany = companies.find((c) => c.id === currentCompanyId);
+  const defaultFyStart = getDefaultFinancialYearStart(currentCompany?.financialYear);
+  const [year, setYear] = useState(defaultFyStart);
+
+  useEffect(() => {
+    setYear(getDefaultFinancialYearStart(currentCompany?.financialYear));
+  }, [currentCompanyId, currentCompany?.financialYear]);
+
+  const yearNum = Number(defaultFyStart) || 2026;
+  const yearOptions = Array.from(
+    new Set([year, String(yearNum + 1), String(yearNum), String(yearNum - 1), String(yearNum - 2)])
+  ).sort((a, b) => Number(b) - Number(a));
+
+  const { data: reg, isLoading, isError, refetch, isRefetching } = useQuery({
+    queryKey: ['purchase-register', currentCompanyId, year],
+    queryFn: () => (api.reports?.purchaseRegister ? api.reports.purchaseRegister(currentCompanyId, year) : null),
+  });
+
+  const companyLabel =
+    currentCompanyId === 'all' ? 'All companies' : currentCompany?.name || 'Company';
 
   const handlePrint = () => {
-    triggerNativePrint(`Purchase Register - ${currentCompany?.name || 'Company'}`);
+    triggerNativePrint(`Purchase Register - ${companyLabel}`);
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6">
-      {/* Top Navigation */}
-      <div className="flex items-center justify-between mb-4 no-print print:hidden">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-label-2 hover:text-label font-medium text-subhead transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Back</span>
-        </button>
-
-        <div className="flex items-center gap-2">
+    <LargeTitleScreen
+      title="Purchase Register"
+      subtitle={
+        <div className="text-footnote text-label-3">
+          {companyLabel} · FY {reg?.financialYear || `${year}-${String(Number(year) + 1).slice(-2)}`}
+        </div>
+      }
+      showBack
+      contentClassName="min-w-0 max-w-4xl"
+      headerAction={
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label="Financial year"
+            value={year}
+            onChange={(e) => setYear(e.target.value)}
+            className="h-9 px-2.5 rounded-full bg-surface border border-separator/40 text-caption font-semibold text-label focus:outline-none focus:ring-2 focus:ring-accent/30"
+          >
+            {yearOptions.map((y) => (
+              <option key={y} value={y}>
+                FY {y}-{String(Number(y) + 1).slice(-2)}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
+            aria-label="Refresh Purchase Register"
             onClick={() => refetch()}
             disabled={isRefetching}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
@@ -53,6 +78,7 @@ export const PurchaseRegisterScreen: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-label="Print Purchase Register"
             onClick={handlePrint}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
             title="Print Register"
@@ -60,23 +86,10 @@ export const PurchaseRegisterScreen: React.FC = () => {
             <Printer className="w-4 h-4" />
           </button>
         </div>
-      </div>
-
-      {/* Screen Title */}
-      <div className="mb-6">
-        <div className="text-caption font-semibold uppercase tracking-wider text-accent">
-          Procurement Register
-        </div>
-        <h1 className="text-title-1 font-bold text-label tracking-tight">
-          Purchase Register
-        </h1>
-        <div className="text-footnote text-label-3 mt-0.5">
-          {currentCompany?.name || 'Company'} · Monthly procurement volume for FY {reg?.financialYear || `${year}-${Number(year) + 1}`}
-        </div>
-      </div>
-
+      }
+    >
       {/* Annual Summary Card */}
-      <div className="bg-surface rounded-ios-card p-5 border border-separator/40 shadow-sm mb-6 flex items-center justify-between">
+      <div className="bg-surface rounded-ios-card p-5 border border-separator/40 shadow-sm flex items-center justify-between">
         <div>
           <span className="text-caption uppercase tracking-wider text-label-3 font-semibold">
             Total Annual Purchases
@@ -94,6 +107,18 @@ export const PurchaseRegisterScreen: React.FC = () => {
       {isLoading ? (
         <div className="p-12 text-center text-label-2 text-subhead animate-pulse">
           Loading Purchase Register...
+        </div>
+      ) : isError ? (
+        <div
+          role="alert"
+          className="p-8 text-center bg-surface rounded-ios-card border border-separator/40 flex flex-col items-center gap-3"
+        >
+          <span className="text-subhead font-semibold text-danger">
+            Could not load Purchase Register.
+          </span>
+          <Button variant="tinted" size="small" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       ) : (
         <div className="flex flex-col gap-3">
@@ -122,6 +147,6 @@ export const PurchaseRegisterScreen: React.FC = () => {
           </InsetGroup>
         </div>
       )}
-    </div>
+    </LargeTitleScreen>
   );
 };

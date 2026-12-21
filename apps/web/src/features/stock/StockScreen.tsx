@@ -55,7 +55,12 @@ export const StockScreen: React.FC = () => {
   const canEditStock = can(actor, 'stock.adjust') || can(actor, 'tally.write.stock');
 
   // Fetch stock items
-  const { data: stockItems = [], isLoading: itemsLoading } = useQuery({
+  const {
+    data: stockItems = [],
+    isLoading: itemsLoading,
+    isError: itemsError,
+    refetch: refetchItems,
+  } = useQuery({
     queryKey: ['stock-items', currentCompanyId],
     queryFn: () => api.stock.items.list(currentCompanyId),
   });
@@ -273,7 +278,7 @@ export const StockScreen: React.FC = () => {
                 Combined Stock View
               </span>
               <span className="text-footnote text-label-2">
-                Sum items across Manohar Traders & International
+                Sum matching items across all companies
               </span>
             </div>
           </div>
@@ -302,6 +307,18 @@ export const StockScreen: React.FC = () => {
         {itemsLoading ? (
           <div className="p-8 text-center text-label-2 text-subhead animate-pulse">
             Loading inventory...
+          </div>
+        ) : itemsError ? (
+          <div
+            role="alert"
+            className="p-8 text-center flex flex-col items-center justify-center gap-3"
+          >
+            <span className="text-subhead font-semibold text-danger">
+              Could not load stock inventory
+            </span>
+            <Button variant="tinted" size="small" onClick={() => refetchItems()}>
+              Retry
+            </Button>
           </div>
         ) : filteredItems.length === 0 ? (
           <div className="p-10 text-center flex flex-col items-center justify-center gap-2.5">

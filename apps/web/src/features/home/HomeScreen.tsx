@@ -23,6 +23,7 @@ import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
 import { Button } from '../../components/ui/Button.js';
 import { StatusText } from '../../components/ui/StatusText.js';
+import { resolveSyncStatus } from '../../utils/syncStatus.js';
 
 export const HomeScreen: React.FC = () => {
   const { t } = useTranslation();
@@ -35,6 +36,12 @@ export const HomeScreen: React.FC = () => {
   const { data: companies = [] } = useQuery({
     queryKey: ['companies'],
     queryFn: () => api.companies.list(),
+  });
+
+  const { data: agent } = useQuery({
+    queryKey: ['agentStatus', currentTenant?.id || 'default'],
+    queryFn: () => api.agent.status(),
+    staleTime: 1000 * 30,
   });
 
   const { data: summary, isLoading, isError, refetch } = useQuery({
@@ -60,42 +67,56 @@ export const HomeScreen: React.FC = () => {
     });
   }, [summary?.mostOverdue]);
 
-  // Compute live sync status from active company metadata
+  // Compute live sync status from agent telemetry + active company metadata
   const syncStatus = React.useMemo(() => {
+    const conn = resolveSyncStatus(agent, companies, currentCompanyId);
     const relevant =
       currentCompanyId !== 'all'
         ? companies.filter((c) => c.id === currentCompanyId)
         : companies;
     let latestMs = 0;
-    let anyOnline = false;
     for (const c of relevant) {
-      if (c.agentStatus === 'online') anyOnline = true;
       if (c.lastSyncedAt) {
         const ms = Date.parse(c.lastSyncedAt);
         if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
       }
     }
+    let timeLabel: string;
+    let diffMin = Number.POSITIVE_INFINITY;
     if (!latestMs) {
-      return { label: t('home.notSyncedYet', 'Not synced yet'), online: false };
-    }
-    const diffMin = Math.max(0, Math.floor((Date.now() - latestMs) / 60000));
-    let label: string;
-    if (diffMin < 1) {
-      label = t('home.updatedJustNow', 'Updated just now');
-    } else if (diffMin < 60) {
-      label = t('home.updatedMinutesAgo', {
-        count: diffMin,
-        defaultValue: `Updated ${diffMin} min ago`,
-      });
-    } else if (diffMin < 1440) {
-      const hrs = Math.floor(diffMin / 60);
-      label = `Updated ${hrs} hr ago`;
+      timeLabel = t('home.notSyncedYet', 'Not synced yet');
     } else {
-      const days = Math.floor(diffMin / 1440);
-      label = `Updated ${days}d ago`;
+      diffMin = Math.max(0, Math.floor((Date.now() - latestMs) / 60000));
+      if (diffMin < 1) {
+        timeLabel = t('home.updatedJustNow', 'Updated just now');
+      } else if (diffMin < 60) {
+        timeLabel = t('home.updatedMinutesAgo', {
+          count: diffMin,
+          defaultValue: `Updated ${diffMin} min ago`,
+        });
+      } else if (diffMin < 1440) {
+        const hrs = Math.floor(diffMin / 60);
+        timeLabel = `Updated ${hrs} hr ago`;
+      } else {
+        const days = Math.floor(diffMin / 1440);
+        timeLabel = `Updated ${days}d ago`;
+      }
     }
-    return { label, online: anyOnline && diffMin < 15 };
-  }, [companies, currentCompanyId, t]);
+
+    if (conn.state !== 'online') {
+      return {
+        label: latestMs ? `${conn.label} · ${timeLabel}` : conn.label,
+        dotClass: conn.dotClass,
+        detail: conn.detail,
+      };
+    }
+
+    return {
+      label: timeLabel,
+      dotClass: diffMin < 15 ? 'bg-ok' : 'bg-label-3',
+      detail: undefined,
+    };
+  }, [agent, companies, currentCompanyId, t]);
 
   const shortcuts = [
     { label: t('nav.stock', 'Stock'), path: '/stock', icon: Package, allowed: can(actor, 'stock.view') },
@@ -117,8 +138,11 @@ export const HomeScreen: React.FC = () => {
       title={t('home.title', 'Overview')}
       contentClassName="max-w-6xl"
       subtitle={
-        <span className="inline-flex items-center gap-2 text-footnote font-medium text-label-2">
-          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${syncStatus.online ? 'bg-ok' : 'bg-label-3'}`} />
+        <span
+          title={syncStatus.detail}
+          className="inline-flex items-center gap-2 text-footnote font-medium text-label-2"
+        >
+          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${syncStatus.dotClass}`} />
           {syncStatus.label}
         </span>
       }
@@ -286,8 +310,10 @@ export const HomeScreen: React.FC = () => {
             <Row
               key={item.company.id}
               onClick={() => {
-                useAppStore.getState().setCompanyId(item.company.id);
-                void api.agent?.triggerSync?.(item.company.id).catch(() => {});
+                if (useAppStore.getState().currentCompanyId !== item.company.id) {
+                  useAppStore.getState().setCompanyId(item.company.id);
+                  void api.agent?.triggerSync?.(item.company.id).catch(() => {});
+                }
               }}
               title={item.company.name}
               subtitle={`Overdue: ${formatINR(item.overdueAmount)}`}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Send, User } from 'lucide-react';
 import { api } from '../../api/index.js';
@@ -7,13 +7,20 @@ import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { Button } from '../../components/ui/Button.js';
+import { useToast } from '../../components/ui/Toast.js';
 
 export const RemindersRepliesScreen: React.FC = () => {
   const queryClient = useQueryClient();
   const { currentCompanyId } = useAppStore();
+  const { showToast } = useToast();
 
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
+
+  useEffect(() => {
+    setSelectedThreadId(null);
+    setReplyText('');
+  }, [currentCompanyId]);
 
   // Fetch threads
   const { data: threads = [], isLoading } = useQuery({
@@ -37,6 +44,12 @@ export const RemindersRepliesScreen: React.FC = () => {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['reply-threads'] });
       setReplyText('');
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not send reply',
+        variant: 'danger',
+      });
     },
   });
 
@@ -131,6 +144,7 @@ export const RemindersRepliesScreen: React.FC = () => {
             <div className="flex items-center gap-2">
               <input
                 type="text"
+                aria-label="Reply message"
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleSend()}
@@ -139,6 +153,7 @@ export const RemindersRepliesScreen: React.FC = () => {
               />
               <Button
                 size="small"
+                aria-label="Send reply"
                 onClick={handleSend}
                 disabled={!replyText.trim() || sendReplyMutation.isPending}
                 className="h-11 px-4"

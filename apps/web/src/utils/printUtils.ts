@@ -136,9 +136,12 @@ function buildMultiPageA4Pdf(canvas: HTMLCanvasElement): jsPDF {
 
 async function exportPdfViaServerUrl(base64: string, safeName: string): Promise<boolean> {
   try {
-    const token = useAppStore.getState().authToken;
+    const { authToken: token, currentTenant } = useAppStore.getState();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
+    if (currentTenant?.id && currentTenant.id !== 'platform') {
+      headers['X-Tenant-Id'] = currentTenant.id;
+    }
     const res = await fetch('/api/pdf-export', {
       method: 'POST',
       headers,
