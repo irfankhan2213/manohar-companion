@@ -44,6 +44,18 @@ describe('expression engine (recursive-descent parser)', () => {
     expect(res).toEqual({ ok: true, value: '37.5', display: '37.5' });
   });
 
+  it('preserves column names containing x or X and blocks prototype properties', () => {
+    const res = evaluateExpression('{tax} + {boxQty} x 2', {
+      vars: { tax: '180', boxQty: '5' },
+    });
+    expect(res).toEqual({ ok: true, value: '190', display: '190' });
+
+    const protoRes = evaluateExpression('{toString} + 1', {
+      vars: { tax: '10' },
+    });
+    expect(protoRes).toEqual({ ok: false, error: 'Unknown column' });
+  });
+
   it('returns errors for malformed or invalid inputs', () => {
     expect(evaluateExpression('10*')).toEqual({
       ok: false,

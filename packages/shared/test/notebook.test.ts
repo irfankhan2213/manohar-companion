@@ -86,4 +86,38 @@ describe('notebook calculations and helpers', () => {
     expect(csv).toContain('"Item Name","Qty","Rate","Amount"');
     expect(csv).toContain('"Hook Unit","5","120","600"');
   });
+
+  it('neutralizes CSV formula injection while preserving signed numeric values', () => {
+    const notebook: Notebook = {
+      id: 'nb2',
+      companyId: 'c1',
+      title: 'Formula Safety',
+      columns: [
+        { id: 'c1', key: 'item', title: 'Item', type: 'text' },
+        { id: 'c2', key: 'delta', title: 'Delta', type: 'number' },
+      ],
+      rows: [
+        {
+          id: 'r1',
+          cells: {
+            item: { raw: '=CMD|\'/C calc\'!A0', value: '=CMD|\'/C calc\'!A0' },
+            delta: { raw: '-450.50', value: '-450.50' },
+          },
+        },
+        {
+          id: 'r2',
+          cells: {
+            item: { raw: '+SUM(A1:A2)', value: '+SUM(A1:A2)' },
+            delta: { raw: '@IMPORT', value: '@IMPORT' },
+          },
+        },
+      ],
+      updatedAt: '2026-10-17T10:00:00Z',
+      updatedBy: 'u1',
+    };
+
+    const csv = exportNotebookToCSV(notebook);
+    expect(csv).toContain(`"'=CMD|'/C calc'!A0","-450.50"`);
+    expect(csv).toContain(`"'+SUM(A1:A2)","'@IMPORT"`);
+  });
 });

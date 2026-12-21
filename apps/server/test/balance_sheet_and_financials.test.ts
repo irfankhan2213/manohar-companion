@@ -517,12 +517,12 @@ describe('Balance Sheet & Financials Empirical Verification Suite', () => {
           ],
         });
 
-      // 5. Verify the queued challan is now marked "delivered" and updated with Tally voucherNumber "18"
+      // 5. Verify the queued challan is now marked "synced" and updated with Tally voucherNumber "18"
       const getQueuedRes = await request(app)
         .get(`/api/challans/${queuedChallanId}`)
         .set('Authorization', `Bearer ${authToken}`);
       expect(getQueuedRes.status).toBe(200);
-      expect(getQueuedRes.body.status).toBe('delivered');
+      expect(getQueuedRes.body.status).toBe('synced');
       expect(getQueuedRes.body.number).toBe('18');
 
       // 6. Verify the external Delivery Note entered directly in Tally is also visible in /api/challans
@@ -532,7 +532,7 @@ describe('Balance Sheet & Financials Empirical Verification Suite', () => {
       expect(challansListRes.status).toBe(200);
       const externalChallan = challansListRes.body.find((c: any) => c.number === '19');
       expect(externalChallan).toBeTruthy();
-      expect(externalChallan.status).toBe('delivered');
+      expect(externalChallan.status).toBe('synced');
       expect(externalChallan.lines[0].description).toBe('SHUTTLE 7.24 A (PILY)');
     });
   });

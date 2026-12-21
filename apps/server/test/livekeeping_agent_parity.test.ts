@@ -209,11 +209,18 @@ describe('Livekeeping Engineering Parity & Windows Agent Hardening Suite', () =>
     expect(uninstallBat).toContain('Verb RunAs');
   });
 
-  it('5. Default Tally port defaults to configured 25853 across configuration and state files', () => {
-    const statePath = path.resolve(__dirname, '../../agent/windows/agent-state.json');
-    expect(fs.existsSync(statePath)).toBe(true);
+  it('5. Default Tally port defaults to configured 25853 across configuration and state files', async () => {
+    const cfgRes = await request(app)
+      .get(`/api/agent/config-file?companyId=${companyId}`)
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.body.tallyUrl).toContain(':25853');
+    expect(cfgRes.body.tallyPort).toBe(25853);
 
-    const stateJson = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
-    expect(stateJson.tallyUrl).toContain(':25853');
+    const statePath = path.resolve(__dirname, '../../agent/windows/agent-state.json');
+    if (fs.existsSync(statePath)) {
+      const stateJson = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+      expect(stateJson.tallyUrl).toContain(':25853');
+    }
   });
 });

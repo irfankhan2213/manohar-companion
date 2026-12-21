@@ -49,6 +49,8 @@ describe('money utilities', () => {
     expect(numberToIndianWords(rupeesToPaise(84200))).toBe('Rupees Eighty Four Thousand Two Hundred Only');
     expect(numberToIndianWords(rupeesToPaise(132300))).toBe('Rupees One Lakh Thirty Two Thousand Three Hundred Only');
     expect(numberToIndianWords(rupeesToPaise(1842300))).toBe('Rupees Eighteen Lakh Forty Two Thousand Three Hundred Only');
+    expect(numberToIndianWords(rupeesToPaise(1250000000))).toBe('Rupees One Hundred Twenty Five Crore Only');
+    expect(numberToIndianWords(Number.NaN)).toBe('Rupees Zero Only');
   });
 
   describe('calculateRoundOff', () => {

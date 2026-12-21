@@ -29,6 +29,8 @@ export function getFinancialYearShort(financialYear?: string, dateStr?: ISODate)
   return `${String(fyStart).slice(-2)}-${String(fyEnd).slice(-2)}`;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}/;
+
 export function parseISODate(dateStr: ISODate): Date {
   const clean = (dateStr || '').slice(0, 10);
   const [year, month, day] = clean.split('-').map(Number);
@@ -36,9 +38,10 @@ export function parseISODate(dateStr: ISODate): Date {
 }
 
 export function getDaysOverdue(dueDate: ISODate | null | undefined, today: ISODate = getTodayIST()): number {
-  if (!dueDate) return 0;
-  const due = parseISODate(dueDate);
-  const current = parseISODate(today);
+  if (!dueDate || typeof dueDate !== 'string' || !ISO_DATE_RE.test(dueDate.trim())) return 0;
+  if (!today || typeof today !== 'string' || !ISO_DATE_RE.test(today.trim())) return 0;
+  const due = parseISODate(dueDate.trim());
+  const current = parseISODate(today.trim());
   const diffMs = current.getTime() - due.getTime();
   return Math.floor(diffMs / (1000 * 60 * 60 * 24));
 }

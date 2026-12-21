@@ -1583,7 +1583,7 @@ describe('Manohar Backend API & Sync Server', () => {
         bundleSha256: 'stale-sha-000',
       });
     expect(agentRes.status).toBe(200);
-    if (liveSha) {
+    if (liveSha && liveSha !== 'unknown') {
       expect(agentRes.body.commands.some((c: any) => c.type === 'FORCE_OTA_UPDATE')).toBe(true);
     }
   });

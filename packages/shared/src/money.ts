@@ -63,6 +63,9 @@ export function formatRate(ratePaise: Paise, options: { symbol?: boolean } = {})
  * Convert paise amount to formal Indian currency words: e.g. "Rupees Eighty Four Thousand Two Hundred Only"
  */
 export function numberToIndianWords(paise: Paise): string {
+  if (typeof paise !== 'number' || !Number.isFinite(paise)) {
+    return 'Rupees Zero Only';
+  }
   const rupees = Math.floor(Math.abs(paise) / 100);
   if (rupees === 0) return 'Rupees Zero Only';
 
@@ -97,26 +100,30 @@ export function numberToIndianWords(paise: Paise): string {
     return res;
   }
 
-  const crore = Math.floor(rupees / 10000000);
-  const lakh = Math.floor((rupees % 10000000) / 100000);
-  const thousand = Math.floor((rupees % 100000) / 1000);
-  const hundredAndBelow = rupees % 1000;
+  function convertIndianInteger(num: number): string {
+    if (num === 0) return '';
+    const crore = Math.floor(num / 10000000);
+    const lakh = Math.floor((num % 10000000) / 100000);
+    const thousand = Math.floor((num % 100000) / 1000);
+    const hundredAndBelow = num % 1000;
 
-  let words = 'Rupees ';
-  if (crore > 0) {
-    words += convertTwoDigits(crore) + ' Crore ';
+    const parts: string[] = [];
+    if (crore > 0) {
+      parts.push(`${convertIndianInteger(crore)} Crore`);
+    }
+    if (lakh > 0) {
+      parts.push(`${convertTwoDigits(lakh)} Lakh`);
+    }
+    if (thousand > 0) {
+      parts.push(`${convertTwoDigits(thousand)} Thousand`);
+    }
+    if (hundredAndBelow > 0) {
+      parts.push(convertThreeDigits(hundredAndBelow));
+    }
+    return parts.join(' ');
   }
-  if (lakh > 0) {
-    words += convertTwoDigits(lakh) + ' Lakh ';
-  }
-  if (thousand > 0) {
-    words += convertTwoDigits(thousand) + ' Thousand ';
-  }
-  if (hundredAndBelow > 0) {
-    words += convertThreeDigits(hundredAndBelow) + ' ';
-  }
-  words += 'Only';
-  return words.trim();
+
+  return `Rupees ${convertIndianInteger(rupees)} Only`;
 }
 
 export interface RoundOffResult {

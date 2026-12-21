@@ -2,6 +2,12 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { getDB } from '../src/db/database.js';
+import { getTodayIST } from '@saas/shared';
+
+function futureDateIST(daysAhead: number): string {
+  const [y, m, d] = getTodayIST().split('-').map(Number);
+  return new Date(Date.UTC(y!, m! - 1, d! + daysAhead)).toISOString().slice(0, 10);
+}
 
 describe('Milestone 3 Empirical Adversarial Challenge Suite', () => {
   let app: any;
@@ -292,7 +298,7 @@ describe('Milestone 3 Empirical Adversarial Challenge Suite', () => {
               partyId: 'p-adv-d1',
               billNo: 'INV/D1/03',
               date: '2026-10-01',
-              dueDate: '2026-11-30', // not due (today is 2026-11-11)
+              dueDate: futureDateIST(30), // not due relative to today IST
               amount: 2000000, // ₹20,000
               pending: 2000000,
             },

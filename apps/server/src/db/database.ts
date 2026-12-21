@@ -65,6 +65,17 @@ const NON_ACCOUNTING_VOUCHER_TYPES = new Set([
   'memo',
 ]);
 
+const TALLY_CONTROL_ENTITY_RE = /&#(?:x0*[0-8bBcCeEfF]|0*[0-8]|1[124-9]|2\d|3[01]);/gi;
+const TALLY_CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F]/g;
+
+export function cleanTallyString(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(TALLY_CONTROL_ENTITY_RE, '')
+    .replace(TALLY_CONTROL_CHAR_RE, '')
+    .trim();
+}
+
 export interface PartyLedgerEffect {
   particulars: string;
   voucherType: string;
@@ -73,8 +84,8 @@ export interface PartyLedgerEffect {
 }
 
 /**
- * Extracts the single net accounting effect for a party ledger from a Tally voucher,
- * ignoring contra ledgers (Cash, Sales, GST), non-accounting inventory notes, and bill-wise splits.
+ * Extracts the single net accounting effect for a target ledger from a Tally voucher,
+ * ignoring contra ledgers, non-accounting inventory notes, and bill-wise splits.
  */
 export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string | null): PartyLedgerEffect | null {
   if (!voucher || voucher.isCancelled || voucher.isOptional) return null;
@@ -97,6 +108,13 @@ export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string 
   const targetLower = String(targetPartyName || voucher.partyName || '').toLowerCase().trim();
   const vPartyLower = String(voucher.partyName || '').toLowerCase().trim();
 
+  // Prefer exact match on targetPartyName; only fall back to voucher.partyName when targetPartyName
+  // is absent from ledgerEntries (e.g. a party renamed after voucher sync).
+  const hasExplicitTargetEntry =
+    Boolean(targetLower) &&
+    ledgerEntries.some((le) => le && le.ledger && String(le.ledger).toLowerCase().trim() === targetLower);
+  const effectiveMatchLower = hasExplicitTargetEntry ? targetLower : vPartyLower;
+
   let partyDebit = 0;
   let partyCredit = 0;
   let matchedPartyEntry = false;
@@ -105,7 +123,7 @@ export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string 
   for (const le of ledgerEntries) {
     if (!le || !le.ledger) continue;
     const ledLower = String(le.ledger).toLowerCase().trim();
-    const matchesParty = (targetLower && ledLower === targetLower) || (vPartyLower && ledLower === vPartyLower);
+    const matchesParty = Boolean(effectiveMatchLower) && ledLower === effectiveMatchLower;
     if (matchesParty) {
       const amt = Math.abs(Number(le.amount || 0));
       const isDebit = le.isDebit ?? (Number(le.amount || 0) > 0);
@@ -125,7 +143,7 @@ export function extractPartyLedgerEffect(voucher: any, targetPartyName?: string 
     const net = partyDebit - partyCredit;
     if (net > 0) debit = net;
     else if (net < 0) credit = Math.abs(net);
-  } else {
+  } else if (!targetPartyName || !targetLower || targetLower === vPartyLower) {
     const fallbackAmt = Math.abs(Number(voucher.amount || 0));
     const isDebit = vTypeLower === 'sales' || vTypeLower === 'payment' || vTypeLower === 'debit note';
     if (isDebit) debit = fallbackAmt;
@@ -205,7 +223,7 @@ export function pruneDatabaseTelemetry(db: any) {
     // 1. Prune expired auth tokens
     db.prepare('DELETE FROM auth_tokens WHERE expiresAt < ?').run(nowIso);
 
-    // 2. Prune expired pairing codes in agent_state
+    // 2. Prune expired pairing codes and pairingCode*/pairingExpiresAt* metadata in agent_state
     const pairingRows = db.prepare("SELECT key, value FROM agent_state WHERE key LIKE 'pairing_%'").all() as Array<{ key: string; value: string }>;
     for (const r of pairingRows) {
       try {
@@ -214,6 +232,16 @@ export function pruneDatabaseTelemetry(db: any) {
           db.prepare('DELETE FROM agent_state WHERE key = ?').run(r.key);
         }
       } catch {}
+    }
+    const pairingExpiryRows = db
+      .prepare("SELECT key, value FROM agent_state WHERE key = 'pairingExpiresAt' OR key LIKE 'pairingExpiresAt_%'")
+      .all() as Array<{ key: string; value: string }>;
+    for (const r of pairingExpiryRows) {
+      const expMs = Date.parse(r.value);
+      if (Number.isFinite(expMs) && Date.now() > expMs) {
+        const codeKey = r.key === 'pairingExpiresAt' ? 'pairingCode' : `pairingCode_${r.key.slice('pairingExpiresAt_'.length)}`;
+        db.prepare('DELETE FROM agent_state WHERE key IN (?, ?)').run(r.key, codeKey);
+      }
     }
 
     // 3. Keep only latest 500 sync_batches rows per company to prevent cross-tenant telemetry eviction
@@ -240,7 +268,12 @@ export function pruneDatabaseTelemetry(db: any) {
       )
     `).run();
 
-    // 5. Note: activities (audit trail) are deliberately preserved for compliance and statutory record retention (never pruned)
+    // 5. Passive WAL checkpoint to prevent unbounded WAL growth between restarts
+    try {
+      db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch {}
+
+    // 6. Note: activities (audit trail) are deliberately preserved for compliance and statutory record retention (never pruned)
   } catch {}
 }
 
@@ -248,17 +281,18 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
   const db = new DatabaseSync(dbPath);
   dbInstance = db;
 
-  // SQLite Performance & Concurrency Optimization Pragmas (WAL + Normal sync + 5s busy_timeout + 32MB cache + memory temp_store)
+  // SQLite Performance & Concurrency Optimization Pragmas (WAL + Normal sync + 5s busy_timeout + 16MB cache + bounded 32MB mmap)
   if (dbPath !== ':memory:') {
     try {
       db.exec('PRAGMA journal_mode = WAL;');
-      db.exec('PRAGMA mmap_size = 268435456;');
+      db.exec('PRAGMA wal_autocheckpoint = 1000;');
+      db.exec('PRAGMA mmap_size = 33554432;');
     } catch {}
   }
   db.exec('PRAGMA synchronous = NORMAL;');
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
-    db.exec('PRAGMA cache_size = -32000;');
+    db.exec('PRAGMA cache_size = -16000;');
     db.exec('PRAGMA temp_store = MEMORY;');
   } catch {}
 
@@ -715,7 +749,72 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       WHERE p.id = c.partyId AND NULLIF(p.companyId, '') <> NULLIF(g.companyId, '')
     )
   `);
-  db.exec("UPDATE challans SET status = 'synced' WHERE status = 'delivered' AND createdBy = 'tally_sync'");
+  db.exec("UPDATE challans SET status = 'synced' WHERE status = 'delivered'");
+
+  // Clean unstripped Tally XML control entities (e.g. "&#4; Primary" or raw \x04) from synced masters
+  try {
+    const dirtyParties = db.prepare("SELECT id, parentGroup FROM parties WHERE parentGroup LIKE '%&#%' OR instr(parentGroup, char(4)) > 0").all() as Array<{ id: string; parentGroup: string }>;
+    if (dirtyParties.length > 0) {
+      const upd = db.prepare('UPDATE parties SET parentGroup = ? WHERE id = ?');
+      for (const r of dirtyParties) upd.run(cleanTallyString(r.parentGroup), r.id);
+    }
+    const dirtyGroups = db.prepare("SELECT id, parent, primaryGroup FROM tally_groups WHERE parent LIKE '%&#%' OR primaryGroup LIKE '%&#%' OR instr(COALESCE(parent,''), char(4)) > 0 OR instr(COALESCE(primaryGroup,''), char(4)) > 0").all() as Array<{ id: string; parent: string | null; primaryGroup: string | null }>;
+    if (dirtyGroups.length > 0) {
+      const upd = db.prepare('UPDATE tally_groups SET parent = ?, primaryGroup = ? WHERE id = ?');
+      for (const r of dirtyGroups) upd.run(r.parent ? cleanTallyString(r.parent) : null, r.primaryGroup ? cleanTallyString(r.primaryGroup) : null, r.id);
+    }
+    const dirtyStock = db.prepare("SELECT id, itemGroup FROM stock_items WHERE itemGroup LIKE '%&#%' OR instr(COALESCE(itemGroup,''), char(4)) > 0").all() as Array<{ id: string; itemGroup: string }>;
+    if (dirtyStock.length > 0) {
+      const upd = db.prepare('UPDATE stock_items SET itemGroup = ? WHERE id = ?');
+      for (const r of dirtyStock) upd.run(cleanTallyString(r.itemGroup) || 'General', r.id);
+    }
+  } catch {}
+
+  // Correct sign on closingValue for negative-quantity stock items previously flattened with Math.abs()
+  try {
+    db.exec(`
+      UPDATE stock_items
+      SET closingValue = -ABS(closingValue)
+      WHERE closingValue > 0
+        AND (
+          SELECT COALESCE(SUM(sb.qty), 0)
+          FROM stock_balances sb
+          JOIN godowns g ON sb.godownId = g.id
+          WHERE sb.itemId = stock_items.id AND g.companyId = stock_items.companyId
+        ) < 0
+    `);
+  } catch {}
+
+  // Normalize stale seeded agent version 1.4.2 -> 1.5.0 and double-encoded users.companyIds ("\"all\"")
+  try {
+    db.prepare("UPDATE agent_state SET value = '1.5.0' WHERE key = 'version' AND value = '1.4.2'").run();
+    const userRows = db.prepare('SELECT id, companyIds FROM users').all() as Array<{ id: string; companyIds: string | null }>;
+    const updCompIds = db.prepare('UPDATE users SET companyIds = ? WHERE id = ?');
+    for (const u of userRows) {
+      if (!u.companyIds) continue;
+      let val: any = u.companyIds;
+      let depth = 0;
+      while (typeof val === 'string' && depth < 4) {
+        const trimmed = val.trim();
+        if (trimmed === 'all') {
+          val = 'all';
+          break;
+        }
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed === val) break;
+          val = parsed;
+          depth++;
+        } catch {
+          break;
+        }
+      }
+      const normalized = val === 'all' ? 'all' : Array.isArray(val) ? JSON.stringify(val) : null;
+      if (normalized && normalized !== u.companyIds) {
+        updCompIds.run(normalized, u.id);
+      }
+    }
+  } catch {}
 
   try {
     // Backfill any Delivery Notes / Receipt Notes from tally_vouchers into challans using stable masterId keys
@@ -821,37 +920,66 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
     }
   } catch {}
 
-  // One-time cleanup & rebuild of corrupted/duplicate ledger_lines (which previously wrote contra & split lines onto partyId)
+  // One-time cleanup & rebuild of ledger_lines across ALL matched ledgers (primary + contra/Cash/Bank/Sales/Purchase/GST)
   try {
-    const migratedFlag = db.prepare("SELECT value FROM agent_state WHERE key = 'migrated_clean_ledger_lines_v1'").get() as any;
+    const migratedFlag = db.prepare("SELECT value FROM agent_state WHERE key = 'migrated_clean_ledger_lines_v2'").get() as any;
     if (!migratedFlag) {
       db.exec('BEGIN');
       try {
         db.prepare("DELETE FROM ledger_lines WHERE id LIKE 'll-%'").run();
+        const allParties = db.prepare('SELECT id, companyId, name FROM parties WHERE companyId IS NOT NULL AND name IS NOT NULL').all() as Array<{ id: string; companyId: string; name: string }>;
+        const partyByCompAndName = new Map<string, { id: string; name: string }>();
+        const partyNameById = new Map<string, string>();
+        for (const p of allParties) {
+          partyNameById.set(p.id, p.name);
+          const key = `${p.companyId}::${String(p.name).trim().toLowerCase()}`;
+          if (!partyByCompAndName.has(key)) {
+            partyByCompAndName.set(key, { id: p.id, name: p.name });
+          }
+        }
         const vchRows = db.prepare(`
-          SELECT tv.id, tv.companyId, tv.voucherType, tv.voucherNumber, tv.date, tv.partyName, tv.partyId, tv.amount, tv.narration, tv.isCancelled, tv.isOptional, tv.ledgerEntries, p.name AS resolvedPartyName
-          FROM tally_vouchers tv
-          LEFT JOIN parties p ON tv.partyId = p.id
-          WHERE tv.partyId IS NOT NULL AND tv.isCancelled = 0 AND tv.isOptional = 0
+          SELECT id, companyId, voucherType, voucherNumber, date, partyName, partyId, amount, narration, isCancelled, isOptional, ledgerEntries
+          FROM tally_vouchers
+          WHERE isCancelled = 0 AND isOptional = 0
         `).all() as any[];
         const insertLedgerStmt = db.prepare(`
           INSERT OR REPLACE INTO ledger_lines (id, companyId, partyId, date, particulars, voucherType, voucherNo, debit, credit)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         for (const v of vchRows) {
-          const effect = extractPartyLedgerEffect(v, v.resolvedPartyName || v.partyName);
-          if (!effect) continue;
-          insertLedgerStmt.run(
-            `ll-${v.id}-0`,
-            v.companyId,
-            v.partyId,
-            v.date,
-            effect.particulars,
-            effect.voucherType,
-            v.voucherNumber,
-            effect.debit,
-            effect.credit
-          );
+          const targets = new Map<string, string>();
+          if (v.partyId) {
+            targets.set(v.partyId, partyNameById.get(v.partyId) || v.partyName || '');
+          }
+          let entries: any[] = [];
+          try {
+            entries = typeof v.ledgerEntries === 'string' ? JSON.parse(v.ledgerEntries || '[]') : Array.isArray(v.ledgerEntries) ? v.ledgerEntries : [];
+          } catch {
+            entries = [];
+          }
+          for (const le of entries) {
+            if (!le || !le.ledger) continue;
+            const matched = partyByCompAndName.get(`${v.companyId}::${String(le.ledger).trim().toLowerCase()}`);
+            if (matched && !targets.has(matched.id)) {
+              targets.set(matched.id, matched.name);
+            }
+          }
+          let idx = 0;
+          for (const [targetPartyId, targetName] of targets.entries()) {
+            const effect = extractPartyLedgerEffect(v, targetName);
+            if (!effect) continue;
+            insertLedgerStmt.run(
+              `ll-${v.id}-${idx++}`,
+              v.companyId,
+              targetPartyId,
+              v.date,
+              effect.particulars,
+              effect.voucherType,
+              v.voucherNumber,
+              effect.debit,
+              effect.credit
+            );
+          }
         }
         db.prepare(`
           DELETE FROM ledger_lines
@@ -862,6 +990,7 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
           )
         `).run();
         db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('migrated_clean_ledger_lines_v1', ?)").run(new Date().toISOString());
+        db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('migrated_clean_ledger_lines_v2', ?)").run(new Date().toISOString());
         db.exec('COMMIT');
       } catch {
         try { db.exec('ROLLBACK'); } catch {}
@@ -881,6 +1010,8 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       CREATE INDEX IF NOT EXISTS idx_tally_vch_company_date ON tally_vouchers (companyId, date);
       CREATE INDEX IF NOT EXISTS idx_tally_vch_type ON tally_vouchers (companyId, voucherType);
       CREATE INDEX IF NOT EXISTS idx_tally_vch_party ON tally_vouchers (companyId, partyId);
+      CREATE INDEX IF NOT EXISTS idx_tally_vch_comp_master ON tally_vouchers (companyId, masterId);
+      CREATE INDEX IF NOT EXISTS idx_tally_vch_comp_vno ON tally_vouchers (companyId, voucherNumber);
       CREATE INDEX IF NOT EXISTS idx_parties_company ON parties (companyId);
       CREATE INDEX IF NOT EXISTS idx_parties_tenant ON parties (tenantId);
       CREATE INDEX IF NOT EXISTS idx_stock_company ON stock_items (companyId);
@@ -888,13 +1019,20 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       CREATE INDEX IF NOT EXISTS idx_challans_date ON challans (date);
       CREATE INDEX IF NOT EXISTS idx_challans_party ON challans (partyId);
       CREATE INDEX IF NOT EXISTS idx_tasks_company ON tasks (companyId);
+      CREATE INDEX IF NOT EXISTS idx_tasks_assigned_to ON tasks (assignedToUserId);
+      CREATE INDEX IF NOT EXISTS idx_tasks_assigned_by ON tasks (assignedByUserId);
+      CREATE INDEX IF NOT EXISTS idx_tasks_challan ON tasks (challanId);
       CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (userId);
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications (userId, read);
+      CREATE INDEX IF NOT EXISTS idx_notifications_company ON notifications (companyId);
       CREATE INDEX IF NOT EXISTS idx_users_phone ON users (phone);
       CREATE INDEX IF NOT EXISTS idx_users_tenant ON users (tenantId);
       CREATE INDEX IF NOT EXISTS idx_notebooks_user ON notebooks (userId);
       CREATE INDEX IF NOT EXISTS idx_notebooks_user_comp ON notebooks (userId, companyId);
       CREATE INDEX IF NOT EXISTS idx_sync_batches_company ON sync_batches (companyId, syncedAt);
       CREATE INDEX IF NOT EXISTS idx_auth_tokens_expires ON auth_tokens (expiresAt);
+      CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens (userId);
+      CREATE INDEX IF NOT EXISTS idx_auth_tokens_tenant ON auth_tokens (tenantId);
       CREATE INDEX IF NOT EXISTS idx_tally_groups_company ON tally_groups (companyId);
       CREATE INDEX IF NOT EXISTS idx_outbox_comp_status_kind ON outbox_items (companyId, status, kind);
       CREATE INDEX IF NOT EXISTS idx_outbox_refid ON outbox_items (refId);
@@ -903,6 +1041,8 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       CREATE INDEX IF NOT EXISTS idx_companies_tenant ON companies (tenantId);
       CREATE INDEX IF NOT EXISTS idx_activities_tenant_at ON activities (tenantId, at);
       CREATE INDEX IF NOT EXISTS idx_reminder_messages_comp ON reminder_messages (companyId, sentAt);
+      CREATE INDEX IF NOT EXISTS idx_reminder_replies_party ON reminder_replies (partyId);
+      CREATE INDEX IF NOT EXISTS idx_reminder_replies_comp_party ON reminder_replies (companyId, partyId);
       CREATE INDEX IF NOT EXISTS idx_parties_comp_name ON parties (companyId, name);
       CREATE INDEX IF NOT EXISTS idx_stock_comp_name ON stock_items (companyId, name);
     `);
@@ -1216,4 +1356,9 @@ export function seedDatabase(db: any) {
   insertAgentState.run('version', INITIAL_AGENT.version);
   insertAgentState.run('status', INITIAL_AGENT.status);
   insertAgentState.run('lastSeenAt', INITIAL_AGENT.lastSeenAt);
+  for (const t of INITIAL_TENANTS) {
+    insertAgentState.run(`version_${t.id}`, INITIAL_AGENT.version);
+    insertAgentState.run(`status_${t.id}`, INITIAL_AGENT.status);
+    insertAgentState.run(`lastSeenAt_${t.id}`, INITIAL_AGENT.lastSeenAt);
+  }
 }

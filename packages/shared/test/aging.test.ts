@@ -10,6 +10,8 @@ describe('aging calculations', () => {
     expect(getDaysOverdue('2026-10-20', today)).toBe(-3);
     expect(getDaysOverdue('2026-10-02', today)).toBe(15);
     expect(getDaysOverdue('2026-09-02', today)).toBe(45);
+    expect(getDaysOverdue('invalid-date', today)).toBe(0);
+    expect(getDaysOverdue(null, today)).toBe(0);
   });
 
   it('maps to correct aging bucket', () => {

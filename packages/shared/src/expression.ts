@@ -209,7 +209,7 @@ class Parser {
     if (token.type === 'VAR') {
       const varKey = token.value ?? '';
       this.eat('VAR');
-      if (!this.vars || !(varKey in this.vars)) {
+      if (!this.vars || !Object.prototype.hasOwnProperty.call(this.vars, varKey)) {
         throw new Error('Unknown column');
       }
       const rawVal = this.vars[varKey] ?? '0';
@@ -247,13 +247,16 @@ export function evaluateExpression(
     return { ok: false, error: 'Empty' };
   }
 
-  // Pre-processing:
-  // remove spaces and commas
-  let sanitized = raw.replace(/[\s,]/g, '');
-  // x, X, × become *
-  sanitized = sanitized.replace(/[xX×]/g, '*');
-  // ÷ becomes /
-  sanitized = sanitized.replace(/÷/g, '/');
+  // Pre-processing: preserve {varName} references verbatim while normalizing operators outside braces
+  let sanitized = raw.replace(/\{[^}]*\}|[^{}]+/g, (segment) => {
+    if (segment.startsWith('{') && segment.endsWith('}')) {
+      return `{${segment.slice(1, -1).trim()}}`;
+    }
+    return segment
+      .replace(/[\s,]/g, '')
+      .replace(/[xX×]/g, '*')
+      .replace(/÷/g, '/');
+  });
 
   if (sanitized === '') {
     return { ok: false, error: 'Empty' };
@@ -263,6 +266,9 @@ export function evaluateExpression(
     const lexer = new Lexer(sanitized);
     const parser = new Parser(lexer, opts?.vars);
     const result = parser.parse();
+    if (!result.isFinite()) {
+      return { ok: false, error: 'Overflow' };
+    }
 
     const decimals = opts?.decimals ?? 2;
     Decimal.set({ rounding: Decimal.ROUND_HALF_UP });

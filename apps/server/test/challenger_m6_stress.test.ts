@@ -2,7 +2,12 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { getDB } from '../src/db/database.js';
-import { calculateRoundOff } from '@saas/shared';
+import { calculateRoundOff, getTodayIST } from '@saas/shared';
+
+function futureDateIST(daysAhead: number): string {
+  const [y, m, d] = getTodayIST().split('-').map(Number);
+  return new Date(Date.UTC(y!, m! - 1, d! + daysAhead)).toISOString().slice(0, 10);
+}
 
 describe('Milestone 6 Challenger 1 Adversarial & Stress Verification Suite', () => {
   let app: any;
@@ -184,14 +189,15 @@ describe('Milestone 6 Challenger 1 Adversarial & Stress Verification Suite', () 
         VALUES ('p-m6-debtor-a', 'tenant-1', ?, 'Debtor A', 'Ludhiana', '["9999999991"]', 140000, 'Sundry Debtors', 'debtor')
       `).run(testCompId);
 
+      const futureDueDate = futureDateIST(30);
       db.prepare(`
         INSERT INTO bills (id, companyId, partyId, billNo, date, dueDate, amount, pending)
         VALUES 
           ('b-m6-a-1', ?, 'p-m6-debtor-a', 'INV-A-1', '2026-08-01', '2026-09-01', 50000, 50000),
           ('b-m6-a-2', ?, 'p-m6-debtor-a', 'INV-A-2', '2026-09-15', '2026-10-07', 70000, 70000),
-          ('b-m6-a-3', ?, 'p-m6-debtor-a', 'INV-A-3', '2026-10-10', '2026-12-15', 100000, 100000),
+          ('b-m6-a-3', ?, 'p-m6-debtor-a', 'INV-A-3', '2026-10-10', ?, 100000, 100000),
           ('b-m6-a-cn', ?, 'p-m6-debtor-a', 'CN-A-1', '2026-10-12', '2026-10-12', -30000, -30000)
-      `).run(testCompId, testCompId, testCompId, testCompId);
+      `).run(testCompId, testCompId, testCompId, futureDueDate, testCompId);
 
       // Debtor B: Has closing balance of 60,000 paise with NO individual bills
       db.prepare(`
@@ -253,7 +259,12 @@ describe('Milestone 6 Challenger 1 Adversarial & Stress Verification Suite', () 
     let challanId = 'ch-m6-test-1';
 
     it('creates purchase challan with custom itemDescription and integer roundOff, verifying zero stock impact', async () => {
-      // Create initial stock item
+      // Create initial c1 creditor & stock item
+      db.prepare(`
+        INSERT OR IGNORE INTO parties (id, tenantId, companyId, name, city, phones, parentGroup, partyType)
+        VALUES ('p-m6-c1-creditor', 'tenant-1', 'c1', 'Vardhman Suppliers C1', 'Ludhiana', '["+91 98140 22222"]', 'Sundry Creditors', 'creditor')
+      `).run();
+
       db.prepare(`
         INSERT OR IGNORE INTO stock_items (id, companyId, name, partNo)
         VALUES ('item-m6-1', 'c1', 'Heavy Duty Shuttles', 'SH-88')
@@ -275,7 +286,7 @@ describe('Milestone 6 Challenger 1 Adversarial & Stress Verification Suite', () 
           type: 'purchase',
           number: 'PUR/2026/001',
           date: '2026-10-16',
-          partyId: 'p-m6-sync-2', // Creditor
+          partyId: 'p-m6-c1-creditor', // Creditor in c1
           lines: [
             {
               itemId: 'item-m6-1',

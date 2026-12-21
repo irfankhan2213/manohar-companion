@@ -56,7 +56,7 @@ export const INITIAL_COMPANIES: Company[] = [
 ];
 
 export const INITIAL_AGENT: Agent = {
-  version: '1.4.2',
+  version: '1.5.0',
   status: 'online',
   lastSeenAt: '2026-10-17T15:18:00Z',
 };

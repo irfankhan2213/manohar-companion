@@ -172,18 +172,30 @@ export function computeColumnTotal(
   }).format(num);
 }
 
+const FORMULA_INJECTION_RE = /^[=+\-@\t\r]/;
+const PLAIN_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
+
+function escapeCSVCell(raw: string): string {
+  const str = String(raw ?? '');
+  const safe =
+    FORMULA_INJECTION_RE.test(str) && !PLAIN_NUMBER_RE.test(str.trim())
+      ? `'${str}`
+      : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 /**
- * Exports a notebook table to CSV string format.
+ * Exports a notebook table to CSV string format with CSV formula-injection neutralization.
  */
 export function exportNotebookToCSV(notebook: Notebook): string {
-  const headers = notebook.columns.map((c) => `"${c.title.replace(/"/g, '""')}"`);
+  const headers = notebook.columns.map((c) => escapeCSVCell(c.title));
   const lines: string[] = [headers.join(',')];
 
   for (const row of notebook.rows) {
     const rowValues = notebook.columns.map((c) => {
       const cell = row.cells[c.key];
       const val = cell?.value ?? cell?.raw ?? '';
-      return `"${val.replace(/"/g, '""')}"`;
+      return escapeCSVCell(val);
     });
     lines.push(rowValues.join(','));
   }

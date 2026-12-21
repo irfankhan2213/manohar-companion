@@ -4,12 +4,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { getDB, extractPartyLedgerEffect, extractVoucherTaxDetails } from './db/database.js';
+import { getDB, extractPartyLedgerEffect, extractVoucherTaxDetails, cleanTallyString } from './db/database.js';
 import {
   calculateAgingSummary,
   getDaysOverdue,
   getTodayIST,
   getFinancialYearShort,
+  parseISODate,
   Party,
   Bill,
   StockItem,
@@ -28,10 +29,42 @@ import {
   Role,
 } from '@saas/shared';
 
+let snapshotSchedulerStarted = false;
+
 export function createApp(dbPath?: string): express.Express {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(cors());
+
+  const allowedOriginSet = new Set(
+    (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOriginSet.size > 0) {
+          return callback(null, allowedOriginSet.has(origin));
+        }
+        try {
+          const parsed = new URL(origin);
+          const isLocal =
+            parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1' ||
+            parsed.hostname === '::1' ||
+            parsed.protocol === 'capacitor:';
+          const isProdDomain = parsed.hostname === 'manohar.evolveexpert.com';
+          if (isLocal || isProdDomain) {
+            return callback(null, true);
+          }
+        } catch {}
+        return callback(null, false);
+      },
+    })
+  );
   app.use(express.json({ limit: '100mb' }));
 
   // Lightweight zero-dependency gzip compression for large JSON API responses (>1KB)
@@ -57,17 +90,65 @@ export function createApp(dbPath?: string): express.Express {
     next();
   });
 
-  // Security HTTP Headers (HSTS, Anti-Clickjacking, MIME Sniffing protection)
+  // Security HTTP Headers (HSTS, Anti-Clickjacking, MIME Sniffing, CSP, Permissions-Policy)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('X-XSS-Protection', '0');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+      );
+    }
     next();
   });
 
   const db = getDB();
+
+  function safeJsonParse<T>(raw: unknown, fallback: T): T {
+    if (raw === null || raw === undefined || raw === '') return fallback;
+    if (typeof raw !== 'string') return raw as T;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function timingSafeEqualStr(a: string, b: string): boolean {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  function isSafePhotoUrl(url: unknown): boolean {
+    if (url === null || url === undefined || url === '') return true;
+    if (typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (trimmed.length > 5 * 1024 * 1024) return false;
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('/')) {
+      return true;
+    }
+    if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) {
+      return true;
+    }
+    if (/^data:image\/svg\+xml[;,]/i.test(trimmed)) {
+      return !/(?:<script|javascript:|on[a-z]+\s*=)/i.test(trimmed);
+    }
+    return false;
+  }
+
+  const IDEMPOTENT_AGENT_COMMANDS = new Set(['SYNC_NOW', 'RESET_ALTER_ID', 'FORCE_OTA_UPDATE']);
+  const MAX_QUEUED_AGENT_COMMANDS = 50;
 
   // Append/deduplicate remote agent commands without overwriting pending commands (e.g. RESET_ALTER_ID)
   function queueAgentCommand(targetTenantOrCompanyId: string | undefined | null, cmd: Record<string, any>) {
@@ -77,15 +158,35 @@ export function createApp(dbPath?: string): express.Express {
       const row = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(key) as any;
       let list: any[] = [];
       if (row?.value) {
-        try {
-          const parsed = JSON.parse(row.value);
-          if (Array.isArray(parsed)) list = parsed;
-        } catch {}
+        const parsed = safeJsonParse<any[]>(row.value, []);
+        if (Array.isArray(parsed)) list = parsed;
       }
-      if (cmd.type === 'SYNC_NOW' && list.some((c) => c.type === 'SYNC_NOW' && c.companyId === cmd.companyId)) {
-        return;
+      const nowIso = cmd.at || new Date().toISOString();
+      if (IDEMPOTENT_AGENT_COMMANDS.has(String(cmd.type || ''))) {
+        const existingIdx = list.findIndex(
+          (c) => c?.type === cmd.type && (c?.companyId || null) === (cmd.companyId || null)
+        );
+        if (existingIdx !== -1) {
+          const prev = list[existingIdx];
+          list[existingIdx] = {
+            ...prev,
+            ...cmd,
+            fullPull: Boolean(prev?.fullPull || cmd.fullPull) || undefined,
+            companyName: cmd.companyName || prev?.companyName,
+            at: nowIso,
+          };
+          db.prepare('INSERT INTO agent_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?').run(
+            key,
+            JSON.stringify(list),
+            JSON.stringify(list)
+          );
+          return;
+        }
       }
-      list.push({ ...cmd, at: cmd.at || new Date().toISOString() });
+      list.push({ ...cmd, at: nowIso });
+      if (list.length > MAX_QUEUED_AGENT_COMMANDS) {
+        list = list.slice(-MAX_QUEUED_AGENT_COMMANDS);
+      }
       db.prepare('INSERT INTO agent_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?').run(
         key,
         JSON.stringify(list),
@@ -94,14 +195,61 @@ export function createApp(dbPath?: string): express.Express {
     } catch {}
   }
 
+  function drainAgentCommands(keys: Array<string | null | undefined>): any[] {
+    const rawCommands: any[] = [];
+    for (const cKey of Array.from(new Set(keys.filter(Boolean) as string[]))) {
+      const cmdRow = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(cKey) as any;
+      if (cmdRow?.value) {
+        const parsed = safeJsonParse<any[]>(cmdRow.value, []);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          rawCommands.push(...parsed);
+          db.prepare('DELETE FROM agent_state WHERE key = ?').run(cKey);
+        }
+      }
+    }
+    const deduped: any[] = [];
+    const seenIndex = new Map<string, number>();
+    for (const cmd of rawCommands) {
+      if (!cmd || !cmd.type) continue;
+      if (IDEMPOTENT_AGENT_COMMANDS.has(String(cmd.type))) {
+        const dedupKey = `${cmd.type}::${cmd.companyId || ''}`;
+        const prevIdx = seenIndex.get(dedupKey);
+        if (prevIdx !== undefined) {
+          const prev = deduped[prevIdx];
+          deduped[prevIdx] = {
+            ...prev,
+            ...cmd,
+            fullPull: Boolean(prev?.fullPull || cmd.fullPull) || undefined,
+            companyName: cmd.companyName || prev?.companyName,
+          };
+          continue;
+        }
+        seenIndex.set(dedupKey, deduped.length);
+      }
+      deduped.push(cmd);
+    }
+    return deduped;
+  }
+
   function safeParseCompanyIds(val: any): string[] | 'all' {
     if (!val || val === 'all') return 'all';
-    try {
-      const parsed = JSON.parse(val);
-      return parsed;
-    } catch {
-      return val;
+    let curr: any = val;
+    for (let depth = 0; depth < 4 && typeof curr === 'string'; depth++) {
+      const trimmed = curr.trim();
+      if (trimmed === 'all') return 'all';
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed === curr) break;
+        curr = parsed;
+      } catch {
+        break;
+      }
     }
+    if (curr === 'all') return 'all';
+    if (Array.isArray(curr)) {
+      return curr.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    }
+    return 'all';
   }
 
   // Tenant-Scoped Tally Desktop Sync Agent API Key Management
@@ -124,8 +272,6 @@ export function createApp(dbPath?: string): express.Express {
     return newKey;
   }
 
-  const BUNDLED_AGENT_KEY = 'agt_a060dc3b5a57140ec88d95e9e7de47e0294fde6025bbaf77';
-
   function resolveAgentAuth(req: express.Request, user: any): { valid: boolean; tenantId?: string; isGlobal: boolean } {
     if (user) {
       return {
@@ -134,17 +280,18 @@ export function createApp(dbPath?: string): express.Express {
         isGlobal: user.role === 'dev',
       };
     }
-    const keyHeader = (req.headers['x-agent-key'] || req.headers['x-agent-secret'] || req.query.agentKey) as string;
+    const rawHeader = req.headers['x-agent-key'] || req.headers['x-agent-secret'] || req.query.agentKey;
+    const keyHeader = typeof rawHeader === 'string' ? rawHeader.trim() : '';
     if (!keyHeader) return { valid: false, isGlobal: false };
 
-    if (process.env.NODE_ENV !== 'production' && keyHeader === 'dev-agent-secret-key') {
+    if (process.env.NODE_ENV !== 'production' && timingSafeEqualStr(keyHeader, 'dev-agent-secret-key')) {
       return { valid: true, isGlobal: true };
     }
 
     // Check tenant-specific keys first
     const rows = db.prepare("SELECT key, value FROM agent_state WHERE key LIKE 'agentApiKey%'").all() as Array<{ key: string; value: string }>;
     for (const r of rows) {
-      if (r.value === keyHeader) {
+      if (r.value && timingSafeEqualStr(r.value, keyHeader)) {
         if (r.key.startsWith('agentApiKey_')) {
           return { valid: true, tenantId: r.key.slice('agentApiKey_'.length), isGlobal: false };
         }
@@ -153,7 +300,10 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     const configuredGlobalKey = getOrCreateAgentKey();
-    if (keyHeader === configuredGlobalKey || keyHeader === BUNDLED_AGENT_KEY || (process.env.TALLY_AGENT_SECRET && keyHeader === process.env.TALLY_AGENT_SECRET)) {
+    if (
+      timingSafeEqualStr(keyHeader, configuredGlobalKey) ||
+      (process.env.TALLY_AGENT_SECRET && timingSafeEqualStr(keyHeader, process.env.TALLY_AGENT_SECRET))
+    ) {
       return { valid: true, isGlobal: true };
     }
 
@@ -271,13 +421,28 @@ export function createApp(dbPath?: string): express.Express {
     if (!row) {
       row = db.prepare("SELECT value FROM agent_state WHERE key = 'custom_permissions'").get() as any;
     }
+    const merged: Record<Role, Record<PermissionKey, boolean>> = Object.fromEntries(
+      (Object.keys(ROLE_PERMISSIONS) as Role[]).map((r) => [r, { ...ROLE_PERMISSIONS[r] }])
+    ) as Record<Role, Record<PermissionKey, boolean>>;
     if (row && row.value) {
-      try {
-        const parsed = JSON.parse(row.value);
-        return { ...ROLE_PERMISSIONS, ...parsed };
-      } catch {}
+      const parsed = safeJsonParse<Record<string, Record<string, boolean>> | null>(row.value, null);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const roleKey of Object.keys(ROLE_PERMISSIONS) as Role[]) {
+          if (roleKey === 'dev') continue;
+          const customRole = parsed[roleKey];
+          if (customRole && typeof customRole === 'object' && !Array.isArray(customRole)) {
+            for (const permKey of PERMISSION_KEYS) {
+              if (permKey === 'clients.manage') {
+                merged[roleKey][permKey] = false;
+              } else if (typeof customRole[permKey] === 'boolean') {
+                merged[roleKey][permKey] = customRole[permKey];
+              }
+            }
+          }
+        }
+      }
     }
-    return ROLE_PERMISSIONS;
+    return merged;
   }
 
   function hasPermission(user: any, permission: PermissionKey): boolean {
@@ -438,7 +603,7 @@ export function createApp(dbPath?: string): express.Express {
             tenantId: effectiveTenantId,
             scopedByDevHeader,
             customRoleName: u.customRoleName || undefined,
-            customPermissions: u.customPermissions ? JSON.parse(u.customPermissions) : undefined,
+            customPermissions: u.customPermissions ? safeJsonParse<string[] | undefined>(u.customPermissions, undefined) : undefined,
             companyIds: safeParseCompanyIds(u.companyIds),
             active: Boolean(u.active),
           };
@@ -464,7 +629,10 @@ export function createApp(dbPath?: string): express.Express {
     if (isTenantScoped(user)) {
       where += ` AND ${column} IN (SELECT id FROM companies WHERE tenantId = ?)`;
       params.push(user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
+      if (user.role !== 'dev' && Array.isArray(user.companyIds)) {
+        if (user.companyIds.length === 0) {
+          return { denied: true, where: ' AND 1=0', params: [] };
+        }
         where += ` AND ${column} IN (${user.companyIds.map(() => '?').join(',')})`;
         params.push(...user.companyIds);
       }
@@ -479,17 +647,23 @@ export function createApp(dbPath?: string): express.Express {
 
   // 2a. Auth & Login (Public endpoint)
   app.post('/api/auth/login', (req, res) => {
-    const { phone, pin } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const phone = typeof body.phone === 'string' ? body.phone : typeof body.phone === 'number' ? String(body.phone) : '';
+    const pin = typeof body.pin === 'string' || typeof body.pin === 'number' ? String(body.pin) : '';
     const cleanPhone = (p: string) => (p ? p.replace(/\D/g, '') : '');
     const reqClean = cleanPhone(phone);
-    const rateLimitKey = `${req.ip || 'ip'}_${reqClean || 'unknown'}`;
+    const last10ForRate = reqClean.length >= 10 ? reqClean.slice(-10) : reqClean || 'unknown';
+    const rateLimitKey = `${req.ip || 'ip'}_${last10ForRate}`;
+    const phoneRateKey = `phone_${last10ForRate}`;
 
-    // Check brute-force lockout
+    // Check brute-force lockout (both IP+phone and per-phone buckets)
     const rateLimit = checkLoginRateLimit(rateLimitKey);
-    if (!rateLimit.allowed) {
+    const phoneLimit = reqClean.length >= 10 ? checkLoginRateLimit(phoneRateKey) : { allowed: true };
+    if (!rateLimit.allowed || !phoneLimit.allowed) {
+      const waitMinutes = Math.max(rateLimit.waitMinutes || 1, phoneLimit.waitMinutes || 1);
       return res.status(429).json({
         success: false,
-        error: `Too many failed login attempts. Temporarily locked for ${rateLimit.waitMinutes} minute(s).`,
+        error: `Too many failed login attempts. Temporarily locked for ${waitMinutes} minute(s).`,
       });
     }
 
@@ -501,12 +675,13 @@ export function createApp(dbPath?: string): express.Express {
     const last10 = reqClean.slice(-10);
     const users = db.prepare('SELECT * FROM users').all() as any[];
     const matchingUsers = users.filter(u => {
-      const uClean = cleanPhone(u.phone);
+      const uClean = cleanPhone(String(u.phone || ''));
       return uClean.slice(-10) === last10;
     });
 
     if (matchingUsers.length === 0) {
       recordLoginFailure(rateLimitKey);
+      recordLoginFailure(phoneRateKey);
       return res.status(401).json({ success: false, error: 'Staff phone number not found' });
     }
 
@@ -518,11 +693,12 @@ export function createApp(dbPath?: string): express.Express {
     // Disambiguate across tenants if multiple users share the same phone number
     const user = activeUsers.find(u => {
       const userPin = u.pin || (u.role === 'dev' ? '0000' : '1234');
-      return verifyPin(String(pin ?? ''), userPin);
+      return verifyPin(pin, userPin);
     });
 
     if (!user) {
       recordLoginFailure(rateLimitKey);
+      recordLoginFailure(phoneRateKey);
       return res.status(401).json({ success: false, error: 'Invalid 4-digit PIN' });
     }
 
@@ -532,13 +708,14 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ success: false, error: 'Organization account is deactivated' });
     }
 
-    // Successful authentication: clear brute-force counter
+    // Successful authentication: clear brute-force counters
     recordLoginSuccess(rateLimitKey);
+    recordLoginSuccess(phoneRateKey);
 
     // Auto-migrate legacy plaintext PIN to scrypt hash
     if (!user.pin || !user.pin.startsWith('scrypt:')) {
       try {
-        db.prepare('UPDATE users SET pin = ? WHERE id = ?').run(hashPin(String(pin)), user.id);
+        db.prepare('UPDATE users SET pin = ? WHERE id = ?').run(hashPin(pin), user.id);
       } catch {}
     }
 
@@ -579,12 +756,12 @@ export function createApp(dbPath?: string): express.Express {
         ...user,
         pin: undefined,
         customRoleName: user.customRoleName || undefined,
-        customPermissions: user.customPermissions ? JSON.parse(user.customPermissions) : undefined,
+        customPermissions: user.customPermissions ? safeJsonParse<string[] | undefined>(user.customPermissions, undefined) : undefined,
         companyIds: parsedCompanyIds,
         active: Boolean(user.active),
       },
       tenant,
-      companies,
+      companies: companies.map(normalizeCompanyAgentStatus),
     });
   });
 
@@ -592,11 +769,12 @@ export function createApp(dbPath?: string): express.Express {
   // Strictly requires valid authentication and enforces tenant isolation on all protected API routes
   app.use((req, res, next) => {
     if (!req.path.startsWith('/api')) return next();
-    // Allow public routes
+    // Allow public routes and signed opaque PDF download links (validated inside route handler)
     if (
       req.path === '/api/health' ||
       req.path === '/api/auth/login' ||
-      req.path === '/api/agent/pair'
+      req.path === '/api/agent/pair' ||
+      (req.method === 'GET' && req.path.startsWith('/api/pdf-export/') && typeof req.query.dl === 'string' && req.query.dl.length > 0)
     ) {
       return next();
     }
@@ -612,12 +790,17 @@ export function createApp(dbPath?: string): express.Express {
     ) {
       const agentAuth = resolveAgentAuth(req, user);
       if (agentAuth.valid) {
-        // Enforce tenant-scoped agent key isolation when companyId is passed
-        const targetCompId = (req.query.companyId as string) || req.body?.companyId;
-        if (targetCompId && targetCompId !== 'all' && !agentAuth.isGlobal && agentAuth.tenantId) {
-          const comp = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(targetCompId) as any;
-          if (comp && comp.tenantId && comp.tenantId !== agentAuth.tenantId) {
-            return res.status(403).json({ error: 'Forbidden: Agent key is not authorized for this organization' });
+        // Enforce tenant-scoped agent key isolation when companyId is passed in query or body
+        const candidateCompIds = [
+          typeof req.query.companyId === 'string' ? req.query.companyId : undefined,
+          typeof req.body?.companyId === 'string' ? req.body.companyId : undefined,
+        ].filter((id): id is string => Boolean(id && id !== 'all'));
+        if (!agentAuth.isGlobal && agentAuth.tenantId) {
+          for (const targetCompId of candidateCompIds) {
+            const comp = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(targetCompId) as any;
+            if (comp && comp.tenantId && comp.tenantId !== agentAuth.tenantId) {
+              return res.status(403).json({ error: 'Forbidden: Agent key is not authorized for this organization' });
+            }
           }
         }
         return next();
@@ -638,15 +821,20 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Admin, Owner, or Dev role required' });
     }
 
-    // Cross-tenant and branch-level company isolation
-    const companyId = (req.query.companyId as string) || req.body?.companyId;
-    if (companyId && companyId !== 'all' && user.role !== 'dev') {
-      const company = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(companyId) as any;
-      if (company && company.tenantId && user.tenantId && company.tenantId !== user.tenantId) {
-        return res.status(403).json({ error: 'Forbidden: Access denied to company outside your organization' });
-      }
-      if (Array.isArray(user.companyIds) && !user.companyIds.includes(companyId)) {
-        return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
+    // Cross-tenant and branch-level company isolation (check BOTH query.companyId and body.companyId)
+    if (user.role !== 'dev') {
+      const candidateCompIds = [
+        typeof req.query.companyId === 'string' ? req.query.companyId : undefined,
+        typeof req.body?.companyId === 'string' ? req.body.companyId : undefined,
+      ].filter((id): id is string => Boolean(id && id !== 'all'));
+      for (const companyId of candidateCompIds) {
+        const company = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(companyId) as any;
+        if (company && company.tenantId && user.tenantId && company.tenantId !== user.tenantId) {
+          return res.status(403).json({ error: 'Forbidden: Access denied to company outside your organization' });
+        }
+        if (Array.isArray(user.companyIds) && !user.companyIds.includes(companyId)) {
+          return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
+        }
       }
     }
 
@@ -660,8 +848,24 @@ export function createApp(dbPath?: string): express.Express {
     return Date.now() - ms > thresholdMs;
   }
 
-  function normalizeCompanyAgentStatus<T extends { agentStatus?: string | null; lastSyncedAt?: string | null }>(row: T): T {
+  function normalizeCompanyAgentStatus<T extends { tenantId?: string | null; agentStatus?: string | null; lastSyncedAt?: string | null }>(row: T): T {
     if (!row) return row;
+    if (row.tenantId) {
+      const tStatus = (db.prepare('SELECT value FROM agent_state WHERE key = ?').get(`tallyStatus_${row.tenantId}`) as any)?.value;
+      if (tStatus === 'offline') {
+        return { ...row, agentStatus: 'offline' };
+      }
+      const lastSeen = (db.prepare('SELECT value FROM agent_state WHERE key = ?').get(`lastSeenAt_${row.tenantId}`) as any)?.value;
+      const agentStatusVal = (db.prepare('SELECT value FROM agent_state WHERE key = ?').get(`status_${row.tenantId}`) as any)?.value;
+      if (row.agentStatus === 'online') {
+        const agentHeartbeatFresh = agentStatusVal === 'online' && !isStaleTimestamp(lastSeen);
+        const companySyncFresh = !isStaleTimestamp(row.lastSyncedAt);
+        if (!agentHeartbeatFresh && !companySyncFresh) {
+          return { ...row, agentStatus: 'offline' };
+        }
+      }
+      return row;
+    }
     if (row.agentStatus === 'online' && isStaleTimestamp(row.lastSyncedAt)) {
       return { ...row, agentStatus: 'offline' };
     }
@@ -701,7 +905,7 @@ export function createApp(dbPath?: string): express.Express {
     if (!name || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Company name is required' });
     }
-    const id = req.body.id || `c-${Date.now()}`;
+    const id = req.body.id || `c-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     // Non-dev users are strictly locked to their own tenantId
     const tenantId = user && user.role !== 'dev' ? user.tenantId : (req.body.tenantId || user?.tenantId || 'platform');
     const now = new Date().toISOString();
@@ -752,6 +956,9 @@ export function createApp(dbPath?: string): express.Express {
     if (!existing) return res.status(404).json({ error: 'Company not found' });
     if (user && user.role !== 'dev' && user.tenantId && existing.tenantId && existing.tenantId !== user.tenantId) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
+    }
+    if (!canAccessCompany(user, existing.id)) {
+      return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
     }
     const { name, tallyName, financialYear, gstin, address, phone } = req.body;
     db.prepare(`
@@ -806,7 +1013,7 @@ export function createApp(dbPath?: string): express.Express {
     res.json({
       user: safeUser,
       tenant,
-      companies,
+      companies: companies.map(normalizeCompanyAgentStatus),
     });
   });
 
@@ -873,12 +1080,13 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'client';
-    const tenantId = `tenant-${slug}-${Date.now().toString().slice(-4)}`;
+    const randHex = crypto.randomBytes(2).toString('hex');
+    const tenantId = `tenant-${slug}-${Date.now().toString().slice(-4)}-${randHex}`;
     const now = new Date().toISOString();
-    const ownerId = `u-${Date.now()}`;
+    const ownerId = `u-${Date.now()}-${randHex}`;
     const rawPin = ownerPin || '1234';
     const pin = hashPin(rawPin);
-    const companyId = `c-${Date.now()}`;
+    const companyId = `c-${Date.now()}-${randHex}`;
     const compName = tallyCompanyName || name;
 
     try {
@@ -893,7 +1101,7 @@ export function createApp(dbPath?: string): express.Express {
       db.prepare(`
         INSERT INTO users (id, tenantId, name, phone, pin, role, companyIds, active)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(ownerId, tenantId, ownerName, ownerPhone, pin, 'owner', JSON.stringify('all'), 1);
+      `).run(ownerId, tenantId, ownerName, ownerPhone, pin, 'owner', 'all', 1);
 
       // 3. Create initial Company and default Main Location godown for this client
       db.prepare(`
@@ -979,7 +1187,10 @@ export function createApp(dbPath?: string): express.Express {
     } else if (isTenantScoped(user)) {
       query += ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
       params.push(user.tenantId, user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
+      if (user.role !== 'dev' && Array.isArray(user.companyIds)) {
+        if (user.companyIds.length === 0) {
+          return res.json(req.query.format === 'paginated' ? { items: [], total: 0, limit: 0, offset: 0, hasMore: false } : []);
+        }
         const placeholders = user.companyIds.map(() => '?').join(',');
         query += ` AND companyId IN (${placeholders})`;
         params.push(...user.companyIds);
@@ -1004,8 +1215,8 @@ export function createApp(dbPath?: string): express.Express {
       const closing = p.closingBalance ?? 0;
       return {
         ...p,
-        phones: JSON.parse(p.phones || '[]'),
-        customPhones: JSON.parse(p.customPhones || '[]'),
+        phones: safeJsonParse<string[]>(p.phones, []),
+        customPhones: safeJsonParse<string[]>(p.customPhones, []),
         parentGroup,
         partyType,
         remindersPaused: Boolean(p.remindersPaused),
@@ -1050,8 +1261,8 @@ export function createApp(dbPath?: string): express.Express {
     const closing = p.closingBalance ?? 0;
     res.json({
       ...p,
-      phones: JSON.parse(p.phones || '[]'),
-      customPhones: JSON.parse(p.customPhones || '[]'),
+      phones: safeJsonParse<string[]>(p.phones, []),
+      customPhones: safeJsonParse<string[]>(p.customPhones, []),
       parentGroup,
       partyType,
       remindersPaused: Boolean(p.remindersPaused),
@@ -1300,8 +1511,8 @@ export function createApp(dbPath?: string): express.Express {
           AND NOT v.isCancelled AND NOT v.isOptional
       `).all(party.companyId, ...voucherScope.params, party.id, party.name) as any[];
       const invoices = vouchers.filter(v => /^(sales|purchase)$/i.test(v.voucherType));
-      const allocations = (voucher: any) => (JSON.parse(voucher.ledgerEntries || '[]') as any[])
-        .filter(entry => normalize(entry.ledger) === normalize(party.name))
+      const allocations = (voucher: any) => safeJsonParse<any[]>(voucher.ledgerEntries, [])
+        .filter(entry => normalize(entry?.ledger) === normalize(party.name))
         .flatMap(entry => (entry.billAllocations || []).map((allocation: any) => ({ ...allocation, isDebit: entry.isDebit })));
       const newRefs = new Map(invoices.map(invoice => [
         invoice.id,
@@ -1309,7 +1520,7 @@ export function createApp(dbPath?: string): express.Express {
       ]));
       const matchedInvoiceIds = new Set<string>();
       const addVoucherDetails = (bill: any, invoice: any) => {
-        bill.items = JSON.parse(invoice.inventoryEntries || '[]');
+        bill.items = safeJsonParse<any[]>(invoice.inventoryEntries, []);
         bill.voucherType = invoice.voucherType;
         bill.narration = invoice.narration;
         const tax = extractVoucherTaxDetails(invoice, bill.partyName);
@@ -1401,31 +1612,44 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
     }
     // 1. Check real Tally accounting vouchers for this party strictly within its company branch
+    // Include vouchers where this ledger is primary (partyId/partyName) OR appears in ledgerEntries (Cash, Bank, Sales, GST, Journal contra)
+    const trimmedPartyName = String(party.name || '').trim();
     const vRows = (party.companyId
       ? db.prepare(
           `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
            FROM tally_vouchers 
-           WHERE companyId = ? AND (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
+           WHERE companyId = ? AND isCancelled = 0 AND isOptional = 0
+             AND (
+               partyId = ?
+               OR LOWER(TRIM(COALESCE(partyName, ''))) = LOWER(?)
+               OR EXISTS (
+                 SELECT 1 FROM json_each(CASE WHEN json_valid(ledgerEntries) THEN ledgerEntries ELSE '[]' END) je
+                 WHERE LOWER(TRIM(COALESCE(json_extract(je.value, '$.ledger'), ''))) = LOWER(?)
+               )
+             )
            ORDER BY date ASC, CAST(masterId AS INTEGER) ASC, id ASC`
-        ).all(party.companyId, req.params.partyId, party.name)
+        ).all(party.companyId, req.params.partyId, trimmedPartyName, trimmedPartyName)
       : db.prepare(
           `SELECT date, voucherType, voucherNumber, partyName, amount, narration, inventoryEntries, ledgerEntries, isCancelled, isOptional 
            FROM tally_vouchers 
-           WHERE (partyId = ? OR LOWER(partyName) = LOWER(?)) AND isCancelled = 0 AND isOptional = 0
+           WHERE isCancelled = 0 AND isOptional = 0
+             AND (
+               partyId = ?
+               OR LOWER(TRIM(COALESCE(partyName, ''))) = LOWER(?)
+               OR EXISTS (
+                 SELECT 1 FROM json_each(CASE WHEN json_valid(ledgerEntries) THEN ledgerEntries ELSE '[]' END) je
+                 WHERE LOWER(TRIM(COALESCE(json_extract(je.value, '$.ledger'), ''))) = LOWER(?)
+               )
+             )
            ORDER BY date ASC, CAST(masterId AS INTEGER) ASC, id ASC`
-        ).all(req.params.partyId, party.name)) as any[];
+        ).all(req.params.partyId, trimmedPartyName, trimmedPartyName)) as any[];
 
     let rows: any[] = [];
     if (vRows.length > 0) {
       for (const v of vRows) {
         const effect = extractPartyLedgerEffect(v, party.name);
         if (!effect) continue;
-        let items: any[] = [];
-        try {
-          items = typeof v.inventoryEntries === 'string' ? JSON.parse(v.inventoryEntries || '[]') : (v.inventoryEntries || []);
-        } catch {
-          items = [];
-        }
+        const items = safeJsonParse<any[]>(v.inventoryEntries, []);
         const taxInfo = extractVoucherTaxDetails(v, party.name);
         rows.push({
           date: v.date,
@@ -1442,7 +1666,9 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (rows.length === 0) {
-      rows = db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId) as any[];
+      rows = (party.companyId
+        ? db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? AND (companyId = ? OR companyId IS NULL) ORDER BY date ASC, id ASC').all(req.params.partyId, party.companyId)
+        : db.prepare('SELECT date, particulars, voucherType, voucherNo, debit, credit FROM ledger_lines WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId)) as any[];
       if (rows.length > 0) {
         // Enrich ledger lines with items from tally_vouchers if matching voucherNo within same company
         const vNos = [...new Set(rows.map(r => r.voucherNo).filter(Boolean))];
@@ -1450,10 +1676,10 @@ export function createApp(dbPath?: string): express.Express {
           const ph = vNos.map(() => '?').join(',');
           const matchedVchs = (party.companyId
             ? db.prepare(
-                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE companyId = ? AND isCancelled = 0 AND voucherNumber IN (${ph})`
+                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE companyId = ? AND isCancelled = 0 AND isOptional = 0 AND voucherNumber IN (${ph})`
               ).all(party.companyId, ...vNos)
             : db.prepare(
-                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE isCancelled = 0 AND voucherNumber IN (${ph})`
+                `SELECT voucherNumber, partyName, narration, inventoryEntries, ledgerEntries FROM tally_vouchers WHERE isCancelled = 0 AND isOptional = 0 AND voucherNumber IN (${ph})`
               ).all(...vNos)) as any[];
           const vchMap = new Map<string, any>();
           for (const mv of matchedVchs) {
@@ -1462,10 +1688,8 @@ export function createApp(dbPath?: string): express.Express {
           for (const r of rows) {
             const mv = vchMap.get(r.voucherNo);
             if (mv) {
-              try {
-                const its = typeof mv.inventoryEntries === 'string' ? JSON.parse(mv.inventoryEntries || '[]') : mv.inventoryEntries;
-                if (Array.isArray(its) && its.length > 0) r.items = its;
-              } catch {}
+              const its = safeJsonParse<any[]>(mv.inventoryEntries, []);
+              if (Array.isArray(its) && its.length > 0) r.items = its;
               const taxInfo = extractVoucherTaxDetails(mv, party.name);
               if (taxInfo.gstAmount > 0) {
                 r.gstAmount = taxInfo.gstAmount;
@@ -1479,11 +1703,46 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (rows.length === 0) {
-      const partyBills = db.prepare('SELECT * FROM bills WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId) as any[];
+      const partyBills = (party.companyId
+        ? db.prepare('SELECT * FROM bills WHERE partyId = ? AND companyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId, party.companyId)
+        : db.prepare('SELECT * FROM bills WHERE partyId = ? ORDER BY date ASC, id ASC').all(req.params.partyId)) as any[];
+      const isCreditorParty = party.partyType === 'creditor' || String(party.parentGroup || '').toLowerCase().includes('creditor');
       rows = [];
       if (partyBills.length > 0) {
         for (const b of partyBills) {
-          if (b.amount < 0 || b.pending < 0) {
+          if (isCreditorParty) {
+            const absAmt = Math.abs(b.amount || b.pending || 0);
+            if (b.amount > 0 && b.pending > 0 && String(b.billNo || '').toLowerCase().startsWith('dn')) {
+              rows.push({
+                date: b.date,
+                particulars: 'Debit Note / Purchase Return',
+                voucherType: 'Debit Note',
+                voucherNo: b.billNo,
+                debit: absAmt,
+                credit: 0,
+              });
+            } else if (absAmt > 0) {
+              rows.push({
+                date: b.date,
+                particulars: 'Purchase Account',
+                voucherType: 'Purchase',
+                voucherNo: b.billNo,
+                debit: 0,
+                credit: absAmt,
+              });
+              const absPending = b.pending != null ? Math.abs(b.pending) : null;
+              if (absPending != null && absAmt > absPending) {
+                rows.push({
+                  date: b.date,
+                  particulars: 'Bill adjustment (estimated)',
+                  voucherType: 'Adjustment',
+                  voucherNo: `PAY-${b.billNo}`,
+                  debit: absAmt - absPending,
+                  credit: 0,
+                });
+              }
+            }
+          } else if (b.amount < 0 || b.pending < 0) {
             rows.push({
               date: b.date,
               particulars: 'Credit Note / Sales Return',
@@ -1549,9 +1808,9 @@ export function createApp(dbPath?: string): express.Express {
 
       if (openingBalance !== 0) {
         const firstDate = rows[0]?.date || getTodayIST();
-        const d = new Date(firstDate);
-        const year = d.getFullYear() || 2026;
-        const month = d.getMonth() + 1;
+        const d = parseISODate(firstDate);
+        const year = d.getUTCFullYear() || 2026;
+        const month = d.getUTCMonth() + 1;
         const fyStartYear = month >= 4 ? year : year - 1;
         const fyStartDate = `${fyStartYear}-04-01`;
 
@@ -1685,35 +1944,69 @@ export function createApp(dbPath?: string): express.Express {
     return fallbacks.find(p => fs.existsSync(p)) || null;
   }
 
+  let cachedBundleHash: { path: string; mtimeMs: number; size: number; sha256: string; updatedAt: string } | null = null;
+  function getAgentBundleInfo(): { path: string; sha256: string; updatedAt: string } | null {
+    const bundlePath = resolveAgentBundleFile();
+    if (!bundlePath || !fs.existsSync(bundlePath)) return null;
+    try {
+      const stat = fs.statSync(bundlePath);
+      if (
+        cachedBundleHash &&
+        cachedBundleHash.path === bundlePath &&
+        cachedBundleHash.mtimeMs === stat.mtimeMs &&
+        cachedBundleHash.size === stat.size
+      ) {
+        return { path: bundlePath, sha256: cachedBundleHash.sha256, updatedAt: cachedBundleHash.updatedAt };
+      }
+      const buf = fs.readFileSync(bundlePath);
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const updatedAt = stat.mtime.toISOString();
+      cachedBundleHash = { path: bundlePath, mtimeMs: stat.mtimeMs, size: stat.size, sha256, updatedAt };
+      return { path: bundlePath, sha256, updatedAt };
+    } catch {
+      return null;
+    }
+  }
+
   // 3. Agent Status, OTA Self-Update & Zero-Touch Pre-Paired Zip
   app.get('/api/agent/status', (req, res) => {
     const user = getRequestUser(req);
+    const tenantScoped = isTenantScoped(user);
     const tenantId = user?.tenantId;
     const rows = db.prepare('SELECT * FROM agent_state').all() as Array<{ key: string; value: string }>;
     const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
     const agentApiKey = getOrCreateAgentKey(tenantId);
-    const scopedPairingCode = (tenantId && map[`pairingCode_${tenantId}`]) || map.pairingCode;
-    const scopedPairingExpiresAt = (tenantId && map[`pairingExpiresAt_${tenantId}`]) || map.pairingExpiresAt;
-    const rawLastSeenAt = (tenantId && map[`lastSeenAt_${tenantId}`]) || map.lastSeenAt || null;
+
+    // Strictly isolate tenant-scoped users from global fallback keys (prevents cross-tenant pairing code & telemetry leaks)
+    const getScoped = (baseKey: string): string | undefined => {
+      if (tenantScoped && tenantId) {
+        return map[`${baseKey}_${tenantId}`];
+      }
+      return (tenantId && map[`${baseKey}_${tenantId}`]) || map[baseKey];
+    };
+
+    const scopedPairingCode = getScoped('pairingCode');
+    const scopedPairingExpiresAt = getScoped('pairingExpiresAt');
+    const rawLastSeenAt = getScoped('lastSeenAt') || null;
     const scopedLastSeenAt = rawLastSeenAt || new Date().toISOString();
-    const rawStatus = ((tenantId && map[`status_${tenantId}`]) || map.status || 'offline') as 'online' | 'offline';
-    const rawTallyStatus = ((tenantId && map[`tallyStatus_${tenantId}`]) || map.tallyStatus || rawStatus) as 'online' | 'offline';
+    const rawStatus = (getScoped('status') || 'offline') as 'online' | 'offline';
+    const rawTallyStatus = (getScoped('tallyStatus') || rawStatus) as 'online' | 'offline';
     const agentOnline = rawStatus === 'online' && !isStaleTimestamp(rawLastSeenAt);
     const scopedStatus = (agentOnline ? 'online' : 'offline') as 'online' | 'offline';
     const scopedTallyStatus = (agentOnline && rawTallyStatus === 'online' ? 'online' : 'offline') as 'online' | 'offline';
-    const scopedTallyError = (tenantId && map[`tallyError_${tenantId}`]) ?? map.tallyError ?? undefined;
-    const scopedTallyPortRaw = (tenantId && map[`tallyPort_${tenantId}`]) || map.tallyPort;
+    const scopedTallyError = getScoped('tallyError') || undefined;
+    const scopedTallyPortRaw = getScoped('tallyPort');
     const scopedTallyPort = scopedTallyPortRaw ? parseInt(scopedTallyPortRaw, 10) || 25853 : 25853;
     let scopedOpenCompanies: string[] | undefined = undefined;
-    const openCompRaw = (tenantId && map[`openTallyCompanies_${tenantId}`]) || map.openTallyCompanies;
+    const openCompRaw = getScoped('openTallyCompanies');
     if (openCompRaw) {
-      try {
-        scopedOpenCompanies = JSON.parse(openCompRaw);
-      } catch {}
+      scopedOpenCompanies = safeJsonParse<string[] | undefined>(openCompRaw, undefined);
     }
+    const rawVersion = getScoped('version');
+    const scopedVersion = rawVersion && rawVersion !== '1.4.2' ? rawVersion : '1.5.0';
 
     const agent: any = {
-      version: map.version || '1.5.0',
+      version: scopedVersion,
       status: scopedStatus,
       lastSeenAt: scopedLastSeenAt,
       pairingCode: scopedPairingCode,
@@ -1728,32 +2021,24 @@ export function createApp(dbPath?: string): express.Express {
   });
 
   app.get('/api/agent/version', (req, res) => {
-    const bundlePath = resolveAgentBundleFile();
-    let sha256 = 'unknown';
-    let updatedAt = new Date().toISOString();
-    if (bundlePath && fs.existsSync(bundlePath)) {
-      const buf = fs.readFileSync(bundlePath);
-      sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      updatedAt = fs.statSync(bundlePath).mtime.toISOString();
-    }
+    const info = getAgentBundleInfo();
     res.json({
       version: '1.5.0',
-      sha256,
-      updatedAt,
+      sha256: info?.sha256 || 'unknown',
+      updatedAt: info?.updatedAt || new Date().toISOString(),
       bundleUrl: '/api/agent/bundle',
     });
   });
 
   app.get('/api/agent/bundle', (req, res) => {
-    const bundlePath = resolveAgentBundleFile();
-    if (!bundlePath || !fs.existsSync(bundlePath)) {
+    const info = getAgentBundleInfo();
+    if (!info || !fs.existsSync(info.path)) {
       return res.status(404).json({ error: 'Agent bundle file not found on server' });
     }
-    const buf = fs.readFileSync(bundlePath);
-    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const buf = fs.readFileSync(info.path);
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('X-Agent-Version', '1.5.0');
-    res.setHeader('X-Agent-Sha256', sha256);
+    res.setHeader('X-Agent-Sha256', info.sha256);
     res.setHeader('Content-Disposition', 'attachment; filename="tally-agent.mjs"');
     res.send(buf);
   });
@@ -1905,7 +2190,7 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Access denied to unassigned company branch' });
     }
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
     const resolvedTenantId = company?.tenantId || user?.tenantId;
 
@@ -1921,9 +2206,10 @@ export function createApp(dbPath?: string): express.Express {
     if (resolvedTenantId) {
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`pairingCode_${resolvedTenantId}`, code);
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`pairingExpiresAt_${resolvedTenantId}`, expiresAt);
+    } else {
+      db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('pairingCode', ?)").run(code);
+      db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('pairingExpiresAt', ?)").run(expiresAt);
     }
-    db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('pairingCode', ?)").run(code);
-    db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('pairingExpiresAt', ?)").run(expiresAt);
 
     res.json({
       code,
@@ -1934,8 +2220,17 @@ export function createApp(dbPath?: string): express.Express {
   });
 
   app.post('/api/agent/pair', (req, res) => {
+    const pairRateKey = `pair_${req.ip || 'ip'}`;
+    const pairLimit = checkLoginRateLimit(pairRateKey);
+    if (!pairLimit.allowed) {
+      return res.status(429).json({
+        error: `Too many failed pairing attempts. Temporarily locked for ${pairLimit.waitMinutes} minute(s).`,
+      });
+    }
+
     const code = (req.body?.code || '').toString().trim();
-    if (!code || code.length !== 6) {
+    if (!code || !/^\d{6}$/.test(code)) {
+      recordLoginFailure(pairRateKey);
       return res.status(400).json({ error: 'Invalid pairing code: must be a 6-digit code' });
     }
 
@@ -1967,20 +2262,26 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (isExpired) {
+      db.prepare('DELETE FROM agent_state WHERE key = ?').run(`pairing_${code}`);
+      recordLoginFailure(pairRateKey);
       return res.status(400).json({ error: 'Pairing code expired. Please generate a new code in the Web App.' });
     }
 
     if (!targetCompanyId) {
+      recordLoginFailure(pairRateKey);
       return res.status(404).json({ error: 'Pairing code not found or already used. Please generate a new code.' });
     }
 
     const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(targetCompanyId) as any;
     if (!company) {
+      recordLoginFailure(pairRateKey);
       return res.status(404).json({ error: `Associated company ${targetCompanyId} not found.` });
     }
 
+    recordLoginSuccess(pairRateKey);
+
     const host = req.get('host') || '127.0.0.1:3000';
-    const protocol = req.protocol || 'http';
+    const protocol = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0]!.trim() : (req.protocol || 'http');
     const cloudUrl = `${protocol}://${host}`;
     const agentSecretKey = getOrCreateAgentKey(company.tenantId);
 
@@ -1989,13 +2290,14 @@ export function createApp(dbPath?: string): express.Express {
     db.prepare('DELETE FROM agent_state WHERE key = ?').run(`pairing_${code}`);
     if (company.tenantId) {
       db.prepare('DELETE FROM agent_state WHERE key = ? AND value = ?').run(`pairingCode_${company.tenantId}`, code);
+      db.prepare('DELETE FROM agent_state WHERE key = ?').run(`pairingExpiresAt_${company.tenantId}`);
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`lastSeenAt_${company.tenantId}`, now);
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`status_${company.tenantId}`, 'online');
     }
     db.prepare("DELETE FROM agent_state WHERE key = 'pairingCode' AND value = ?").run(code);
     db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('lastSeenAt', ?)").run(now);
     db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('status', 'online')").run();
-    db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online' WHERE id = ?").run(now, company.id);
+    db.prepare("UPDATE companies SET lastSyncedAt = COALESCE(lastSyncedAt, ?), agentStatus = 'online' WHERE id = ?").run(now, company.id);
 
     res.json({
       success: true,
@@ -2007,30 +2309,43 @@ export function createApp(dbPath?: string): express.Express {
     });
   });
 
+  const ALLOWED_AGENT_COMMANDS = new Set([
+    'SYNC_NOW',
+    'RESET_ALTER_ID',
+    'FORCE_OTA_UPDATE',
+    'RESTART_AGENT',
+    'SET_CONFIG',
+    'EXEC_TALLY_XML',
+  ]);
+  const PRIVILEGED_AGENT_COMMANDS = new Set(['SET_CONFIG', 'EXEC_TALLY_XML']);
+
   app.post('/api/agent/reset-alter-id', (req, res) => {
     const user = getRequestUser(req);
     if (!hasPermission(user, 'settings.manage')) {
       return res.status(403).json({ error: 'Forbidden: Missing settings.manage permission to reset AlterID' });
     }
-    const companyId = req.body?.companyId || (req.query.companyId as string) || (user && user.role !== 'dev' ? user.tenantId : 'default');
-    const targetComp = resolveCompanyForAgent(companyId, undefined, user?.tenantId);
-    const resolvedCompanyId = targetComp?.id || companyId;
-    const key = `agent_commands_${resolvedCompanyId}`;
-
-    const row = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(key) as any;
-    let commands: any[] = [];
-    if (row?.value) {
-      try {
-        commands = JSON.parse(row.value);
-      } catch {}
+    const reqCompId = typeof req.body?.companyId === 'string' ? req.body.companyId : (req.query.companyId as string | undefined);
+    if (reqCompId && reqCompId !== 'all' && !canAccessCompany(user, reqCompId)) {
+      return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
     }
-    commands.push({
-      id: `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    const targetComp = resolveCompanyForAgent(
+      reqCompId && reqCompId !== 'all' ? reqCompId : undefined,
+      undefined,
+      user && user.role !== 'dev' ? user.tenantId : undefined
+    );
+    if (!targetComp) {
+      return res.status(404).json({ error: 'Company not found' });
+    }
+    if (!canAccessCompany(user, targetComp.id)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-tenant access denied' });
+    }
+    const resolvedCompanyId = targetComp.id;
+    queueAgentCommand(resolvedCompanyId, {
+      id: `cmd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       type: 'RESET_ALTER_ID',
       companyId: resolvedCompanyId,
       createdAt: new Date().toISOString(),
     });
-    db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(key, JSON.stringify(commands));
 
     res.json({
       success: true,
@@ -2045,29 +2360,51 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing settings.manage permission' });
     }
     const { command, companyId } = req.body || {};
-    if (!command || !command.type) {
+    if (!command || typeof command !== 'object' || !command.type || typeof command.type !== 'string') {
       return res.status(400).json({ error: 'Missing command object with type' });
     }
-    const targetComp = resolveCompanyForAgent(companyId, undefined, user?.tenantId);
-    const resolvedCompanyId = targetComp?.id || companyId || (user && user.role !== 'dev' ? user.tenantId : 'default');
-    const key = `agent_commands_${resolvedCompanyId}`;
-
-    const row = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(key) as any;
-    let commands: any[] = [];
-    if (row?.value) {
-      try {
-        commands = JSON.parse(row.value);
-      } catch {}
+    if (!ALLOWED_AGENT_COMMANDS.has(command.type)) {
+      return res.status(400).json({ error: `Unsupported command type: ${command.type}` });
     }
-    commands.push({
-      id: `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    if (PRIVILEGED_AGENT_COMMANDS.has(command.type) && user?.role !== 'owner' && user?.role !== 'dev') {
+      return res.status(403).json({ error: `Forbidden: Owner or Dev role required for ${command.type}` });
+    }
+    if (companyId === 'global' && user?.role !== 'dev') {
+      return res.status(403).json({ error: 'Forbidden: Only Dev super admin can broadcast global commands' });
+    }
+    if (companyId && companyId !== 'all' && companyId !== 'global' && !canAccessCompany(user, companyId)) {
+      return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    }
+    let resolvedTargetKey: string;
+    let resolvedCompanyId: string | undefined;
+    if (companyId === 'global' && user?.role === 'dev') {
+      resolvedTargetKey = 'global';
+    } else {
+      const targetComp = resolveCompanyForAgent(
+        companyId && companyId !== 'all' ? companyId : undefined,
+        undefined,
+        user && user.role !== 'dev' ? user.tenantId : undefined
+      );
+      if (!targetComp) {
+        return res.status(404).json({ error: 'Company not found' });
+      }
+      if (!canAccessCompany(user, targetComp.id)) {
+        return res.status(403).json({ error: 'Forbidden: Cross-tenant access denied' });
+      }
+      resolvedTargetKey = targetComp.id;
+      resolvedCompanyId = targetComp.id;
+    }
+
+    queueAgentCommand(resolvedTargetKey, {
+      id: `cmd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       ...command,
-      companyId: resolvedCompanyId,
+      ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {}),
       createdAt: new Date().toISOString(),
     });
-    db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(key, JSON.stringify(commands));
+    const row = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(`agent_commands_${resolvedTargetKey}`) as any;
+    const queuedList = safeJsonParse<any[]>(row?.value, []);
 
-    res.json({ success: true, queued: commands.length, command });
+    res.json({ success: true, queued: queuedList.length, command });
   });
 
   app.post('/api/agent/trigger-sync', (req, res) => {
@@ -2098,11 +2435,11 @@ export function createApp(dbPath?: string): express.Express {
       syncCmd.companyName = targetComp.tallyName || targetComp.name;
     }
 
-    if (effectiveTenantId) {
-      queueAgentCommand(effectiveTenantId, syncCmd);
-    }
-    if (targetComp?.id) {
+    // Queue once on the most specific key (company key if targeted, else tenant key) to avoid duplicate commands
+    if (reqCompanyId !== 'all' && targetComp?.id) {
       queueAgentCommand(targetComp.id, syncCmd);
+    } else if (effectiveTenantId) {
+      queueAgentCommand(effectiveTenantId, syncCmd);
     }
 
     const ledgersCount = targetComp?.id
@@ -2138,24 +2475,35 @@ export function createApp(dbPath?: string): express.Express {
     const resolvedTenantId = targetComp?.tenantId || user?.tenantId || agentAuth.tenantId;
 
     const isTallyOffline = req.body?.tallyStatus === 'offline';
-    if (targetComp?.id) {
-      if (isTallyOffline) {
-        if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
-          const syncedName = req.body.companyName.trim();
-          db.prepare("UPDATE companies SET agentStatus = 'offline', tallyName = ?, name = ? WHERE id = ?").run(syncedName, syncedName, targetComp.id);
-        } else {
-          db.prepare("UPDATE companies SET agentStatus = 'offline' WHERE id = ?").run(targetComp.id);
-        }
-      } else if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
-        const syncedName = req.body.companyName.trim();
-        db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online', tallyName = ?, name = ? WHERE id = ?").run(now, syncedName, syncedName, targetComp.id);
+    if (isTallyOffline) {
+      // When TallyPrime is offline on the host, mark ALL sibling companies in this tenant offline
+      // and never overwrite company names or lastSyncedAt with stale cached heartbeat metadata.
+      if (resolvedTenantId) {
+        db.prepare("UPDATE companies SET agentStatus = 'offline' WHERE tenantId = ?").run(resolvedTenantId);
+      } else if (targetComp?.id) {
+        db.prepare("UPDATE companies SET agentStatus = 'offline' WHERE id = ?").run(targetComp.id);
+      }
+    } else if (targetComp?.id) {
+      // Do NOT bump lastSyncedAt on empty heartbeats (real data sync timestamp is set by POST /api/sync/push);
+      // only populate lastSyncedAt if it has never been set.
+      if (req.body?.companyName && typeof req.body.companyName === 'string' && req.body.companyName.trim()) {
+        const syncedName = cleanTallyString(req.body.companyName);
+        db.prepare("UPDATE companies SET lastSyncedAt = COALESCE(lastSyncedAt, ?), agentStatus = 'online', tallyName = ?, name = ? WHERE id = ?").run(now, syncedName, syncedName, targetComp.id);
       } else {
-        db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online' WHERE id = ?").run(now, targetComp.id);
+        db.prepare("UPDATE companies SET lastSyncedAt = COALESCE(lastSyncedAt, ?), agentStatus = 'online' WHERE id = ?").run(now, targetComp.id);
       }
     }
+    const reportedVersion = typeof req.body?.version === 'string'
+      ? req.body.version.trim()
+      : typeof req.body?.agentVersion === 'string'
+        ? req.body.agentVersion.trim()
+        : '';
     if (resolvedTenantId) {
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`lastSeenAt_${resolvedTenantId}`, now);
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`status_${resolvedTenantId}`, 'online');
+      if (reportedVersion) {
+        db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`version_${resolvedTenantId}`, reportedVersion);
+      }
       if (req.body?.tallyStatus) {
         db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`tallyStatus_${resolvedTenantId}`, String(req.body.tallyStatus));
       }
@@ -2163,18 +2511,23 @@ export function createApp(dbPath?: string): express.Express {
         db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`tallyError_${resolvedTenantId}`, String(req.body.tallyError || ''));
       }
       if (req.body?.tallyPort !== undefined) {
-        let reportedPort = Number(req.body.tallyPort) || 9000;
+        const reportedPort = Number(req.body.tallyPort) || 9000;
         db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`tallyPort_${resolvedTenantId}`, String(reportedPort));
       }
       if (Array.isArray(req.body?.openTallyCompanies)) {
         db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`openTallyCompanies_${resolvedTenantId}`, JSON.stringify(req.body.openTallyCompanies));
         // Ensure every open Tally company reported by the agent is mapped or auto-created under this tenant
-        for (const openName of req.body.openTallyCompanies) {
-          if (typeof openName === 'string' && openName.trim()) {
-            resolveCompanyForAgent(undefined, openName.trim(), resolvedTenantId, true);
+        if (!isTallyOffline) {
+          for (const openName of req.body.openTallyCompanies) {
+            if (typeof openName === 'string' && openName.trim()) {
+              resolveCompanyForAgent(undefined, cleanTallyString(openName), resolvedTenantId, true);
+            }
           }
         }
       }
+    }
+    if (reportedVersion) {
+      db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('version', ?)").run(reportedVersion);
     }
     db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('lastSeenAt', ?)").run(now);
     db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('status', 'online')").run();
@@ -2193,28 +2546,14 @@ export function createApp(dbPath?: string): express.Express {
       ? (db.prepare('SELECT id as companyId, name as companyName, tallyName FROM companies WHERE tenantId = ?').all(resolvedTenantId) as any[])
       : [];
 
-    // Check for pending remote commands for this company, any company in the tenant, or the tenant itself
-    const commandKeys = [
+    // Check for pending remote commands for this company, any company in the tenant, or the tenant itself (deduplicated)
+    const commandsToSend = drainAgentCommands([
       `agent_commands_${companyId}`,
       ...tenantCompanies.map((tc) => `agent_commands_${tc.companyId}`),
       targetComp?.tenantId ? `agent_commands_${targetComp.tenantId}` : null,
       resolvedTenantId ? `agent_commands_${resolvedTenantId}` : null,
       'agent_commands_global',
-    ].filter(Boolean) as string[];
-
-    const commandsToSend: any[] = [];
-    for (const cKey of Array.from(new Set(commandKeys))) {
-      const cmdRow = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(cKey) as any;
-      if (cmdRow?.value) {
-        try {
-          const parsed = JSON.parse(cmdRow.value);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            commandsToSend.push(...parsed);
-            db.prepare('DELETE FROM agent_state WHERE key = ?').run(cKey);
-          }
-        } catch {}
-      }
-    }
+    ]);
 
     const pendingChallanRow = resolvedTenantId
       ? (db.prepare("SELECT count(*) as cnt FROM challans WHERE status = 'queued' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)").get(resolvedTenantId) as any)
@@ -2227,25 +2566,14 @@ export function createApp(dbPath?: string): express.Express {
     // Push immediate OTA update when running agent reports a stale bundle hash
     const clientBundleSha = typeof req.body?.bundleSha256 === 'string' ? req.body.bundleSha256.trim() : '';
     if (clientBundleSha && !commandsToSend.some((c: any) => c?.type === 'FORCE_OTA_UPDATE')) {
-      try {
-        const bundleCandidates = [
-          path.resolve(process.cwd(), 'apps/web/public/tally-agent-windows/tally-agent.mjs'),
-          path.resolve(process.cwd(), 'apps/agent/dist/tally-agent.mjs'),
-          path.resolve(process.cwd(), '../agent/dist/tally-agent.mjs'),
-          path.resolve(process.cwd(), 'apps/web/dist/tally-agent-windows/tally-agent.mjs'),
-        ];
-        const foundBundle = bundleCandidates.find((p) => fs.existsSync(p));
-        if (foundBundle) {
-          const serverBundleSha = crypto.createHash('sha256').update(fs.readFileSync(foundBundle)).digest('hex');
-          if (serverBundleSha && clientBundleSha !== serverBundleSha) {
-            commandsToSend.push({
-              id: `ota-auto-${serverBundleSha.slice(0, 8)}`,
-              type: 'FORCE_OTA_UPDATE',
-              issuedAt: now,
-            });
-          }
-        }
-      } catch {}
+      const bundleInfo = getAgentBundleInfo();
+      if (bundleInfo?.sha256 && clientBundleSha !== bundleInfo.sha256) {
+        commandsToSend.push({
+          id: `ota-auto-${bundleInfo.sha256.slice(0, 8)}`,
+          type: 'FORCE_OTA_UPDATE',
+          issuedAt: now,
+        });
+      }
     }
 
     res.json({
@@ -2268,33 +2596,17 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing dashboard.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
-
-    let billsQuery = 'SELECT * FROM bills WHERE 1=1';
-    let partiesQuery = 'SELECT * FROM parties WHERE 1=1';
-    const billsParams: any[] = [];
-    const partiesParams: any[] = [];
-
-    if (companyId && companyId !== 'all') {
-      billsQuery += ' AND companyId = ?';
-      partiesQuery += ' AND companyId = ?';
-      billsParams.push(companyId);
-      partiesParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      billsQuery += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      partiesQuery += ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
-      billsParams.push(user.tenantId);
-      partiesParams.push(user.tenantId, user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
-        const placeholders = user.companyIds.map(() => '?').join(',');
-        billsQuery += ` AND companyId IN (${placeholders})`;
-        partiesQuery += ` AND companyId IN (${placeholders})`;
-        billsParams.push(...user.companyIds);
-        partiesParams.push(...user.companyIds);
-      }
+    const billsScope = companyScope(user, 'companyId', companyId);
+    if (billsScope.denied) {
+      return res.json({
+        totalReceivables: 0, totalDebit: 0, grossDebit: 0, advanceCredit: 0, totalCredit: 0,
+        totalOverdue: 0, notDuePercentage: 100, latePercentage: 0, over30Percentage: 0,
+        whatsappAttached: false, needsAttention: [], mostOverdue: [], companyBreakdown: [],
+      });
     }
 
-    const bills = db.prepare(billsQuery).all(...billsParams) as any[];
-    const parties = db.prepare(partiesQuery).all(...partiesParams) as any[];
+    const bills = db.prepare(`SELECT * FROM bills WHERE 1=1 ${billsScope.where}`).all(...billsScope.params) as any[];
+    const parties = db.prepare(`SELECT * FROM parties WHERE 1=1 ${billsScope.where}`).all(...billsScope.params) as any[];
 
     // Strictly filter parties to Sundry Debtors (exclude Sundry Creditors and general ledgers)
     const debtorParties = parties.filter(p => {
@@ -2310,7 +2622,7 @@ export function createApp(dbPath?: string): express.Express {
       return type === 'creditor';
     });
     const debtorPartyIds = new Set(debtorParties.map(p => p.id));
-    const debtorPartyMap = new Map(debtorParties.map(p => [p.id, { ...p, phones: JSON.parse(p.phones || '[]') }]));
+    const debtorPartyMap = new Map(debtorParties.map(p => [p.id, { ...p, phones: safeJsonParse<string[]>(p.phones, []) }]));
 
     // Map debtor bills by party
     const billsByParty = new Map<string, typeof bills>();
@@ -2334,6 +2646,7 @@ export function createApp(dbPath?: string): express.Express {
     let advanceCredits = 0;
 
     const partyOverdueMap = new Map<string, { party: any; amount: number; daysLate: number; invoiceRef?: string }>();
+    const companyTotalsMap = new Map<string, { totalAmount: number; overdueAmount: number }>();
 
     for (const p of debtorParties) {
       const pBills = billsByParty.get(p.id) || [];
@@ -2361,6 +2674,7 @@ export function createApp(dbPath?: string): express.Express {
 
       // Customer only owes if partyNetBalance > 0
       const customerReceivable = Math.max(0, partyNetBalance);
+      let partyOverdueSum = 0;
 
       if (customerReceivable > 0) {
         totalReceivables += customerReceivable;
@@ -2387,6 +2701,7 @@ export function createApp(dbPath?: string): express.Express {
             const days = getDaysOverdue(b.dueDate, today);
             if (days > 0) {
               totalOverdue += effPending;
+              partyOverdueSum += effPending;
               if (days <= 30) late1_30 += effPending;
               else late30Plus += effPending;
 
@@ -2412,6 +2727,13 @@ export function createApp(dbPath?: string): express.Express {
         } else {
           // Debtor with positive closing balance without individual positive bills
           notDue += customerReceivable;
+        }
+
+        if (p.companyId) {
+          const prevComp = companyTotalsMap.get(p.companyId) || { totalAmount: 0, overdueAmount: 0 };
+          prevComp.totalAmount += customerReceivable;
+          prevComp.overdueAmount += partyOverdueSum;
+          companyTotalsMap.set(p.companyId, prevComp);
         }
       }
     }
@@ -2457,18 +2779,16 @@ export function createApp(dbPath?: string): express.Express {
       });
     }
 
-    let stockQuery = 'SELECT s.*, SUM(b.qty) as totalQty FROM stock_items s LEFT JOIN stock_balances b ON s.id = b.itemId AND b.godownId IN (SELECT id FROM godowns WHERE companyId = s.companyId) WHERE 1=1';
-    const stockParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      stockQuery += ' AND s.companyId = ? GROUP BY s.id';
-      stockParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      stockQuery += ' AND s.companyId IN (SELECT id FROM companies WHERE tenantId = ?) GROUP BY s.id';
-      stockParams.push(user.tenantId);
-    } else {
-      stockQuery += ' GROUP BY s.id';
-    }
-    const stockRows = db.prepare(stockQuery).all(...stockParams) as any[];
+    const stockScope = companyScope(user, 's.companyId', companyId);
+    const stockRows = stockScope.denied
+      ? []
+      : (db.prepare(
+          `SELECT s.*, SUM(b.qty) as totalQty
+           FROM stock_items s
+           LEFT JOIN stock_balances b ON s.id = b.itemId AND b.godownId IN (SELECT id FROM godowns WHERE companyId = s.companyId)
+           WHERE 1=1 ${stockScope.where}
+           GROUP BY s.id`
+        ).all(...stockScope.params) as any[]);
     const lowStockItems = stockRows.filter((s: any) => s.reorderLevel > 0 && (s.totalQty === null || s.totalQty <= s.reorderLevel));
     if (lowStockItems.length > 0) {
       needsAttention.push({
@@ -2481,7 +2801,7 @@ export function createApp(dbPath?: string): express.Express {
       });
     }
 
-    // Compute per-company breakdown when viewing 'all'
+    // Compute per-company breakdown when viewing 'all' using the exact reconciled debtor totals above
     let companyBreakdown: Array<{ company: any; totalAmount: number; overdueAmount: number }> | undefined = undefined;
     if (!companyId || companyId === 'all') {
       let comps = isTenantScoped(user)
@@ -2491,14 +2811,11 @@ export function createApp(dbPath?: string): express.Express {
         comps = comps.filter(c => user.companyIds.includes(c.id));
       }
       companyBreakdown = comps.map(comp => {
-        const cBills = bills.filter(b => b.companyId === comp.id && b.pending !== 0 && debtorPartyIds.has(b.partyId));
-        const cAging = calculateAgingSummary(cBills, today);
-        const cParties = debtorParties.filter(p => p.companyId === comp.id && !billsByParty.has(p.id));
-        const nonBillClosing = cParties.reduce((sum, p) => sum + (p.closingBalance || 0), 0);
+        const totals = companyTotalsMap.get(comp.id) || { totalAmount: 0, overdueAmount: 0 };
         return {
-          company: comp,
-          totalAmount: cAging.total + nonBillClosing,
-          overdueAmount: cAging.overdue,
+          company: normalizeCompanyAgentStatus(comp),
+          totalAmount: totals.totalAmount,
+          overdueAmount: totals.overdueAmount,
         };
       });
     }
@@ -2524,6 +2841,54 @@ export function createApp(dbPath?: string): express.Express {
     });
   });
 
+  // Helper: Signed Closing Stock valuation consistent across Balance Sheet & P&L
+  // Preserves negative closingValue for negative-qty stock items (never inflates via Math.abs)
+  function computeSignedClosingStock(user: any, companyId?: string): number {
+    const scope = companyScope(user, 's.companyId', companyId);
+    if (scope.denied) return 0;
+    const stockRows = db.prepare(`
+      SELECT s.rate, COALESCE(s.closingValue, 0) as closingValue, SUM(b.qty) as totalQty
+      FROM stock_items s
+      LEFT JOIN stock_balances b ON s.id = b.itemId AND b.godownId IN (SELECT id FROM godowns WHERE companyId = s.companyId)
+      WHERE 1=1 ${scope.where}
+      GROUP BY s.id
+    `).all(...scope.params) as Array<{ rate: number; closingValue: number; totalQty: number | null }>;
+
+    return stockRows.reduce((acc, row) => {
+      const qty = row.totalQty || 0;
+      const rawVal = row.closingValue || 0;
+      if (rawVal !== 0) {
+        const signedVal = qty < 0 && rawVal > 0 ? -Math.abs(rawVal) : rawVal;
+        return acc + signedVal;
+      }
+      return acc + Math.round(qty * (row.rate || 0));
+    }, 0);
+  }
+
+  function resolveScopedCompanyRecord(user: any, companyId?: string): any {
+    if (companyId && companyId !== 'all') {
+      return db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
+    }
+    if (isTenantScoped(user)) {
+      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
+        return db.prepare('SELECT * FROM companies WHERE tenantId = ? AND id = ? LIMIT 1').get(user.tenantId, user.companyIds[0]);
+      }
+      return db.prepare('SELECT * FROM companies WHERE tenantId = ? LIMIT 1').get(user.tenantId);
+    }
+    return db.prepare('SELECT * FROM companies LIMIT 1').get();
+  }
+
+  function parseFinancialYearStart(rawYear: unknown): number {
+    const parsed = parseInt(String(rawYear ?? '').trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 2000 && parsed <= 2100) {
+      return parsed;
+    }
+    const today = parseISODate(getTodayIST());
+    const y = today.getUTCFullYear();
+    const m = today.getUTCMonth() + 1;
+    return m >= 4 ? y : y - 1;
+  }
+
   // 4b. Tally Balance Sheet Report
   app.get('/api/reports/balance-sheet', (req, res) => {
     const user = getRequestUser(req);
@@ -2531,41 +2896,12 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const resolvedCompany = resolveScopedCompanyRecord(user, companyId);
 
-    let partiesQuery = 'SELECT * FROM parties WHERE 1=1';
-    const partiesParams: any[] = [];
-    let resolvedCompany: any = null;
-
-    if (companyId && companyId !== 'all') {
-      partiesQuery += ' AND companyId = ?';
-      partiesParams.push(companyId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
-    } else if (isTenantScoped(user)) {
-      partiesQuery += ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
-      partiesParams.push(user.tenantId, user.tenantId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE tenantId = ? LIMIT 1').get(user.tenantId);
-    } else {
-      resolvedCompany = db.prepare('SELECT * FROM companies LIMIT 1').get();
-    }
-
-    const parties = db.prepare(partiesQuery).all(...partiesParams) as any[];
-
-    // Compute Closing Stock from stock_items (exact Tally closingValue or stock_balances fallback)
-    let stockQuery = 'SELECT s.rate, COALESCE(abs(s.closingValue), 0) as closingValue, SUM(b.qty) as totalQty FROM stock_items s LEFT JOIN stock_balances b ON s.id = b.itemId WHERE 1=1';
-    const stockParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      stockQuery += ' AND s.companyId = ? GROUP BY s.id';
-      stockParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      stockQuery += ' AND s.companyId IN (SELECT id FROM companies WHERE tenantId = ?) GROUP BY s.id';
-      stockParams.push(user.tenantId);
-    } else {
-      stockQuery += ' GROUP BY s.id';
-    }
-    const stockRows = db.prepare(stockQuery).all(...stockParams) as any[];
-    const closingStockFromValue = stockRows.reduce((acc, row) => acc + Math.abs(row.closingValue || 0), 0);
-    const closingStockFromQtyRate = stockRows.reduce((acc, row) => acc + Math.round((row.totalQty || 0) * (row.rate || 0)), 0);
-    const closingStock = closingStockFromValue > 0 ? closingStockFromValue : closingStockFromQtyRate;
+    const parties = db.prepare(`SELECT * FROM parties WHERE 1=1 ${scope.where}`).all(...scope.params) as any[];
+    const closingStock = computeSignedClosingStock(user, companyId);
 
     let sundryDebtors = 0;
     let sundryCreditors = 0;
@@ -2642,22 +2978,23 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
-    const fromDate = (req.query.fromDate as string) || '';
-    const toDate = (req.query.toDate as string) || getTodayIST();
+    const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate.trim() : '';
+    const explicitToDate = typeof req.query.toDate === 'string' ? req.query.toDate.trim() : '';
+    const toDate = explicitToDate || getTodayIST();
 
-    let resolvedCompany: any = null;
-    let compFilter = '';
-    const compParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      compFilter = ' AND companyId = ?';
-      compParams.push(companyId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
-    } else if (isTenantScoped(user)) {
-      compFilter = ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      compParams.push(user.tenantId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE tenantId = ? LIMIT 1').get(user.tenantId);
-    } else {
-      resolvedCompany = db.prepare('SELECT * FROM companies LIMIT 1').get();
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const resolvedCompany = resolveScopedCompanyRecord(user, companyId);
+
+    let dateFilter = '';
+    const dateParams: string[] = [];
+    if (fromDate) {
+      dateFilter += ' AND date >= ?';
+      dateParams.push(fromDate);
+    }
+    if (explicitToDate) {
+      dateFilter += ' AND date <= ?';
+      dateParams.push(explicitToDate);
     }
 
     let salesTotal = 0;
@@ -2667,56 +3004,47 @@ export function createApp(dbPath?: string): express.Express {
     let directIncomes = 0;
     let indirectIncomes = 0;
 
-    const vouchers = db.prepare(`SELECT voucherType, amount, isCancelled FROM tally_vouchers WHERE 1=1 ${compFilter} AND isCancelled = 0`).all(...compParams) as any[];
+    const vouchers = db.prepare(
+      `SELECT voucherType, amount FROM tally_vouchers WHERE 1=1 ${scope.where} ${dateFilter} AND isCancelled = 0 AND isOptional = 0`
+    ).all(...scope.params, ...dateParams) as any[];
     for (const v of vouchers) {
-      const type = (v.voucherType || '').toLowerCase();
-      if (type.includes('sale')) {
-        salesTotal += v.amount;
-      } else if (type.includes('purchase')) {
-        purchaseTotal += v.amount;
-      } else if (type.includes('credit note')) {
-        salesTotal -= v.amount;
-      } else if (type.includes('debit note')) {
-        purchaseTotal -= v.amount;
+      const type = String(v.voucherType || '').trim().toLowerCase();
+      const absAmt = Math.abs(Number(v.amount || 0));
+      if (type === 'sales' || (type.includes('sale') && !type.includes('order') && !type.includes('return'))) {
+        salesTotal += absAmt;
+      } else if (type === 'purchase' || (type.includes('purchase') && !type.includes('order') && !type.includes('return'))) {
+        purchaseTotal += absAmt;
+      } else if (type === 'credit note' || type.includes('sales return')) {
+        salesTotal -= absAmt;
+      } else if (type === 'debit note' || type.includes('purchase return')) {
+        purchaseTotal -= absAmt;
       }
     }
 
     if (salesTotal === 0) {
-      const salesChallans = db.prepare(`SELECT lines, roundOff FROM challans WHERE type = 'sales' ${compFilter}`).all(...compParams) as any[];
+      const salesChallans = db.prepare(
+        `SELECT lines, gstAmount, roundOff FROM challans WHERE type = 'sales' AND status != 'cancelled' ${scope.where} ${dateFilter}`
+      ).all(...scope.params, ...dateParams) as any[];
       for (const ch of salesChallans) {
-        try {
-          const lines = JSON.parse(ch.lines || '[]');
-          const sumLines = lines.reduce((acc: number, l: any) => acc + (l.amount || 0), 0);
-          salesTotal += sumLines + (ch.roundOff || 0) + (ch.gstAmount || 0);
-        } catch {}
+        const lines = safeJsonParse<any[]>(ch.lines, []);
+        const sumLines = lines.reduce((acc: number, l: any) => acc + (Number(l.amount) || 0), 0);
+        salesTotal += sumLines + (ch.roundOff || 0) + (ch.gstAmount || 0);
       }
     }
     if (purchaseTotal === 0) {
-      const purChallans = db.prepare(`SELECT lines FROM challans WHERE type = 'purchase' ${compFilter}`).all(...compParams) as any[];
+      const purChallans = db.prepare(
+        `SELECT lines, gstAmount, roundOff FROM challans WHERE type = 'purchase' AND status != 'cancelled' ${scope.where} ${dateFilter}`
+      ).all(...scope.params, ...dateParams) as any[];
       for (const ch of purChallans) {
-        try {
-          const lines = JSON.parse(ch.lines || '[]');
-          purchaseTotal += lines.reduce((acc: number, l: any) => acc + (l.amount || 0), 0);
-        } catch {}
+        const lines = safeJsonParse<any[]>(ch.lines, []);
+        purchaseTotal += lines.reduce((acc: number, l: any) => acc + (Number(l.amount) || 0), 0) + (ch.roundOff || 0) + (ch.gstAmount || 0);
       }
     }
 
-    let stockQuery = 'SELECT s.rate, SUM(b.qty) as totalQty FROM stock_items s LEFT JOIN stock_balances b ON s.id = b.itemId WHERE 1=1';
-    const stockParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      stockQuery += ' AND s.companyId = ? GROUP BY s.id';
-      stockParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      stockQuery += ' AND s.companyId IN (SELECT id FROM companies WHERE tenantId = ?) GROUP BY s.id';
-      stockParams.push(user.tenantId);
-    } else {
-      stockQuery += ' GROUP BY s.id';
-    }
-    const stockRows = db.prepare(stockQuery).all(...stockParams) as any[];
-    const closingStock = stockRows.reduce((acc, row) => acc + Math.round((row.totalQty || 0) * (row.rate || 0)), 0);
+    const closingStock = computeSignedClosingStock(user, companyId);
     const openingStock = Math.round(closingStock * 0.7);
 
-    const parties = db.prepare(`SELECT parentGroup, closingBalance FROM parties WHERE 1=1 ${compFilter}`).all(...compParams) as any[];
+    const parties = db.prepare(`SELECT parentGroup, closingBalance FROM parties WHERE 1=1 ${scope.where}`).all(...scope.params) as any[];
     for (const p of parties) {
       const group = (p.parentGroup || '').toLowerCase();
       const bal = Math.abs(p.closingBalance || 0);
@@ -2765,23 +3093,11 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const resolvedCompany = resolveScopedCompanyRecord(user, companyId);
 
-    let compFilter = '';
-    const compParams: any[] = [];
-    let resolvedCompany: any = null;
-    if (companyId && companyId !== 'all') {
-      compFilter = ' AND companyId = ?';
-      compParams.push(companyId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
-    } else if (isTenantScoped(user)) {
-      compFilter = ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
-      compParams.push(user.tenantId, user.tenantId);
-      resolvedCompany = db.prepare('SELECT * FROM companies WHERE tenantId = ? LIMIT 1').get(user.tenantId);
-    } else {
-      resolvedCompany = db.prepare('SELECT * FROM companies LIMIT 1').get();
-    }
-
-    const parties = db.prepare(`SELECT * FROM parties WHERE 1=1 ${compFilter}`).all(...compParams) as any[];
+    const parties = db.prepare(`SELECT * FROM parties WHERE 1=1 ${scope.where}`).all(...scope.params) as any[];
     const groupMap = new Map<string, { groupName: string; totalDebit: number; totalCredit: number; ledgers: any[] }>();
 
     let grandTotalDebit = 0;
@@ -2896,13 +3212,9 @@ export function createApp(dbPath?: string): express.Express {
       chQuery += ' ORDER BY c.date DESC, c.id DESC LIMIT 200';
       const challans = db.prepare(chQuery).all(...chParams) as any[];
       vouchers = challans.map((ch: any) => {
-        let amount = 0;
-        let linesCount = 0;
-        try {
-          const l = JSON.parse(ch.lines || '[]');
-          linesCount = l.length;
-          amount = l.reduce((a: number, line: any) => a + (line.amount || 0), 0) + (ch.roundOff || 0);
-        } catch {}
+        const l = safeJsonParse<any[]>(ch.lines, []);
+        const linesCount = l.length;
+        const amount = l.reduce((a: number, line: any) => a + (Number(line.amount) || 0), 0) + (ch.roundOff || 0) + (ch.gstAmount || 0);
         return {
           id: ch.id,
           companyId: ch.companyId,
@@ -2924,7 +3236,7 @@ export function createApp(dbPath?: string): express.Express {
       total: vouchers.length,
       vouchers: vouchers.map((v: any) => ({
         ...v,
-        itemCount: v.itemCount ?? (typeof v.inventoryEntries === 'string' ? JSON.parse(v.inventoryEntries || '[]').length : 0),
+        itemCount: v.itemCount ?? (typeof v.inventoryEntries === 'string' ? safeJsonParse<any[]>(v.inventoryEntries, []).length : 0),
       })),
     });
   });
@@ -2939,15 +3251,15 @@ export function createApp(dbPath?: string): express.Express {
       if (!canAccessCompany(user, voucher.companyId)) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
       return res.json({
         ...voucher,
-        ledgerEntries: JSON.parse(voucher.ledgerEntries || '[]'),
-        inventoryEntries: JSON.parse(voucher.inventoryEntries || '[]'),
+        ledgerEntries: safeJsonParse<any[]>(voucher.ledgerEntries, []),
+        inventoryEntries: safeJsonParse<any[]>(voucher.inventoryEntries, []),
       });
     }
     const challan = db.prepare('SELECT c.*, p.name as partyName FROM challans c LEFT JOIN parties p ON c.partyId = p.id WHERE c.id = ?').get(req.params.id) as any;
     if (challan) {
       if (!canAccessCompany(user, challan.companyId)) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
-      const lines = JSON.parse(challan.lines || '[]');
-      const amount = lines.reduce((a: number, line: any) => a + (line.amount || 0), 0) + (challan.roundOff || 0) + (challan.gstAmount || 0);
+      const lines = safeJsonParse<any[]>(challan.lines, []);
+      const amount = lines.reduce((a: number, line: any) => a + (Number(line.amount) || 0), 0) + (challan.roundOff || 0) + (challan.gstAmount || 0);
       return res.json({
         id: challan.id,
         companyId: challan.companyId,
@@ -2982,17 +3294,11 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
-    const year = (req.query.year as string) || '2026';
-
-    let compFilter = '';
-    const compParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      compFilter = ' AND companyId = ?';
-      compParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      compFilter = ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      compParams.push(user.tenantId);
-    }
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const yearNum = parseFinancialYearStart(req.query.year);
+    const year = String(yearNum);
+    const nextYear = String(yearNum + 1);
 
     const months = [
       { month: 'Apr', key: `${year}-04`, label: `April ${year}`, total: 0, count: 0 },
@@ -3004,25 +3310,23 @@ export function createApp(dbPath?: string): express.Express {
       { month: 'Oct', key: `${year}-10`, label: `October ${year}`, total: 0, count: 0 },
       { month: 'Nov', key: `${year}-11`, label: `November ${year}`, total: 0, count: 0 },
       { month: 'Dec', key: `${year}-12`, label: `December ${year}`, total: 0, count: 0 },
-      { month: 'Jan', key: `${Number(year) + 1}-01`, label: `January ${Number(year) + 1}`, total: 0, count: 0 },
-      { month: 'Feb', key: `${Number(year) + 1}-02`, label: `February ${Number(year) + 1}`, total: 0, count: 0 },
-      { month: 'Mar', key: `${Number(year) + 1}-03`, label: `March ${Number(year) + 1}`, total: 0, count: 0 },
+      { month: 'Jan', key: `${nextYear}-01`, label: `January ${nextYear}`, total: 0, count: 0 },
+      { month: 'Feb', key: `${nextYear}-02`, label: `February ${nextYear}`, total: 0, count: 0 },
+      { month: 'Mar', key: `${nextYear}-03`, label: `March ${nextYear}`, total: 0, count: 0 },
     ];
 
     const vouchers = db.prepare(`
       SELECT date, amount FROM tally_vouchers
-      WHERE (LOWER(voucherType) LIKE '%sale%' OR LOWER(voucherType) LIKE '%delivery%')
-        AND isCancelled = 0 ${compFilter}
-    `).all(...compParams) as any[];
+      WHERE (LOWER(TRIM(voucherType)) = 'sales' OR (LOWER(voucherType) LIKE '%sale%' AND LOWER(voucherType) NOT LIKE '%order%' AND LOWER(voucherType) NOT LIKE '%return%'))
+        AND isCancelled = 0 AND isOptional = 0 ${scope.where}
+    `).all(...scope.params) as any[];
 
     if (vouchers.length === 0) {
-      const challans = db.prepare(`SELECT date, lines, roundOff FROM challans WHERE type = 'sales' ${compFilter}`).all(...compParams) as any[];
+      const challans = db.prepare(`SELECT date, lines, gstAmount, roundOff FROM challans WHERE type = 'sales' AND status != 'cancelled' ${scope.where}`).all(...scope.params) as any[];
       for (const ch of challans) {
-        try {
-          const l = JSON.parse(ch.lines || '[]');
-          const amt = l.reduce((a: number, line: any) => a + (line.amount || 0), 0) + (ch.roundOff || 0);
-          vouchers.push({ date: ch.date, amount: amt });
-        } catch {}
+        const l = safeJsonParse<any[]>(ch.lines, []);
+        const amt = l.reduce((a: number, line: any) => a + (Number(line.amount) || 0), 0) + (ch.roundOff || 0) + (ch.gstAmount || 0);
+        vouchers.push({ date: ch.date, amount: amt });
       }
     }
 
@@ -3031,14 +3335,15 @@ export function createApp(dbPath?: string): express.Express {
       const monthPrefix = (v.date || '').slice(0, 7);
       const m = months.find(item => item.key === monthPrefix);
       if (m) {
-        m.total += v.amount;
+        const amt = Math.abs(Number(v.amount || 0));
+        m.total += amt;
         m.count += 1;
-        grandTotal += v.amount;
+        grandTotal += amt;
       }
     }
 
     res.json({
-      financialYear: `${year}-${Number(year) + 1}`,
+      financialYear: `${year}-${nextYear}`,
       grandTotal,
       months,
     });
@@ -3051,17 +3356,11 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
-    const year = (req.query.year as string) || '2026';
-
-    let compFilter = '';
-    const compParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      compFilter = ' AND companyId = ?';
-      compParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      compFilter = ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      compParams.push(user.tenantId);
-    }
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const yearNum = parseFinancialYearStart(req.query.year);
+    const year = String(yearNum);
+    const nextYear = String(yearNum + 1);
 
     const months = [
       { month: 'Apr', key: `${year}-04`, label: `April ${year}`, total: 0, count: 0 },
@@ -3073,25 +3372,24 @@ export function createApp(dbPath?: string): express.Express {
       { month: 'Oct', key: `${year}-10`, label: `October ${year}`, total: 0, count: 0 },
       { month: 'Nov', key: `${year}-11`, label: `November ${year}`, total: 0, count: 0 },
       { month: 'Dec', key: `${year}-12`, label: `December ${year}`, total: 0, count: 0 },
-      { month: 'Jan', key: `${Number(year) + 1}-01`, label: `January ${Number(year) + 1}`, total: 0, count: 0 },
-      { month: 'Feb', key: `${Number(year) + 1}-02`, label: `February ${Number(year) + 1}`, total: 0, count: 0 },
-      { month: 'Mar', key: `${Number(year) + 1}-03`, label: `March ${Number(year) + 1}`, total: 0, count: 0 },
+      { month: 'Jan', key: `${nextYear}-01`, label: `January ${nextYear}`, total: 0, count: 0 },
+      { month: 'Feb', key: `${nextYear}-02`, label: `February ${nextYear}`, total: 0, count: 0 },
+      { month: 'Mar', key: `${nextYear}-03`, label: `March ${nextYear}`, total: 0, count: 0 },
     ];
 
+    // Strictly match Purchase vouchers (NEVER customer Receipt vouchers or Purchase Orders)
     const vouchers = db.prepare(`
       SELECT date, amount FROM tally_vouchers
-      WHERE (LOWER(voucherType) LIKE '%purchase%' OR LOWER(voucherType) LIKE '%receipt%')
-        AND isCancelled = 0 ${compFilter}
-    `).all(...compParams) as any[];
+      WHERE (LOWER(TRIM(voucherType)) = 'purchase' OR (LOWER(voucherType) LIKE '%purchase%' AND LOWER(voucherType) NOT LIKE '%order%' AND LOWER(voucherType) NOT LIKE '%return%'))
+        AND isCancelled = 0 AND isOptional = 0 ${scope.where}
+    `).all(...scope.params) as any[];
 
     if (vouchers.length === 0) {
-      const challans = db.prepare(`SELECT date, lines FROM challans WHERE type = 'purchase' ${compFilter}`).all(...compParams) as any[];
+      const challans = db.prepare(`SELECT date, lines, gstAmount, roundOff FROM challans WHERE type = 'purchase' AND status != 'cancelled' ${scope.where}`).all(...scope.params) as any[];
       for (const ch of challans) {
-        try {
-          const l = JSON.parse(ch.lines || '[]');
-          const amt = l.reduce((a: number, line: any) => a + (line.amount || 0), 0);
-          vouchers.push({ date: ch.date, amount: amt });
-        } catch {}
+        const l = safeJsonParse<any[]>(ch.lines, []);
+        const amt = l.reduce((a: number, line: any) => a + (Number(line.amount) || 0), 0) + (ch.roundOff || 0) + (ch.gstAmount || 0);
+        vouchers.push({ date: ch.date, amount: amt });
       }
     }
 
@@ -3100,14 +3398,15 @@ export function createApp(dbPath?: string): express.Express {
       const monthPrefix = (v.date || '').slice(0, 7);
       const m = months.find(item => item.key === monthPrefix);
       if (m) {
-        m.total += v.amount;
+        const amt = Math.abs(Number(v.amount || 0));
+        m.total += amt;
         m.count += 1;
-        grandTotal += v.amount;
+        grandTotal += amt;
       }
     }
 
     res.json({
-      financialYear: `${year}-${Number(year) + 1}`,
+      financialYear: `${year}-${nextYear}`,
       grandTotal,
       months,
     });
@@ -3120,21 +3419,13 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
-
-    let compFilter = '';
-    const compParams: any[] = [];
-    if (companyId && companyId !== 'all') {
-      compFilter = ' AND companyId = ?';
-      compParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      compFilter = ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
-      compParams.push(user.tenantId, user.tenantId);
-    }
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
 
     const parties = db.prepare(`
-      SELECT * FROM parties WHERE 1=1 ${compFilter}
+      SELECT * FROM parties WHERE 1=1 ${scope.where}
         AND (LOWER(parentGroup) LIKE '%cash%' OR LOWER(parentGroup) LIKE '%bank%' OR LOWER(name) LIKE '%cash%' OR LOWER(name) LIKE '%bank%')
-    `).all(...compParams) as any[];
+    `).all(...scope.params) as any[];
 
     let totalCash = 0;
     let totalBank = 0;
@@ -3163,40 +3454,21 @@ export function createApp(dbPath?: string): express.Express {
   });
 
 
-  // 5. Collections
+  // 5. Collections (Trade Debtors & Creditors only — excludes Cash/Bank/Tax/Expense/Income ledgers)
   app.get('/api/collections', (req, res) => {
     const user = getRequestUser(req);
     if (!hasPermission(user, 'ledgers.view')) {
       return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
     }
     const companyId = req.query.companyId as string | undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
 
-    let partiesQuery = 'SELECT * FROM parties WHERE 1=1';
-    let billsQuery = 'SELECT * FROM bills WHERE 1=1';
-    const partiesParams: any[] = [];
-    const billsParams: any[] = [];
-
-    if (companyId && companyId !== 'all') {
-      partiesQuery += ' AND companyId = ?';
-      billsQuery += ' AND companyId = ?';
-      partiesParams.push(companyId);
-      billsParams.push(companyId);
-    } else if (isTenantScoped(user)) {
-      partiesQuery += ' AND (tenantId = ? OR companyId IN (SELECT id FROM companies WHERE tenantId = ?))';
-      billsQuery += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      partiesParams.push(user.tenantId, user.tenantId);
-      billsParams.push(user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
-        const placeholders = user.companyIds.map(() => '?').join(',');
-        partiesQuery += ` AND companyId IN (${placeholders})`;
-        billsQuery += ` AND companyId IN (${placeholders})`;
-        partiesParams.push(...user.companyIds);
-        billsParams.push(...user.companyIds);
-      }
-    }
-
-    const rawParties = db.prepare(partiesQuery).all(...partiesParams) as any[];
-    const rawBills = db.prepare(billsQuery).all(...billsParams) as any[];
+    const rawParties = db.prepare(`
+      SELECT * FROM parties WHERE 1=1 ${scope.where}
+        AND (partyType IN ('debtor', 'creditor') OR parentGroup LIKE '%Debtor%' OR parentGroup LIKE '%Creditor%' OR notes LIKE '%debtor%' OR notes LIKE '%creditor%')
+    `).all(...scope.params) as any[];
+    const rawBills = db.prepare(`SELECT * FROM bills WHERE 1=1 ${scope.where}`).all(...scope.params) as any[];
     const hasDemoSeedBills = rawBills.some((b: any) => b.id === 'b-1' || b.id === 'b-2' || b.id === 'b-6');
     const today = hasDemoSeedBills ? '2026-10-17' : getTodayIST();
 
@@ -3207,7 +3479,10 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     const result = rawParties.map(p => {
-      const phones = JSON.parse(p.phones || '[]');
+      const phones = safeJsonParse<string[]>(p.phones, []);
+      const customPhones = safeJsonParse<string[]>(p.customPhones, []);
+      const partyType: 'debtor' | 'creditor' = (p.partyType || '').toLowerCase() === 'creditor' || String(p.parentGroup || '').toLowerCase().includes('creditor') ? 'creditor' : 'debtor';
+      const parentGroup = p.parentGroup || (partyType === 'creditor' ? 'Sundry Creditors' : 'Sundry Debtors');
       const party: Party = {
         id: p.id,
         tenantId: p.tenantId,
@@ -3215,6 +3490,9 @@ export function createApp(dbPath?: string): express.Express {
         name: p.name,
         city: p.city,
         phones,
+        customPhones,
+        parentGroup,
+        partyType,
         gstin: p.gstin || undefined,
         creditDays: p.creditDays,
         collectorId: p.collectorId || undefined,
@@ -3225,7 +3503,7 @@ export function createApp(dbPath?: string): express.Express {
       };
 
       const pBills = billsByParty.get(p.id) || [];
-      const isDebtor = (p.partyType || 'debtor') === 'debtor';
+      const isDebtor = partyType === 'debtor';
       const isCreditor = !isDebtor;
       const isImportedFromTally = Boolean(p.notes && p.notes.includes('Imported from Tally'));
 
@@ -3561,6 +3839,9 @@ export function createApp(dbPath?: string): express.Express {
     const item = db.prepare('SELECT * FROM stock_items WHERE id = ?').get(req.params.id) as any;
     if (!item) {
       return res.status(404).json({ error: 'Stock item not found' });
+    }
+    if (item.companyId && !canAccessCompany(user, item.companyId)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-tenant access denied' });
     }
 
     const history: any[] = [];
@@ -4202,7 +4483,10 @@ export function createApp(dbPath?: string): express.Express {
     } else if (isTenantScoped(user)) {
       query += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
       params.push(user.tenantId);
-      if (user.role !== 'dev' && Array.isArray(user.companyIds) && user.companyIds.length > 0) {
+      if (user.role !== 'dev' && Array.isArray(user.companyIds)) {
+        if (user.companyIds.length === 0) {
+          return res.json(req.query.format === 'paginated' ? { items: [], total: 0, limit: 0, offset: 0, hasMore: false } : []);
+        }
         const placeholders = user.companyIds.map(() => '?').join(',');
         query += ` AND companyId IN (${placeholders})`;
         params.push(...user.companyIds);
@@ -4271,7 +4555,7 @@ export function createApp(dbPath?: string): express.Express {
     const rows = db.prepare(query).all(...params) as any[];
     let challans: Challan[] = rows.map(r => ({
       ...r,
-      lines: JSON.parse(r.lines || '[]'),
+      lines: safeJsonParse<any[]>(r.lines, []),
       gstAmount: r.gstAmount ?? 0,
       roundOff: r.roundOff ?? 0,
     }));
@@ -4325,20 +4609,31 @@ export function createApp(dbPath?: string): express.Express {
     }
     const challan: Challan = {
       ...r,
-      lines: JSON.parse(r.lines || '[]'),
+      lines: safeJsonParse<any[]>(r.lines, []),
       gstAmount: r.gstAmount ?? 0,
       roundOff: r.roundOff ?? 0,
     };
     res.json(challan);
   });
 
+  const VALID_CHALLAN_TYPES = new Set(['sales', 'purchase', 'delivery']);
+  const VALID_CHALLAN_STATUSES = new Set(['draft', 'queued', 'synced', 'failed', 'cancelled']);
+
   app.post('/api/challans', (req, res) => {
     const user = getRequestUser(req);
     if (!hasPermission(user, 'challan.create')) {
       return res.status(403).json({ error: 'Forbidden: Missing challan.create permission' });
     }
-    const body = req.body;
-    const id = body.id || `ch-${Date.now()}`;
+    const body = req.body || {};
+    const status = body.status || 'queued';
+    if (!VALID_CHALLAN_STATUSES.has(status)) {
+      return res.status(400).json({ error: `Invalid challan status: ${status}` });
+    }
+    const challanType = body.type || 'delivery';
+    if (!VALID_CHALLAN_TYPES.has(challanType)) {
+      return res.status(400).json({ error: `Invalid challan type: ${challanType}` });
+    }
+    const id = body.id || `ch-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const tenantId = user?.tenantId || 'platform';
     const partyRow = body.partyId ? (db.prepare('SELECT id, tenantId, companyId FROM parties WHERE id = ?').get(body.partyId) as any) : null;
     if (partyRow && user && user.role !== 'dev') {
@@ -4376,6 +4671,9 @@ export function createApp(dbPath?: string): express.Express {
       gstRate: typeof l.gstRate === 'number' ? l.gstRate : undefined,
     })) : [];
     for (const line of parsedLines) {
+      if (!Number.isFinite(line.qty) || line.qty < 0 || !Number.isFinite(line.rate) || !Number.isFinite(line.amount)) {
+        return res.status(400).json({ error: 'Invalid line item quantity or amount' });
+      }
       if (line.itemId) {
         const itemRow = db.prepare('SELECT id, companyId FROM stock_items WHERE id = ?').get(line.itemId) as any;
         if (itemRow?.companyId && itemRow.companyId !== companyId) {
@@ -4386,8 +4684,6 @@ export function createApp(dbPath?: string): express.Express {
 
     const compRow = db.prepare('SELECT financialYear FROM companies WHERE id = ?').get(companyId) as any;
     const actorId = user?.id || body.createdBy || 'staff';
-    const status = body.status || 'queued';
-    const challanType = body.type || 'delivery';
     const prefix = challanType === 'sales' ? 'SC' : challanType === 'purchase' ? 'PC' : 'DC';
     const challanDate = body.date || getTodayIST();
     const fySuffix = getFinancialYearShort(compRow?.financialYear || defaultComp?.financialYear, challanDate);
@@ -4409,67 +4705,76 @@ export function createApp(dbPath?: string): express.Express {
       (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(companyId) as any)?.id ||
       `g-${companyId}-main`;
 
-    const gstAmount = typeof body.gstAmount === 'number' ? Math.round(body.gstAmount) : 0;
-    const roundOff = typeof body.roundOff === 'number' ? Math.round(body.roundOff) : 0;
+    const gstAmount = typeof body.gstAmount === 'number' && Number.isFinite(body.gstAmount) ? Math.round(body.gstAmount) : 0;
+    const roundOff = typeof body.roundOff === 'number' && Number.isFinite(body.roundOff) ? Math.round(body.roundOff) : 0;
 
-    const insert = db.prepare(`
-      INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, gstAmount, roundOff, vehicleNo, lrNo, transporter, narration, status, failureReason, createdBy)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    db.exec('BEGIN');
+    try {
+      const insert = db.prepare(`
+        INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, gstAmount, roundOff, vehicleNo, lrNo, transporter, narration, status, failureReason, createdBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
 
-    insert.run(
-      id,
-      companyId,
-      challanType,
-      body.number || autoNumber,
-      challanDate,
-      body.partyId,
-      resolvedGodownId,
-      JSON.stringify(parsedLines),
-      gstAmount,
-      roundOff,
-      body.vehicleNo || null,
-      body.lrNo || null,
-      body.transporter || null,
-      body.narration || null,
-      status,
-      null,
-      actorId
-    );
+      insert.run(
+        id,
+        companyId,
+        challanType,
+        body.number || autoNumber,
+        challanDate,
+        body.partyId,
+        resolvedGodownId,
+        JSON.stringify(parsedLines),
+        gstAmount,
+        roundOff,
+        body.vehicleNo || null,
+        body.lrNo || null,
+        body.transporter || null,
+        body.narration || null,
+        status,
+        null,
+        actorId
+      );
 
-    // Automatically deduct stock balances ONLY when a sales challan is queued/synced (not delivery, purchase, draft, or cancelled)
-    if (status !== 'draft' && status !== 'cancelled' && resolvedGodownId && challanType === 'sales') {
-      const direction = -1;
-      for (const line of parsedLines) {
-        if (line.itemId && typeof line.qty === 'number') {
-          const delta = direction * line.qty;
-          db.prepare(`
-            INSERT INTO stock_balances (itemId, godownId, qty)
-            VALUES (?, ?, ?)
-            ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
-          `).run(line.itemId, resolvedGodownId, delta, delta);
+      // Automatically deduct stock balances ONLY when a sales challan is queued/synced (not delivery, purchase, draft, or cancelled)
+      if (status !== 'draft' && status !== 'cancelled' && resolvedGodownId && challanType === 'sales') {
+        const direction = -1;
+        for (const line of parsedLines) {
+          if (line.itemId && typeof line.qty === 'number') {
+            const delta = direction * line.qty;
+            db.prepare(`
+              INSERT INTO stock_balances (itemId, godownId, qty)
+              VALUES (?, ?, ?)
+              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
+            `).run(line.itemId, resolvedGodownId, delta, delta);
+          }
         }
       }
+
+      if (status === 'queued') {
+        db.prepare(`
+          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
+          VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
+        `).run(`out-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, companyId, id);
+      }
+
+      // Audit log
+      db.prepare(`
+        INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(`act-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, tenantId, companyId, actorId, 'challan_created', `${body.number || autoNumber}`, new Date().toISOString(), 'Desktop');
+
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
     }
 
     if (status === 'queued') {
-      db.prepare(`
-        INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
-        VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-      `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, companyId, id);
-
-      // Queue immediate sync command for desktop agent (preserving any pending commands)
       queueAgentCommand(tenantId, { type: 'SYNC_NOW', companyId });
     }
 
-    // Audit log
-    db.prepare(`
-      INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(`act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, tenantId, companyId, actorId, 'challan_created', `${body.number || autoNumber}`, new Date().toISOString(), 'Desktop');
-
     const created = db.prepare('SELECT * FROM challans WHERE id = ?').get(id) as any;
-    res.status(201).json({ ...created, lines: JSON.parse(created.lines || '[]'), roundOff: created.roundOff ?? 0 });
+    res.status(201).json({ ...created, lines: safeJsonParse<any[]>(created.lines, []), roundOff: created.roundOff ?? 0 });
   });
 
   app.patch('/api/challans/:id/status', (req, res) => {
@@ -4482,67 +4787,83 @@ export function createApp(dbPath?: string): express.Express {
     if (existing.companyId && !canAccessCompany(user, existing.companyId)) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
     }
-    const { status, failureReason } = req.body;
+    const { status, failureReason } = req.body || {};
+    if (!status || typeof status !== 'string' || !VALID_CHALLAN_STATUSES.has(status)) {
+      return res.status(400).json({ error: `Invalid challan status: ${String(status ?? '')}` });
+    }
     const prevWasDeducted = existing.status !== 'draft' && existing.status !== 'cancelled';
     const nextIsDeducted = status !== 'draft' && status !== 'cancelled';
+    const effectiveFailure = status === 'failed' ? (failureReason || null) : null;
 
-    db.prepare('UPDATE challans SET status = ?, failureReason = ? WHERE id = ?').run(
-      status,
-      failureReason || null,
-      req.params.id
-    );
-
-    const parsedLines = JSON.parse(existing.lines || '[]');
+    const parsedLines = safeJsonParse<any[]>(existing.lines, []);
     const resolvedGodownId =
       existing.godownId ||
       (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(existing.companyId) as any)?.id ||
       `g-${existing.companyId}-main`;
     const direction = -1;
+    let shouldQueueSync = false;
 
-    // If transitioning from draft/cancelled to active (queued/synced), apply stock deduction ONLY for sales challans
-    if (!prevWasDeducted && nextIsDeducted) {
-      if (existing.type === 'sales') {
-        for (const line of parsedLines) {
-          if (line.itemId && typeof line.qty === 'number') {
-            const delta = direction * line.qty;
-            db.prepare(`
-              INSERT INTO stock_balances (itemId, godownId, qty)
-              VALUES (?, ?, ?)
-              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
-            `).run(line.itemId, resolvedGodownId, delta, delta);
+    db.exec('BEGIN');
+    try {
+      db.prepare('UPDATE challans SET status = ?, failureReason = ? WHERE id = ?').run(
+        status,
+        effectiveFailure,
+        req.params.id
+      );
+
+      // If transitioning from draft/cancelled to active (queued/synced), apply stock deduction ONLY for sales challans
+      if (!prevWasDeducted && nextIsDeducted) {
+        if (existing.type === 'sales') {
+          for (const line of parsedLines) {
+            if (line.itemId && typeof line.qty === 'number') {
+              const delta = direction * line.qty;
+              db.prepare(`
+                INSERT INTO stock_balances (itemId, godownId, qty)
+                VALUES (?, ?, ?)
+                ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
+              `).run(line.itemId, resolvedGodownId, delta, delta);
+            }
           }
         }
-      }
-      if (status === 'queued') {
-        db.prepare(`
-          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
-          VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-        `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id);
-        const compTenantRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existing.companyId) as any;
-        const targetTenant = compTenantRow?.tenantId || user?.tenantId;
-        if (targetTenant) {
-          queueAgentCommand(targetTenant, { type: 'SYNC_NOW', companyId: existing.companyId });
+        if (status === 'queued') {
+          db.prepare(`
+            INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
+            VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
+          `).run(`out-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, existing.companyId, req.params.id);
+          shouldQueueSync = true;
         }
-      }
-    } else if (prevWasDeducted && !nextIsDeducted) {
-      // Reversing an active sales challan to cancelled or draft: restore stock balances and cancel outbox item
-      if (existing.type === 'sales') {
-        for (const line of parsedLines) {
-          if (line.itemId && typeof line.qty === 'number') {
-            const reverseDelta = -direction * line.qty;
-            db.prepare(`
-              INSERT INTO stock_balances (itemId, godownId, qty)
-              VALUES (?, ?, ?)
-              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
-            `).run(line.itemId, resolvedGodownId, reverseDelta, reverseDelta);
+      } else if (prevWasDeducted && !nextIsDeducted) {
+        // Reversing an active sales challan to cancelled or draft: restore stock balances and cancel outbox item
+        if (existing.type === 'sales') {
+          for (const line of parsedLines) {
+            if (line.itemId && typeof line.qty === 'number') {
+              const reverseDelta = -direction * line.qty;
+              db.prepare(`
+                INSERT INTO stock_balances (itemId, godownId, qty)
+                VALUES (?, ?, ?)
+                ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
+              `).run(line.itemId, resolvedGodownId, reverseDelta, reverseDelta);
+            }
           }
         }
+        db.prepare("UPDATE outbox_items SET status = 'cancelled', lastError = 'Challan cancelled' WHERE refId = ? AND status = 'queued'").run(req.params.id);
       }
-      db.prepare("UPDATE outbox_items SET status = 'cancelled', lastError = 'Challan cancelled' WHERE refId = ? AND status = 'queued'").run(req.params.id);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+
+    if (shouldQueueSync) {
+      const compTenantRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existing.companyId) as any;
+      const targetTenant = compTenantRow?.tenantId || user?.tenantId;
+      if (targetTenant) {
+        queueAgentCommand(targetTenant, { type: 'SYNC_NOW', companyId: existing.companyId });
+      }
     }
 
     const updated = db.prepare('SELECT * FROM challans WHERE id = ?').get(req.params.id) as any;
-    res.json({ ...updated, lines: JSON.parse(updated.lines || '[]'), roundOff: updated.roundOff ?? 0 });
+    res.json({ ...updated, lines: safeJsonParse<any[]>(updated.lines, []), roundOff: updated.roundOff ?? 0 });
   });
 
   const handleUpdateChallan = (req: express.Request, res: express.Response) => {
@@ -4555,7 +4876,13 @@ export function createApp(dbPath?: string): express.Express {
     if (existing.companyId && !canAccessCompany(user, existing.companyId)) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
     }
-    const body = req.body;
+    const body = req.body || {};
+    if (body.status !== undefined && !VALID_CHALLAN_STATUSES.has(body.status)) {
+      return res.status(400).json({ error: `Invalid challan status: ${String(body.status)}` });
+    }
+    if (body.type !== undefined && !VALID_CHALLAN_TYPES.has(body.type)) {
+      return res.status(400).json({ error: `Invalid challan type: ${String(body.type)}` });
+    }
     const tenantId = user?.tenantId || 'platform';
     if (body.companyId && body.companyId !== existing.companyId) {
       return res.status(400).json({ error: 'An existing challan stays in its original company' });
@@ -4583,7 +4910,7 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
-    const prevLines = JSON.parse(existing.lines || '[]');
+    const prevLines = safeJsonParse<any[]>(existing.lines, []);
     let newLines = prevLines;
     if (body.lines !== undefined) {
       newLines = Array.isArray(body.lines) ? body.lines.map((l: any) => ({
@@ -4598,6 +4925,9 @@ export function createApp(dbPath?: string): express.Express {
         gstRate: typeof l.gstRate === 'number' ? l.gstRate : undefined,
       })) : [];
       for (const line of newLines) {
+        if (!Number.isFinite(line.qty) || line.qty < 0 || !Number.isFinite(line.rate) || !Number.isFinite(line.amount)) {
+          return res.status(400).json({ error: 'Invalid line item quantity or amount' });
+        }
         if (line.itemId) {
           const itemRow = db.prepare('SELECT id, companyId FROM stock_items WHERE id = ?').get(line.itemId) as any;
           if (itemRow?.companyId && itemRow.companyId !== existing.companyId && !prevLines.some((previous: any) => previous.itemId === line.itemId)) {
@@ -4609,30 +4939,14 @@ export function createApp(dbPath?: string): express.Express {
 
     const newStatus = body.status !== undefined ? body.status : existing.status;
     const newType = body.type !== undefined ? body.type : existing.type;
-    const newGodownId = body.godownId !== undefined ? body.godownId : existing.godownId;
+    const fallbackGodownId =
+      (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(existing.companyId) as any)?.id ||
+      `g-${existing.companyId}-main`;
+    const prevGodownId = existing.godownId || fallbackGodownId;
+    const newGodownId = (body.godownId !== undefined ? body.godownId : existing.godownId) || fallbackGodownId;
 
-    // Reconcile stock balances if sales challan lines/godown/status changed
-    if (existing.type === 'sales' && existing.status !== 'draft' && existing.status !== 'cancelled' && existing.godownId) {
-      for (const line of prevLines) {
-        if (line.itemId && typeof line.qty === 'number') {
-          db.prepare('UPDATE stock_balances SET qty = qty + ? WHERE itemId = ? AND godownId = ?').run(line.qty, line.itemId, existing.godownId);
-        }
-      }
-    }
-    if (newType === 'sales' && newStatus !== 'draft' && newStatus !== 'cancelled' && newGodownId) {
-      for (const line of newLines) {
-        if (line.itemId && typeof line.qty === 'number') {
-          db.prepare(`
-            INSERT INTO stock_balances (itemId, godownId, qty)
-            VALUES (?, ?, ?)
-            ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty - ?
-          `).run(line.itemId, newGodownId, -line.qty, line.qty);
-        }
-      }
-    }
-
-    const gstAmount = typeof body.gstAmount === 'number' ? Math.round(body.gstAmount) : (body.gstAmount === null ? 0 : null);
-    const roundOff = typeof body.roundOff === 'number' ? Math.round(body.roundOff) : (body.roundOff === null ? 0 : null);
+    const gstAmount = typeof body.gstAmount === 'number' && Number.isFinite(body.gstAmount) ? Math.round(body.gstAmount) : (body.gstAmount === null ? 0 : null);
+    const roundOff = typeof body.roundOff === 'number' && Number.isFinite(body.roundOff) ? Math.round(body.roundOff) : (body.roundOff === null ? 0 : null);
 
     const isEditableNonTally = existing.createdBy !== 'tally_sync' && !String(existing.id).startsWith('ch-tally-');
     const contentEdited =
@@ -4648,56 +4962,100 @@ export function createApp(dbPath?: string): express.Express {
       body.vehicleNo !== undefined;
     const requeueForSync = isEditableNonTally && contentEdited && (newStatus === 'queued' || newStatus === 'synced' || newStatus === 'failed');
     const effectiveStatus = requeueForSync ? 'queued' : newStatus;
-    const effectiveFailureReason = requeueForSync
-      ? null
-      : (body.failureReason !== undefined ? (body.failureReason || null) : existing.failureReason);
+    const effectiveFailureReason =
+      requeueForSync || effectiveStatus === 'draft' || effectiveStatus === 'synced' || effectiveStatus === 'queued'
+        ? null
+        : (body.failureReason !== undefined ? (body.failureReason || null) : existing.failureReason);
 
-    db.prepare(`
-      UPDATE challans
-      SET type = COALESCE(?, type),
-          number = COALESCE(?, number),
-          date = COALESCE(?, date),
-          partyId = COALESCE(?, partyId),
-          godownId = COALESCE(?, godownId),
-          lines = ?,
-          gstAmount = COALESCE(?, gstAmount),
-          roundOff = COALESCE(?, roundOff),
-          vehicleNo = COALESCE(?, vehicleNo),
-          lrNo = COALESCE(?, lrNo),
-          transporter = COALESCE(?, transporter),
-          narration = COALESCE(?, narration),
-          status = ?,
-          failureReason = ?
-      WHERE id = ?
-    `).run(
-      body.type ?? null,
-      body.number !== undefined ? String(body.number).trim() : null,
-      body.date ?? null,
-      body.partyId ?? null,
-      body.godownId ?? null,
-      JSON.stringify(newLines),
-      gstAmount,
-      roundOff,
-      body.vehicleNo !== undefined ? (body.vehicleNo || null) : null,
-      body.lrNo !== undefined ? (body.lrNo || null) : null,
-      body.transporter !== undefined ? (body.transporter || null) : null,
-      body.narration !== undefined ? (body.narration || null) : null,
-      effectiveStatus,
-      effectiveFailureReason,
-      req.params.id
-    );
+    db.exec('BEGIN');
+    try {
+      // Reconcile stock balances if sales challan lines/godown/status changed
+      if (existing.type === 'sales' && existing.status !== 'draft' && existing.status !== 'cancelled' && prevGodownId) {
+        for (const line of prevLines) {
+          if (line.itemId && typeof line.qty === 'number') {
+            db.prepare(`
+              INSERT INTO stock_balances (itemId, godownId, qty)
+              VALUES (?, ?, ?)
+              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
+            `).run(line.itemId, prevGodownId, line.qty, line.qty);
+          }
+        }
+      }
+      if (newType === 'sales' && effectiveStatus !== 'draft' && effectiveStatus !== 'cancelled' && newGodownId) {
+        for (const line of newLines) {
+          if (line.itemId && typeof line.qty === 'number') {
+            db.prepare(`
+              INSERT INTO stock_balances (itemId, godownId, qty)
+              VALUES (?, ?, ?)
+              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty - ?
+            `).run(line.itemId, newGodownId, -line.qty, line.qty);
+          }
+        }
+      }
+
+      db.prepare(`
+        UPDATE challans
+        SET type = COALESCE(?, type),
+            number = COALESCE(?, number),
+            date = COALESCE(?, date),
+            partyId = COALESCE(?, partyId),
+            godownId = COALESCE(?, godownId),
+            lines = ?,
+            gstAmount = COALESCE(?, gstAmount),
+            roundOff = COALESCE(?, roundOff),
+            vehicleNo = COALESCE(?, vehicleNo),
+            lrNo = COALESCE(?, lrNo),
+            transporter = COALESCE(?, transporter),
+            narration = COALESCE(?, narration),
+            status = ?,
+            failureReason = ?
+        WHERE id = ?
+      `).run(
+        body.type ?? null,
+        body.number !== undefined ? String(body.number).trim() : null,
+        body.date ?? null,
+        body.partyId ?? null,
+        body.godownId ?? null,
+        JSON.stringify(newLines),
+        gstAmount,
+        roundOff,
+        body.vehicleNo !== undefined ? (body.vehicleNo || null) : null,
+        body.lrNo !== undefined ? (body.lrNo || null) : null,
+        body.transporter !== undefined ? (body.transporter || null) : null,
+        body.narration !== undefined ? (body.narration || null) : null,
+        effectiveStatus,
+        effectiveFailureReason,
+        req.params.id
+      );
+
+      if (requeueForSync) {
+        const actionPayload = JSON.stringify({ action: existing.status === 'synced' ? 'Alter' : 'Create' });
+        const existingOutboxRow = db.prepare("SELECT id FROM outbox_items WHERE refId = ? AND kind = 'challan' ORDER BY rowid DESC LIMIT 1").get(req.params.id) as any;
+        if (existingOutboxRow?.id) {
+          db.prepare("UPDATE outbox_items SET status = 'queued', lastError = NULL, payload = ? WHERE id = ?").run(actionPayload, existingOutboxRow.id);
+        } else {
+          db.prepare(`
+            INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
+            VALUES (?, ?, 'challan', ?, 'queued', 1, NULL, ?)
+          `).run(`out-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, existing.companyId, req.params.id, actionPayload);
+        }
+      } else if (effectiveStatus === 'cancelled' || effectiveStatus === 'draft') {
+        db.prepare("UPDATE outbox_items SET status = 'cancelled', lastError = 'Challan moved to draft/cancelled' WHERE refId = ? AND status = 'queued'").run(req.params.id);
+      }
+
+      const actorId = user?.id || 'staff';
+      db.prepare(`
+        INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(`act-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, tenantId, existing.companyId, actorId, 'challan_updated', existing.number, new Date().toISOString(), 'Desktop');
+
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
 
     if (requeueForSync) {
-      const actionPayload = JSON.stringify({ action: existing.status === 'synced' ? 'Alter' : 'Create' });
-      const existingOutboxRow = db.prepare("SELECT id FROM outbox_items WHERE refId = ? AND kind = 'challan' ORDER BY rowid DESC LIMIT 1").get(req.params.id) as any;
-      if (existingOutboxRow?.id) {
-        db.prepare("UPDATE outbox_items SET status = 'queued', lastError = NULL, payload = ? WHERE id = ?").run(actionPayload, existingOutboxRow.id);
-      } else {
-        db.prepare(`
-          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
-          VALUES (?, ?, 'challan', ?, 'queued', 1, NULL, ?)
-        `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id, actionPayload);
-      }
       const compTenantRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existing.companyId) as any;
       const targetTenant = compTenantRow?.tenantId || user?.tenantId;
       if (targetTenant) {
@@ -4705,16 +5063,10 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
-    const actorId = user?.id || 'staff';
-    db.prepare(`
-      INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(`act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, tenantId, existing.companyId, actorId, 'challan_updated', existing.number, new Date().toISOString(), 'Desktop');
-
     const updatedChallan = db.prepare('SELECT * FROM challans WHERE id = ?').get(req.params.id) as any;
     res.json({
       ...updatedChallan,
-      lines: JSON.parse(updatedChallan.lines || '[]'),
+      lines: safeJsonParse<any[]>(updatedChallan.lines, []),
       gstAmount: updatedChallan.gstAmount ?? 0,
       roundOff: updatedChallan.roundOff ?? 0,
     });
@@ -4796,33 +5148,40 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
     }
 
-    // If existing sales challan was a draft, deduct stock balances now that it is being sent to Tally
-    if (existing.status === 'draft' && existing.type === 'sales') {
-      const parsedLines = JSON.parse(existing.lines || '[]');
-      const resolvedGodownId =
-        existing.godownId ||
-        (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(existing.companyId) as any)?.id ||
-        `g-${existing.companyId}-main`;
-      const direction = -1;
-      for (const line of parsedLines) {
-        if (line.itemId && typeof line.qty === 'number') {
-          const delta = direction * line.qty;
-          db.prepare(`
-            INSERT INTO stock_balances (itemId, godownId, qty)
-            VALUES (?, ?, ?)
-            ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
-          `).run(line.itemId, resolvedGodownId, delta, delta);
+    db.exec('BEGIN');
+    try {
+      // If existing sales challan was draft or cancelled, deduct stock balances now that it is being sent to Tally
+      if ((existing.status === 'draft' || existing.status === 'cancelled') && existing.type === 'sales') {
+        const parsedLines = safeJsonParse<any[]>(existing.lines, []);
+        const resolvedGodownId =
+          existing.godownId ||
+          (db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(existing.companyId) as any)?.id ||
+          `g-${existing.companyId}-main`;
+        const direction = -1;
+        for (const line of parsedLines) {
+          if (line.itemId && typeof line.qty === 'number') {
+            const delta = direction * line.qty;
+            db.prepare(`
+              INSERT INTO stock_balances (itemId, godownId, qty)
+              VALUES (?, ?, ?)
+              ON CONFLICT(itemId, godownId) DO UPDATE SET qty = qty + ?
+            `).run(line.itemId, resolvedGodownId, delta, delta);
+          }
         }
       }
-    }
 
-    db.prepare("UPDATE challans SET status = 'queued', failureReason = NULL WHERE id = ?").run(req.params.id);
-    const outRes = db.prepare("UPDATE outbox_items SET status = 'queued', attempts = attempts + 1, lastError = NULL WHERE refId = ?").run(req.params.id);
-    if (outRes.changes === 0) {
-      db.prepare(`
-        INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
-        VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
-      `).run(`out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, existing.companyId, req.params.id);
+      db.prepare("UPDATE challans SET status = 'queued', failureReason = NULL WHERE id = ?").run(req.params.id);
+      const outRes = db.prepare("UPDATE outbox_items SET status = 'queued', attempts = attempts + 1, lastError = NULL WHERE refId = ?").run(req.params.id);
+      if (outRes.changes === 0) {
+        db.prepare(`
+          INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError)
+          VALUES (?, ?, 'challan', ?, 'queued', 1, NULL)
+        `).run(`out-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, existing.companyId, req.params.id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
     }
 
     // Queue immediate sync command for desktop agent (preserving any pending commands)
@@ -4830,29 +5189,38 @@ export function createApp(dbPath?: string): express.Express {
     const targetTenant = compRow?.tenantId || user?.tenantId;
     queueAgentCommand(targetTenant, { type: 'SYNC_NOW', companyId: existing.companyId });
     const updated = db.prepare('SELECT * FROM challans WHERE id = ?').get(req.params.id) as any;
-    res.json({ ...updated, lines: JSON.parse(updated.lines || '[]') });
+    res.json({ ...updated, lines: safeJsonParse<any[]>(updated.lines, []) });
   });
 
   // Universal Vouchers (Receipts, Payments, Invoices, Journal) - Livekeeping Parity
   app.post('/api/vouchers', (req, res) => {
     const user = getRequestUser(req);
+    if (!hasPermission(user, 'tally.write')) {
+      return res.status(403).json({ error: 'Forbidden: Missing tally.write permission' });
+    }
     const body = req.body || {};
     const companyId = body.companyId;
-    if (!companyId) {
+    if (!companyId || typeof companyId !== 'string') {
       return res.status(400).json({ error: 'companyId is required' });
     }
-    if (user && user.role !== 'dev' && !canAccessCompany(user, companyId)) {
+    if (!canAccessCompany(user, companyId)) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
     }
+    if (body.amount !== undefined && (typeof body.amount !== 'number' || !Number.isFinite(body.amount) || body.amount < 0)) {
+      return res.status(400).json({ error: 'amount must be a finite non-negative number (paise)' });
+    }
 
-    const id = body.id || `vch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const outboxId = `out-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const voucherType = body.voucherType || (body.type ? body.type.charAt(0).toUpperCase() + body.type.slice(1).toLowerCase() : 'Receipt');
+    const id = body.id || `vch-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const outboxId = `out-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const voucherType = body.voucherType || (typeof body.type === 'string' && body.type ? body.type.charAt(0).toUpperCase() + body.type.slice(1).toLowerCase() : 'Receipt');
     const voucherNumber = body.voucherNumber || body.number || id;
     const date = body.date || getTodayIST();
     const amount = typeof body.amount === 'number' ? Math.round(body.amount) : 0;
     const narration = body.narration || '';
-    const partyName = body.partyName || '';
+    const partyName = typeof body.partyName === 'string' ? body.partyName.trim() : '';
+    const matchedParty = partyName
+      ? (db.prepare('SELECT id FROM parties WHERE companyId = ? AND LOWER(TRIM(name)) = LOWER(?) LIMIT 1').get(companyId, partyName) as any)
+      : null;
 
     const payloadObj = {
       id,
@@ -4875,19 +5243,34 @@ export function createApp(dbPath?: string): express.Express {
     };
 
     const payloadJson = JSON.stringify(payloadObj);
-    db.prepare(`
-      INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
-      VALUES (?, ?, 'voucher', ?, 'queued', 1, NULL, ?)
-    `).run(outboxId, companyId, id, payloadJson);
+    const compRow = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(companyId) as any;
+    const targetTenantId = compRow?.tenantId || user?.tenantId || 'platform';
 
+    db.exec('BEGIN');
     try {
       db.prepare(`
-        INSERT INTO tally_vouchers (id, companyId, voucherType, voucherNumber, date, partyName, amount, narration, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET voucherType = excluded.voucherType, amount = excluded.amount
-      `).run(id, companyId, voucherType, voucherNumber, date, partyName, amount, narration, new Date().toISOString());
-    } catch {}
+        INSERT INTO outbox_items (id, companyId, kind, refId, status, attempts, lastError, payload)
+        VALUES (?, ?, 'voucher', ?, 'queued', 1, NULL, ?)
+      `).run(outboxId, companyId, id, payloadJson);
 
+      db.prepare(`
+        INSERT INTO tally_vouchers (id, companyId, voucherType, voucherNumber, date, partyName, partyId, amount, narration, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET voucherType = excluded.voucherType, amount = excluded.amount, partyId = COALESCE(excluded.partyId, tally_vouchers.partyId)
+      `).run(id, companyId, voucherType, voucherNumber, date, partyName, matchedParty?.id || null, amount, narration, new Date().toISOString());
+
+      db.prepare(`
+        INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(`act-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, targetTenantId, companyId, user?.id || 'staff', 'voucher_created', `${voucherType} ${voucherNumber}`, new Date().toISOString(), 'Desktop');
+
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+
+    queueAgentCommand(targetTenantId, { type: 'SYNC_NOW', companyId });
     res.status(201).json({ success: true, id, outboxId, voucherType, voucherNumber, status: 'queued' });
   });
 
@@ -4973,7 +5356,11 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(400).json({ error: 'assignedToUserId is required' });
     }
 
-    const id = body.id || `task-${Date.now()}`;
+    if (!isSafePhotoUrl(body.photoUrl)) {
+      return res.status(400).json({ error: 'Invalid photoUrl format' });
+    }
+
+    const id = body.id || `task-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const createdAt = new Date().toISOString();
     const tenantId = user?.tenantId || 'platform';
 
@@ -5019,7 +5406,7 @@ export function createApp(dbPath?: string): express.Express {
     );
 
     // Auto-create notification strictly for the assigned user
-    const notifId = `notif-${Date.now()}`;
+    const notifId = `notif-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     db.prepare(`
       INSERT INTO notifications (id, userId, companyId, title, body, taskId, challanId, photoUrl, read, createdAt)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -5052,7 +5439,10 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Only the assigned user can update this task' });
     }
 
-    const { status, photoUrl, description } = req.body;
+    const { status, photoUrl, description } = req.body || {};
+    if (photoUrl !== undefined && !isSafePhotoUrl(photoUrl)) {
+      return res.status(400).json({ error: 'Invalid photoUrl format' });
+    }
     const completedAt = status === 'completed' ? new Date().toISOString() : (status === 'pending' || status === 'in_progress' ? null : existing.completedAt);
 
     db.prepare(`
@@ -5077,7 +5467,7 @@ export function createApp(dbPath?: string): express.Express {
       existing.assignedByUserId &&
       existing.assignedByUserId !== (user?.id || existing.assignedToUserId)
     ) {
-      const notifId = `notif-done-${Date.now()}`;
+      const notifId = `notif-done-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const actorName = user?.name || 'Assignee';
       db.prepare(`
         INSERT INTO notifications (id, userId, companyId, title, body, taskId, challanId, photoUrl, read, createdAt)
@@ -5146,7 +5536,13 @@ export function createApp(dbPath?: string): express.Express {
   app.post('/api/notifications/read-all', (req, res) => {
     const user = getRequestUser(req);
     const isAdminRole = user && (user.role === 'owner' || user.role === 'admin' || user.role === 'dev');
-    const targetUserId = isAdminRole && req.body?.userId ? req.body.userId : user?.id;
+    const targetUserId = isAdminRole && req.body?.userId ? String(req.body.userId) : user?.id;
+    if (targetUserId && user && user.role !== 'dev' && targetUserId !== user.id) {
+      const targetUser = db.prepare('SELECT tenantId FROM users WHERE id = ?').get(targetUserId) as any;
+      if (!targetUser || (user.tenantId && targetUser.tenantId !== user.tenantId)) {
+        return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
+      }
+    }
     if (targetUserId) {
       db.prepare('UPDATE notifications SET read = 1 WHERE userId = ?').run(targetUserId);
     }
@@ -5320,17 +5716,10 @@ export function createApp(dbPath?: string): express.Express {
     if (!hasPermission(user, 'reminders.view')) {
       return res.status(403).json({ error: 'Forbidden: Missing reminders.view permission' });
     }
-    let query = 'SELECT * FROM reminder_messages WHERE 1=1';
-    const params: any[] = [];
-    if (req.query.companyId && req.query.companyId !== 'all') {
-      query += ' AND companyId = ?';
-      params.push(req.query.companyId);
-    } else if (isTenantScoped(user)) {
-      query += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      params.push(user.tenantId);
-    }
-    query += ' ORDER BY sentAt DESC';
-    const rows = db.prepare(query).all(...params);
+    const companyId = typeof req.query.companyId === 'string' ? req.query.companyId : undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const rows = db.prepare(`SELECT * FROM reminder_messages WHERE 1=1 ${scope.where} ORDER BY sentAt DESC`).all(...scope.params);
     res.json(rows);
   });
 
@@ -5489,16 +5878,10 @@ export function createApp(dbPath?: string): express.Express {
   // 12b. Outbox
   app.get('/api/outbox', (req, res) => {
     const user = getRequestUser(req);
-    let query = 'SELECT * FROM outbox_items WHERE 1=1';
-    const params: any[] = [];
-    if (req.query.companyId && req.query.companyId !== 'all') {
-      query += ' AND companyId = ?';
-      params.push(req.query.companyId);
-    } else if (isTenantScoped(user)) {
-      query += ' AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)';
-      params.push(user.tenantId);
-    }
-    const rows = db.prepare(query).all(...params);
+    const companyId = typeof req.query.companyId === 'string' ? req.query.companyId : undefined;
+    const scope = companyScope(user, 'companyId', companyId);
+    if (scope.denied) return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    const rows = db.prepare(`SELECT * FROM outbox_items WHERE 1=1 ${scope.where}`).all(...scope.params);
     res.json(rows);
   });
 
@@ -5649,6 +6032,14 @@ export function createApp(dbPath?: string): express.Express {
     if (isTenantScoped(user)) {
       query += ' AND tenantId = ?';
       params.push(user.tenantId);
+      if (user.role !== 'dev' && Array.isArray(user.companyIds)) {
+        if (user.companyIds.length === 0) {
+          query += ' AND companyId IS NULL';
+        } else {
+          query += ` AND (companyId IS NULL OR companyId IN (${user.companyIds.map(() => '?').join(',')}))`;
+          params.push(...user.companyIds);
+        }
+      }
     }
     if (req.query.companyId && req.query.companyId !== 'all') {
       query += ' AND (companyId IS NULL OR companyId = ?)';
@@ -5751,6 +6142,23 @@ export function createApp(dbPath?: string): express.Express {
     });
   });
 
+  function normalizeStoredCompanyIds(raw: any, callerUser: any, tenantId: string): string {
+    const parsed = safeParseCompanyIds(raw);
+    if (parsed === 'all') {
+      if (callerUser && callerUser.role !== 'dev' && Array.isArray(callerUser.companyIds)) {
+        return JSON.stringify(callerUser.companyIds);
+      }
+      return 'all';
+    }
+    const tenantComps = callerUser?.role === 'dev'
+      ? parsed
+      : parsed.filter((cid) => {
+          const row = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(cid) as any;
+          return row && (!row.tenantId || row.tenantId === tenantId);
+        });
+    return JSON.stringify(tenantComps);
+  }
+
   app.patch('/api/users/:id', (req, res) => {
     const user = getRequestUser(req);
     if (!user || (user.role !== 'owner' && user.role !== 'dev' && user.role !== 'admin')) {
@@ -5761,24 +6169,45 @@ export function createApp(dbPath?: string): express.Express {
     if (user.role !== 'dev' && target.tenantId !== user.tenantId) {
       return res.status(403).json({ error: 'Forbidden: Cross-tenant modification denied' });
     }
-    if (user.role === 'admin' && (target.role === 'owner' || target.role === 'admin' || req.body.role === 'owner' || req.body.role === 'admin')) {
+    const body = req.body || {};
+    if (user.role === 'admin' && (target.role === 'owner' || target.role === 'admin' || target.role === 'dev' || body.role === 'owner' || body.role === 'admin')) {
       return res.status(403).json({ error: 'Forbidden: Admin cannot modify or promote owner/admin accounts' });
     }
-    if (user.role !== 'dev' && req.body.role === 'dev') {
+    if (user.role !== 'dev' && (body.role === 'dev' || target.role === 'dev')) {
       return res.status(403).json({ error: 'Forbidden: Only Dev super admin can assign dev role' });
     }
+    if (body.role !== undefined) {
+      const allowedRoles = ['owner', 'admin', 'accounts', 'sales', 'stock_keeper', 'viewer'];
+      if (user.role === 'dev') allowedRoles.push('dev');
+      if (!allowedRoles.includes(body.role)) {
+        return res.status(400).json({ error: 'Invalid role specified' });
+      }
+    }
 
-    const body = req.body;
     const updatedRole = body.role ?? target.role;
     const updatedCustomRoleName =
       body.customRoleName !== undefined ? (body.customRoleName ? String(body.customRoleName).trim() : null) : target.customRoleName;
     const updatedCustomPerms =
       body.customPermissions !== undefined ? sanitizeCustomPermissions(body.customPermissions, user) : target.customPermissions;
-    const updatedName = body.name ?? target.name;
+    const updatedName = body.name !== undefined ? String(body.name).trim() : target.name;
     const updatedPhone = body.phone !== undefined ? String(body.phone).trim() : target.phone;
-    const updatedCompanyIds = body.companyIds !== undefined ? JSON.stringify(body.companyIds) : target.companyIds;
+    if (body.phone !== undefined) {
+      const cleanPhone = (p: string) => (p ? String(p).replace(/\D/g, '').slice(-10) : '');
+      const targetLast10 = cleanPhone(updatedPhone);
+      if (targetLast10.length >= 10) {
+        const tenantUsers = db.prepare('SELECT id, phone FROM users WHERE tenantId = ? AND id != ?').all(target.tenantId, target.id) as Array<{ id: string; phone: string }>;
+        if (tenantUsers.some((tu) => cleanPhone(tu.phone) === targetLast10)) {
+          return res.status(409).json({ error: 'A staff member with this phone number already exists in your organization' });
+        }
+      }
+    }
+    const updatedCompanyIds =
+      body.companyIds !== undefined
+        ? normalizeStoredCompanyIds(body.companyIds, user, target.tenantId)
+        : target.companyIds;
     const updatedActive = body.active !== undefined ? (body.active ? 1 : 0) : target.active;
-    const updatedPin = body.pin ? hashPin(String(body.pin)) : target.pin;
+    const pinChanged = Boolean(body.pin);
+    const updatedPin = pinChanged ? hashPin(String(body.pin)) : target.pin;
 
     db.prepare(`
       UPDATE users
@@ -5786,7 +6215,7 @@ export function createApp(dbPath?: string): express.Express {
       WHERE id = ?
     `).run(updatedName, updatedPhone, updatedRole, updatedCustomRoleName, updatedCustomPerms, updatedCompanyIds, updatedActive, updatedPin, req.params.id);
 
-    if (updatedActive === 0) {
+    if (updatedActive === 0 || (pinChanged && target.id !== user.id)) {
       db.prepare('DELETE FROM auth_tokens WHERE userId = ?').run(req.params.id);
     }
 
@@ -5795,7 +6224,7 @@ export function createApp(dbPath?: string): express.Express {
     res.json({
       ...safeU,
       customRoleName: u.customRoleName || undefined,
-      customPermissions: u.customPermissions ? JSON.parse(u.customPermissions) : undefined,
+      customPermissions: u.customPermissions ? safeJsonParse<string[] | undefined>(u.customPermissions, undefined) : undefined,
       companyIds: safeParseCompanyIds(u.companyIds),
       active: Boolean(u.active),
     });
@@ -5824,14 +6253,27 @@ export function createApp(dbPath?: string): express.Express {
     if (!user || (user.role !== 'owner' && user.role !== 'dev' && user.role !== 'admin')) {
       return res.status(403).json({ error: 'Forbidden: Admin, Owner, or Dev role required to create users' });
     }
-    const body = req.body;
+    const body = req.body || {};
+    if (!body.name || typeof body.name !== 'string' || !body.name.trim()) {
+      return res.status(400).json({ error: 'Staff name is required' });
+    }
+    if (!body.phone || typeof body.phone !== 'string' || !body.phone.trim()) {
+      return res.status(400).json({ error: 'Staff phone number is required' });
+    }
     if (user.role !== 'dev' && body.role === 'dev') {
       return res.status(403).json({ error: 'Forbidden: Only Dev super admin can assign dev role' });
     }
     if (user.role === 'admin' && (body.role === 'owner' || body.role === 'admin')) {
       return res.status(403).json({ error: 'Forbidden: Admin cannot create owner or admin accounts' });
     }
-    const id = body.id || `u-${Date.now()}`;
+    const requestedRole = body.role || 'sales';
+    const allowedRoles = ['owner', 'admin', 'accounts', 'sales', 'stock_keeper', 'viewer'];
+    if (user.role === 'dev') allowedRoles.push('dev');
+    if (!allowedRoles.includes(requestedRole)) {
+      return res.status(400).json({ error: 'Invalid role specified' });
+    }
+
+    const id = body.id || `u-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const tenantId = user && user.role !== 'dev' && user.tenantId ? user.tenantId : (body.tenantId || user?.tenantId || 'platform');
 
     // Enforce commercial SaaS plan quota for maxUsers per tenant (except dev super-admin)
@@ -5854,25 +6296,26 @@ export function createApp(dbPath?: string): express.Express {
         return res.status(409).json({ error: 'A staff member with this phone number already exists in your organization' });
       }
     }
-    const rawPin = body.pin || (body.role === 'dev' ? '0000' : '1234');
+    const rawPin = body.pin || (requestedRole === 'dev' ? '0000' : '1234');
     const pin = hashPin(String(rawPin));
     const customRoleName = body.customRoleName ? String(body.customRoleName).trim() : null;
     const customPermissions = sanitizeCustomPermissions(body.customPermissions, user);
+    const storedCompanyIds = normalizeStoredCompanyIds(body.companyIds || 'all', user, tenantId);
 
     db.prepare(`
       INSERT INTO users (id, tenantId, name, phone, pin, role, customRoleName, customPermissions, companyIds, active)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, tenantId, body.name, body.phone, pin, body.role || 'sales', customRoleName, customPermissions, JSON.stringify(body.companyIds || 'all'), 1);
+    `).run(id, tenantId, body.name.trim(), body.phone.trim(), pin, requestedRole, customRoleName, customPermissions, storedCompanyIds, 1);
     db.prepare(`
       INSERT INTO activities (id, tenantId, companyId, actorId, action, target, at, device)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(`act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, tenantId, null, user?.id || 'owner', 'user_created', `Added staff: ${body.name} (${body.role || 'sales'})`, new Date().toISOString(), 'Desktop');
+    `).run(`act-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, tenantId, null, user?.id || 'owner', 'user_created', `Added staff: ${body.name.trim()} (${requestedRole})`, new Date().toISOString(), 'Desktop');
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
     const { pin: _pin, ...safeU } = u;
     res.status(201).json({
       ...safeU,
       customRoleName: u.customRoleName || undefined,
-      customPermissions: u.customPermissions ? JSON.parse(u.customPermissions) : undefined,
+      customPermissions: u.customPermissions ? safeJsonParse<string[] | undefined>(u.customPermissions, undefined) : undefined,
       companyIds: safeParseCompanyIds(u.companyIds),
       active: Boolean(u.active),
     });
@@ -5889,18 +6332,30 @@ export function createApp(dbPath?: string): express.Express {
     if (!user || (user.role !== 'owner' && user.role !== 'dev')) {
       return res.status(403).json({ error: 'Forbidden: Owner or Dev role required to alter permission matrices' });
     }
-    const perms = req.body;
-    // Strip clients.manage for non-dev callers to prevent platform privilege escalation
-    if (user.role !== 'dev' && typeof perms === 'object' && perms !== null) {
-      for (const r of Object.keys(perms)) {
-        if (perms[r] && typeof perms[r] === 'object') {
-          perms[r]['clients.manage'] = false;
+    const rawPerms = req.body;
+    if (!rawPerms || typeof rawPerms !== 'object' || Array.isArray(rawPerms)) {
+      return res.status(400).json({ error: 'Invalid permissions matrix payload' });
+    }
+    const sanitized: Record<string, Record<string, boolean>> = {};
+    for (const roleKey of Object.keys(ROLE_PERMISSIONS) as Role[]) {
+      if (roleKey === 'dev' && user.role !== 'dev') continue;
+      if (!Object.prototype.hasOwnProperty.call(rawPerms, roleKey)) continue;
+      const incomingRole = rawPerms[roleKey];
+      if (!incomingRole || typeof incomingRole !== 'object' || Array.isArray(incomingRole)) continue;
+      const roleEntry: Record<string, boolean> = {};
+      for (const permKey of PERMISSION_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(incomingRole, permKey) && typeof incomingRole[permKey] === 'boolean') {
+          roleEntry[permKey] = permKey === 'clients.manage' && user.role !== 'dev' ? false : incomingRole[permKey];
         }
       }
+      if (user.role !== 'dev') {
+        roleEntry['clients.manage'] = false;
+      }
+      sanitized[roleKey] = roleEntry;
     }
     const tenantKey = user.tenantId ? `custom_permissions_${user.tenantId}` : 'custom_permissions';
-    db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(tenantKey, JSON.stringify(perms));
-    res.json(perms);
+    db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(tenantKey, JSON.stringify(sanitized));
+    res.json(sanitized);
   });
 
   // 15. Tally Sync Endpoints (Agent Integration)
@@ -6008,9 +6463,10 @@ export function createApp(dbPath?: string): express.Express {
       `);
       const balanceOnlyStmt = db.prepare('UPDATE parties SET closingBalance = ?, openingBalance = ?, billWiseTracking = ? WHERE id = ?');
       for (const p of parties) {
+        const cleanPartyName = cleanTallyString(p.name) || String(p.name || '').trim();
         const existingById = db.prepare('SELECT tenantId, companyId, collectorId, remindersPaused, promiseToPay, city, notes, closingBalance, openingBalance, billWiseTracking, customPhones, phones, parentGroup, partyType FROM parties WHERE id = ?').get(p.id) as any;
-        const existingByName = p.name
-          ? (db.prepare('SELECT * FROM parties WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1').get(resolvedCompanyId, String(p.name).trim()) as any)
+        const existingByName = cleanPartyName
+          ? (db.prepare('SELECT * FROM parties WHERE companyId = ? AND LOWER(TRIM(name)) = LOWER(?) LIMIT 1').get(resolvedCompanyId, cleanPartyName) as any)
           : null;
         const existing = (existingById && existingById.companyId === resolvedCompanyId ? existingById : null) || existingByName;
 
@@ -6034,7 +6490,9 @@ export function createApp(dbPath?: string): express.Express {
           continue;
         }
         const notesStr = String(p.notes || existing?.notes || '');
-        const parentLower = (p.parentGroup || existing?.parentGroup || '').toLowerCase();
+        const cleanedIncomingParent = cleanTallyString(p.parentGroup);
+        const cleanedExistingParent = cleanTallyString(existing?.parentGroup);
+        const parentLower = (cleanedIncomingParent || cleanedExistingParent).toLowerCase();
         const isCreditor = p.partyType === 'creditor'
           || parentLower.includes('creditor')
           || parentLower.includes('supplier')
@@ -6063,16 +6521,16 @@ export function createApp(dbPath?: string): express.Express {
         else if (isExpense) partyType = 'expense';
         else if (isIncome) partyType = 'income';
 
-        const parentGroup = p.parentGroup || existing?.parentGroup || (isCreditor ? 'Sundry Creditors' : (isDebtor ? 'Sundry Debtors' : 'Other'));
+        const parentGroup = cleanedIncomingParent || cleanedExistingParent || (isCreditor ? 'Sundry Creditors' : (isDebtor ? 'Sundry Debtors' : 'Other'));
         const closing = p.closingBalance ?? existing?.closingBalance ?? 0;
         const opening = p.openingBalance ?? existing?.openingBalance ?? 0;
         stmt.run(
           safePartyId,
           defaultTenantId,
           resolvedCompanyId,
-          p.name,
-          p.city || existing?.city || '',
-          JSON.stringify(p.phones && p.phones.length > 0 ? p.phones : (existing?.phones ? JSON.parse(existing.phones) : [])),
+          cleanPartyName,
+          cleanTallyString(p.city) || existing?.city || '',
+          JSON.stringify(p.phones && p.phones.length > 0 ? p.phones : safeJsonParse<string[]>(existing?.phones, [])),
           existing?.customPhones || '[]',
           parentGroup,
           partyType,
@@ -6091,15 +6549,28 @@ export function createApp(dbPath?: string): express.Express {
     }
 
     if (Array.isArray(bills)) {
+      // Preserve existing bills.amount only when it belongs to the same bill date and is >= pending
+      // (prevents reusing a stale smaller amount from an older FY bill that shared the same billNo)
       const stmt = db.prepare(`
         INSERT INTO bills (id, companyId, partyId, billNo, date, dueDate, dueDays, amount, pending, reportedPending, source)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET companyId = excluded.companyId, partyId = excluded.partyId,
-          billNo = excluded.billNo, date = excluded.date, dueDate = excluded.dueDate,
-          dueDays = excluded.dueDays, amount = COALESCE(excluded.amount, bills.amount),
-          pending = excluded.pending, reportedPending = excluded.reportedPending, source = excluded.source
+        ON CONFLICT(id) DO UPDATE SET
+          companyId = excluded.companyId,
+          partyId = excluded.partyId,
+          billNo = excluded.billNo,
+          date = excluded.date,
+          dueDate = excluded.dueDate,
+          dueDays = excluded.dueDays,
+          amount = CASE
+            WHEN excluded.amount IS NOT NULL THEN excluded.amount
+            WHEN bills.date = excluded.date AND bills.amount IS NOT NULL AND ABS(bills.amount) >= ABS(COALESCE(excluded.pending, 0)) THEN bills.amount
+            ELSE NULL
+          END,
+          pending = excluded.pending,
+          reportedPending = excluded.reportedPending,
+          source = excluded.source
       `);
-      const activeSyncedBillIds: string[] = [];
+      const activeSyncedBillIds = new Set<string>();
       for (const b of bills) {
         let mappedPartyId = partyIdRemap.get(b.partyId) || b.partyId;
         // Guarantee company scoping: party must belong to resolvedCompanyId
@@ -6118,12 +6589,20 @@ export function createApp(dbPath?: string): express.Express {
           }
         }
         const billNoTrimmed = b.billNo ? String(b.billNo).trim() : '';
+        const billDateTrimmed = b.date ? String(b.date).trim() : '';
         const matchingBills = billNoTrimmed
-          ? (db.prepare(`
-              SELECT id, companyId, partyId FROM bills
-              WHERE companyId = ? AND partyId = ? AND LOWER(TRIM(billNo)) = LOWER(?)
-              ORDER BY CASE WHEN id = ? THEN 0 WHEN id NOT LIKE '%-p-c-%' AND id NOT LIKE '%\\_b-%' ESCAPE '\\' THEN 1 ELSE 2 END, rowid ASC
-            `).all(resolvedCompanyId, mappedPartyId, billNoTrimmed, b.id) as any[])
+          ? (billDateTrimmed
+              ? (db.prepare(`
+                  SELECT id, companyId, partyId, date FROM bills
+                  WHERE companyId = ? AND partyId = ? AND LOWER(TRIM(billNo)) = LOWER(?)
+                    AND (date = ? OR date IS NULL OR date = '')
+                  ORDER BY CASE WHEN id = ? THEN 0 WHEN id NOT LIKE '%-p-c-%' AND id NOT LIKE '%\\_b-%' ESCAPE '\\' THEN 1 ELSE 2 END, rowid ASC
+                `).all(resolvedCompanyId, mappedPartyId, billNoTrimmed, billDateTrimmed, b.id) as any[])
+              : (db.prepare(`
+                  SELECT id, companyId, partyId, date FROM bills
+                  WHERE companyId = ? AND partyId = ? AND LOWER(TRIM(billNo)) = LOWER(?)
+                  ORDER BY CASE WHEN id = ? THEN 0 WHEN id NOT LIKE '%-p-c-%' AND id NOT LIKE '%\\_b-%' ESCAPE '\\' THEN 1 ELSE 2 END, rowid ASC
+                `).all(resolvedCompanyId, mappedPartyId, billNoTrimmed, b.id) as any[]))
           : [];
         const existingByBillNo = matchingBills[0] || null;
         if (matchingBills.length > 1) {
@@ -6149,22 +6628,25 @@ export function createApp(dbPath?: string): express.Express {
           b.date,
           b.dueDate || null,
           b.dueDays || 30,
-          b.amount ?? null,
-          b.pending ?? null,
-          typeof b.pending === 'number' && Number.isFinite(b.pending) ? b.pending : null,
+          typeof b.amount === 'number' && Number.isFinite(b.amount) ? Math.round(b.amount) : null,
+          typeof b.pending === 'number' && Number.isFinite(b.pending) ? Math.round(b.pending) : null,
+          typeof b.pending === 'number' && Number.isFinite(b.pending) ? Math.round(b.pending) : null,
           b.source || 'tally_bill'
         );
-        activeSyncedBillIds.push(safeBillId);
+        activeSyncedBillIds.add(safeBillId);
         billsUpdated++;
       }
 
-      // A bill absent from a complete export has an unknown outstanding amount.
-      if (req.body.reconcilePaidBills) {
-        if (activeSyncedBillIds.length > 0) {
-          const placeholders = activeSyncedBillIds.map(() => '?').join(',');
-          db.prepare(
-            `UPDATE bills SET pending = NULL, reportedPending = NULL, dueDate = NULL WHERE companyId = ? AND source = 'tally_bill' AND pending IS NOT NULL AND id NOT IN (${placeholders})`
-          ).run(resolvedCompanyId, ...activeSyncedBillIds);
+      // A bill absent from a complete export has an unknown outstanding amount (safe for large bill counts without SQLite bind limits)
+      if (req.body.reconcilePaidBills && activeSyncedBillIds.size > 0) {
+        const openTallyBills = db
+          .prepare("SELECT id FROM bills WHERE companyId = ? AND source = 'tally_bill' AND pending IS NOT NULL")
+          .all(resolvedCompanyId) as Array<{ id: string }>;
+        const clearBillStmt = db.prepare('UPDATE bills SET pending = NULL, reportedPending = NULL, dueDate = NULL WHERE id = ?');
+        for (const ob of openTallyBills) {
+          if (!activeSyncedBillIds.has(ob.id)) {
+            clearBillStmt.run(ob.id);
+          }
         }
       }
 
@@ -6175,10 +6657,10 @@ export function createApp(dbPath?: string): express.Express {
         if (val === undefined || val === null) return fallback;
         if (typeof val === 'object') {
           const inner = val['#text'] ?? val._ ?? '';
-          const s = String(inner).trim();
+          const s = cleanTallyString(inner);
           return s && !s.includes('[object Object]') ? s : fallback;
         }
-        const s = String(val).trim();
+        const s = cleanTallyString(val);
         if (!s || s.includes('[object Object]')) return fallback;
         return s;
       };
@@ -6189,9 +6671,10 @@ export function createApp(dbPath?: string): express.Express {
         db.prepare("UPDATE stock_items SET partNo = NULL WHERE companyId = ? AND partNo LIKE '%[object Object]%'").run(resolvedCompanyId);
       } catch {}
 
+      // Preserve exact sign on closingValue (negative closing stock stays negative, never Math.abs)
       const stmt = db.prepare(`
         INSERT INTO stock_items (id, companyId, name, partNo, unit, itemGroup, rate, closingValue, reorderLevel, alias)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           companyId = excluded.companyId,
           name = excluded.name,
@@ -6199,7 +6682,7 @@ export function createApp(dbPath?: string): express.Express {
           unit = CASE WHEN excluded.unit IS NOT NULL AND excluded.unit NOT LIKE '%[object Object]%' THEN excluded.unit WHEN stock_items.unit LIKE '%[object Object]%' THEN 'pcs' ELSE stock_items.unit END,
           itemGroup = CASE WHEN excluded.itemGroup IS NOT NULL AND excluded.itemGroup NOT LIKE '%[object Object]%' THEN excluded.itemGroup WHEN stock_items.itemGroup LIKE '%[object Object]%' THEN 'General' ELSE stock_items.itemGroup END,
           rate = CASE WHEN excluded.rate > 0 THEN excluded.rate ELSE stock_items.rate END,
-          closingValue = CASE WHEN abs(excluded.closingValue) > 0 THEN abs(excluded.closingValue) ELSE stock_items.closingValue END,
+          closingValue = CASE WHEN ? IS NOT NULL THEN ? ELSE stock_items.closingValue END,
           reorderLevel = CASE WHEN excluded.reorderLevel > 0 THEN excluded.reorderLevel ELSE stock_items.reorderLevel END,
           alias = COALESCE(excluded.alias, stock_items.alias)
       `);
@@ -6221,9 +6704,29 @@ export function createApp(dbPath?: string): express.Express {
         const cleanUnit = cleanSyncStr(s.unit, 'pcs') || 'pcs';
         const cleanGroup = cleanSyncStr(s.group, 'General') || 'General';
         const cleanAlias = cleanSyncStr(s.alias, null);
+        let signedClosingVal: number | null =
+          typeof s.closingValue === 'number' && Number.isFinite(s.closingValue)
+            ? Math.round(s.closingValue)
+            : null;
+        if (signedClosingVal !== null && typeof s.closingQty === 'number' && s.closingQty < 0 && signedClosingVal > 0) {
+          signedClosingVal = -signedClosingVal;
+        }
         const hasPendingOutbox = pendingStockRefIds.has(safeItemId);
         if (!hasPendingOutbox) {
-          stmt.run(safeItemId, resolvedCompanyId, cleanName, cleanPartNo, cleanUnit, cleanGroup, s.rate || 0, Math.abs(s.closingValue || 0), s.reorderLevel || 0, cleanAlias);
+          stmt.run(
+            safeItemId,
+            resolvedCompanyId,
+            cleanName,
+            cleanPartNo,
+            cleanUnit,
+            cleanGroup,
+            s.rate || 0,
+            signedClosingVal,
+            s.reorderLevel || 0,
+            cleanAlias,
+            signedClosingVal,
+            signedClosingVal
+          );
         }
         if (s.closingQty !== undefined && !hasPendingOutbox) {
           let defaultGodown = db.prepare('SELECT id FROM godowns WHERE companyId = ? LIMIT 1').get(resolvedCompanyId) as any;
@@ -6387,13 +6890,23 @@ export function createApp(dbPath?: string): express.Express {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
+      // Pre-load company parties for O(1) lookup across both primary party and contra ledgers (Cash, Bank, Sales, GST)
+      const compParties = db
+        .prepare('SELECT id, name FROM parties WHERE companyId = ? AND name IS NOT NULL')
+        .all(resolvedCompanyId) as Array<{ id: string; name: string }>;
+      const compPartyByName = new Map<string, { id: string; name: string }>();
+      for (const cp of compParties) {
+        const key = String(cp.name).trim().toLowerCase();
+        if (key && !compPartyByName.has(key)) {
+          compPartyByName.set(key, cp);
+        }
+      }
+
       for (const v of vouchers) {
         let partyId: string | null = null;
-        let resolvedPartyName: string | null = v.partyName || null;
-        if (v.partyName) {
-          const matchedParty = db
-            .prepare('SELECT id, name FROM parties WHERE companyId = ? AND LOWER(name) = LOWER(?) LIMIT 1')
-            .get(resolvedCompanyId, String(v.partyName).trim()) as any;
+        let resolvedPartyName: string | null = v.partyName ? cleanTallyString(v.partyName) : null;
+        if (resolvedPartyName) {
+          const matchedParty = compPartyByName.get(resolvedPartyName.toLowerCase());
           if (matchedParty) {
             partyId = matchedParty.id;
             resolvedPartyName = matchedParty.name;
@@ -6415,7 +6928,7 @@ export function createApp(dbPath?: string): express.Express {
           v.voucherType || 'Voucher',
           v.voucherNumber || '',
           v.date || now.split('T')[0],
-          v.partyName || null,
+          resolvedPartyName || null,
           partyId,
           v.amount || 0,
           v.narration || null,
@@ -6433,21 +6946,34 @@ export function createApp(dbPath?: string): express.Express {
         const llPrefix = `ll-${vId}-`;
         db.prepare('DELETE FROM ledger_lines WHERE companyId = ? AND SUBSTR(id, 1, ?) = ?').run(resolvedCompanyId, llPrefix.length, llPrefix);
 
-        if (partyId) {
-          const effect = extractPartyLedgerEffect(v, resolvedPartyName);
-          if (effect) {
-            ledgerLineStmt.run(
-              `ll-${vId}-0`,
-              resolvedCompanyId,
-              partyId,
-              v.date || now.split('T')[0],
-              effect.particulars,
-              effect.voucherType,
-              v.voucherNumber,
-              effect.debit,
-              effect.credit
-            );
+        // Emit clean, deduplicated ledger_lines for primary party AND any matched contra ledgers in ledgerEntries
+        const ledgerTargets = new Map<string, string>();
+        if (partyId && resolvedPartyName) {
+          ledgerTargets.set(partyId, resolvedPartyName);
+        }
+        const vLedgerEntries = Array.isArray(v.ledgerEntries) ? v.ledgerEntries : safeJsonParse<any[]>(v.ledgerEntries, []);
+        for (const le of vLedgerEntries) {
+          if (!le || !le.ledger) continue;
+          const matchedContra = compPartyByName.get(String(le.ledger).trim().toLowerCase());
+          if (matchedContra && !ledgerTargets.has(matchedContra.id)) {
+            ledgerTargets.set(matchedContra.id, matchedContra.name);
           }
+        }
+        let llIdx = 0;
+        for (const [targetPartyId, targetName] of ledgerTargets.entries()) {
+          const effect = extractPartyLedgerEffect(v, targetName);
+          if (!effect) continue;
+          ledgerLineStmt.run(
+            `ll-${vId}-${llIdx++}`,
+            resolvedCompanyId,
+            targetPartyId,
+            v.date || now.split('T')[0],
+            effect.particulars,
+            effect.voucherType,
+            v.voucherNumber,
+            effect.debit,
+            effect.credit
+          );
         }
 
         // Reconcile outbox items & challan status if any pushed Tally voucher carries a Mobile Challan reference (ch-...)
@@ -6511,13 +7037,14 @@ export function createApp(dbPath?: string): express.Express {
 
           try {
             db.prepare(`
-              INSERT INTO challans (id, companyId, type, number, date, partyId, lines, gstAmount, narration, status, createdBy)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', 'tally_sync')
+              INSERT INTO challans (id, companyId, type, number, date, partyId, godownId, lines, gstAmount, narration, status, createdBy)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', 'tally_sync')
               ON CONFLICT(id) DO UPDATE SET
                 companyId = excluded.companyId,
                 number = excluded.number,
                 date = excluded.date,
                 partyId = COALESCE(excluded.partyId, challans.partyId),
+                godownId = COALESCE(challans.godownId, excluded.godownId),
                 status = 'synced',
                 gstAmount = CASE WHEN challans.createdBy = 'tally_sync' THEN excluded.gstAmount ELSE challans.gstAmount END,
                 narration = CASE WHEN challans.createdBy = 'tally_sync' THEN excluded.narration ELSE challans.narration END,
@@ -6529,6 +7056,7 @@ export function createApp(dbPath?: string): express.Express {
               v.voucherNumber,
               v.date || now.split('T')[0],
               partyId,
+              `g-${resolvedCompanyId}-main`,
               JSON.stringify(parsedLines),
               gstAmount,
               v.narration || null
@@ -6574,29 +7102,31 @@ export function createApp(dbPath?: string): express.Express {
       }
     }
 
-    // Purge deleted vouchers reported by agent manifest comparison
+    // Purge deleted vouchers reported by agent manifest comparison (chunked to avoid SQLite bind variable limits)
     if (!req.body.deleteVouchersByMasterIdOnly && Array.isArray(deletedVoucherMasterIds) && deletedVoucherMasterIds.length > 0) {
       const deletedIds = deletedVoucherMasterIds
         .map((x: any) => String(x).trim())
         .filter(Boolean);
-      if (deletedIds.length > 0) {
-        const placeholders = deletedIds.map(() => '?').join(',');
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < deletedIds.length; i += CHUNK_SIZE) {
+        const chunk = deletedIds.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(',');
         const victimVouchers = db.prepare(
           `SELECT id FROM tally_vouchers WHERE companyId = ? AND (id IN (${placeholders}) OR masterId IN (${placeholders}) OR voucherNumber IN (${placeholders}))`
-        ).all(resolvedCompanyId, ...deletedIds, ...deletedIds, ...deletedIds) as Array<{ id: string }>;
+        ).all(resolvedCompanyId, ...chunk, ...chunk, ...chunk) as Array<{ id: string }>;
         for (const vv of victimVouchers) {
           const pfx = `ll-${vv.id}-`;
           db.prepare('DELETE FROM ledger_lines WHERE companyId = ? AND SUBSTR(id, 1, ?) = ?').run(resolvedCompanyId, pfx.length, pfx);
         }
         db.prepare(
           `DELETE FROM challans WHERE companyId = ? AND (id IN (${placeholders}) OR number IN (${placeholders}))`
-        ).run(resolvedCompanyId, ...deletedIds, ...deletedIds);
+        ).run(resolvedCompanyId, ...chunk, ...chunk);
         db.prepare(
           `DELETE FROM bills WHERE companyId = ? AND (id IN (${placeholders}) OR billNo IN (${placeholders}))`
-        ).run(resolvedCompanyId, ...deletedIds, ...deletedIds);
+        ).run(resolvedCompanyId, ...chunk, ...chunk);
         db.prepare(
           `DELETE FROM tally_vouchers WHERE companyId = ? AND (id IN (${placeholders}) OR masterId IN (${placeholders}) OR voucherNumber IN (${placeholders}))`
-        ).run(resolvedCompanyId, ...deletedIds, ...deletedIds, ...deletedIds);
+        ).run(resolvedCompanyId, ...chunk, ...chunk, ...chunk);
       }
     }
 
@@ -6614,15 +7144,16 @@ export function createApp(dbPath?: string): express.Express {
           alterId = excluded.alterId
       `);
       for (const g of groups) {
-        if (!g.name) continue;
-        const gSlug = String(g.name).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-');
+        const cleanGroupName = cleanTallyString(g.name);
+        if (!cleanGroupName) continue;
+        const gSlug = cleanGroupName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
         const gId = `grp-${resolvedCompanyId}-${gSlug}`;
         grpStmt.run(
           gId,
           resolvedCompanyId,
-          g.name,
-          g.parent || null,
-          (g as any).primaryGroup || null,
+          cleanGroupName,
+          g.parent ? cleanTallyString(g.parent) || null : null,
+          (g as any).primaryGroup ? cleanTallyString((g as any).primaryGroup) || null : null,
           (g as any).isRevenue ? 1 : 0,
           (g as any).isDeemedPositive ? 1 : 0,
           (g as any).alterId || 0
@@ -6638,7 +7169,7 @@ export function createApp(dbPath?: string): express.Express {
 
     if (compRow?.id) {
       if (companyName && typeof companyName === 'string' && companyName.trim()) {
-        const syncedName = companyName.trim();
+        const syncedName = cleanTallyString(companyName);
         db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online', tallyName = ?, name = ? WHERE id = ?").run(now, syncedName, syncedName, compRow.id);
       } else {
         db.prepare("UPDATE companies SET lastSyncedAt = ?, agentStatus = 'online' WHERE id = ?").run(now, compRow.id);
@@ -6647,6 +7178,7 @@ export function createApp(dbPath?: string): express.Express {
     if (defaultTenantId) {
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`lastSeenAt_${defaultTenantId}`, now);
       db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`status_${defaultTenantId}`, 'online');
+      db.prepare('INSERT OR REPLACE INTO agent_state (key, value) VALUES (?, ?)').run(`tallyStatus_${defaultTenantId}`, 'online');
     }
     db.prepare("INSERT OR REPLACE INTO agent_state (key, value) VALUES ('lastSeenAt', ?)").run(now);
     db.exec('COMMIT');
@@ -6655,26 +7187,12 @@ export function createApp(dbPath?: string): express.Express {
       throw syncTxErr;
     }
 
-    const commandKeys = [
+    const commandsToSend = drainAgentCommands([
       `agent_commands_${resolvedCompanyId}`,
       compRow?.tenantId ? `agent_commands_${compRow.tenantId}` : null,
       defaultTenantId ? `agent_commands_${defaultTenantId}` : null,
       'agent_commands_global',
-    ].filter(Boolean) as string[];
-
-    const commandsToSend: any[] = [];
-    for (const cKey of Array.from(new Set(commandKeys))) {
-      const cmdRow = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(cKey) as any;
-      if (cmdRow?.value) {
-        try {
-          const parsed = JSON.parse(cmdRow.value);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            commandsToSend.push(...parsed);
-            db.prepare('DELETE FROM agent_state WHERE key = ?').run(cKey);
-          }
-        } catch {}
-      }
-    }
+    ]);
 
     const tenantCompanies = defaultTenantId
       ? (db.prepare('SELECT id as companyId, name as companyName, tallyName FROM companies WHERE tenantId = ?').all(defaultTenantId) as any[])
@@ -6697,14 +7215,21 @@ export function createApp(dbPath?: string): express.Express {
     });
     } catch (err: any) {
       console.error('PUSH EXCEPTION:', err);
-      return res.status(500).json({ error: err.message, stack: err.stack });
+      return res.status(500).json({ error: 'Sync push failed due to an internal error' });
     }
   });
 
   app.get('/api/groups', (req, res) => {
     const user = getRequestUser(req);
-    const companyId = (req.query.companyId as string) || 'comp-manohar';
-    const groups = db.prepare('SELECT * FROM tally_groups WHERE companyId = ? ORDER BY name ASC').all(companyId);
+    if (!hasPermission(user, 'ledgers.view')) {
+      return res.status(403).json({ error: 'Forbidden: Missing ledgers.view permission' });
+    }
+    const requestedCompanyId = typeof req.query.companyId === 'string' ? req.query.companyId : undefined;
+    const scope = companyScope(user, 'companyId', requestedCompanyId);
+    if (scope.denied) {
+      return res.status(403).json({ error: 'Forbidden: Access denied to company branch' });
+    }
+    const groups = db.prepare(`SELECT * FROM tally_groups WHERE 1=1 ${scope.where} ORDER BY name ASC`).all(...scope.params);
     res.json({ groups });
   });
 
@@ -6875,28 +7400,14 @@ export function createApp(dbPath?: string): express.Express {
       };
     });
 
-    // Check for pending remote commands for this company or tenant
+    // Check for pending remote commands for this company or tenant (deduplicated)
     const targetComp = companyId && companyId !== 'all' ? resolveCompanyForAgent(companyId, undefined, scopedTenantId) : null;
-    const commandKeys = [
+    const commandsToSend = drainAgentCommands([
       companyId && companyId !== 'all' ? `agent_commands_${companyId}` : null,
       targetComp?.tenantId ? `agent_commands_${targetComp.tenantId}` : null,
       scopedTenantId ? `agent_commands_${scopedTenantId}` : null,
       'agent_commands_global',
-    ].filter(Boolean) as string[];
-
-    const commandsToSend: any[] = [];
-    for (const cKey of Array.from(new Set(commandKeys))) {
-      const cmdRow = db.prepare('SELECT value FROM agent_state WHERE key = ?').get(cKey) as any;
-      if (cmdRow?.value) {
-        try {
-          const parsed = JSON.parse(cmdRow.value);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            commandsToSend.push(...parsed);
-            db.prepare('DELETE FROM agent_state WHERE key = ?').run(cKey);
-          }
-        } catch {}
-      }
-    }
+    ]);
     if (commandsToSend.length > 0) {
       res.setHeader('X-Agent-Commands', JSON.stringify(commandsToSend));
     }
@@ -6904,10 +7415,16 @@ export function createApp(dbPath?: string): express.Express {
     res.json([...masterItems, ...challanItems, ...stockJournalItems, ...voucherItems]);
   });
 
+  const VALID_ACK_STATUSES = new Set(['synced', 'failed', 'queued', 'cancelled']);
+
   app.post('/api/sync/ack', (req, res) => {
     const user = getRequestUser(req);
     const agentAuth = resolveAgentAuth(req, user);
-    const { challanId, outboxId, kind, status, failureReason } = req.body;
+    const { challanId, outboxId, kind, status, failureReason } = req.body || {};
+    const normalizedStatus = status === 'delivered' ? 'synced' : (status || 'synced');
+    if (!VALID_ACK_STATUSES.has(normalizedStatus)) {
+      return res.status(400).json({ error: `Invalid ack status: ${String(status)}` });
+    }
     const targetId = challanId || outboxId;
     const existing = targetId ? (db.prepare('SELECT * FROM challans WHERE id = ?').get(targetId) as any) : null;
     if (existing && !agentAuth.isGlobal && agentAuth.tenantId && existing.companyId) {
@@ -6916,34 +7433,56 @@ export function createApp(dbPath?: string): express.Express {
         return res.status(403).json({ error: 'Forbidden: Agent key cannot acknowledge challan of another organization' });
       }
     }
-    const existingOutbox = (outboxId || targetId)
-      ? (db.prepare('SELECT * FROM outbox_items WHERE id = ? OR refId = ?').get(outboxId || targetId, targetId) as any)
-      : null;
-    if (existingOutbox && !agentAuth.isGlobal && agentAuth.tenantId && existingOutbox.companyId) {
-      const comp = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(existingOutbox.companyId) as any;
-      if (comp && comp.tenantId && comp.tenantId !== agentAuth.tenantId) {
-        return res.status(403).json({ error: 'Forbidden: Agent key cannot acknowledge outbox item of another organization' });
-      }
-    }
-    const nextStatus = status || 'synced';
-    if ((!kind || kind === 'challan') && challanId) {
-      db.prepare('UPDATE challans SET status = ?, failureReason = ? WHERE id = ?').run(
-        nextStatus,
-        failureReason || null,
-        challanId
-      );
-    }
     const matchOutboxId = outboxId || targetId;
     const matchRefId = challanId || targetId;
-    if (matchOutboxId || matchRefId) {
-      db.prepare('UPDATE outbox_items SET status = ?, lastError = ? WHERE id = ? OR refId = ?').run(
-        nextStatus,
-        failureReason || null,
-        matchOutboxId,
-        matchRefId
-      );
+    const matchingOutboxRows = (matchOutboxId || matchRefId)
+      ? (db.prepare('SELECT id, companyId FROM outbox_items WHERE id = ? OR refId = ?').all(matchOutboxId, matchRefId) as Array<{ id: string; companyId: string | null }>)
+      : [];
+    if (!agentAuth.isGlobal && agentAuth.tenantId) {
+      for (const ob of matchingOutboxRows) {
+        if (!ob.companyId) continue;
+        const comp = db.prepare('SELECT tenantId FROM companies WHERE id = ?').get(ob.companyId) as any;
+        if (comp && comp.tenantId && comp.tenantId !== agentAuth.tenantId) {
+          return res.status(403).json({ error: 'Forbidden: Agent key cannot acknowledge outbox item of another organization' });
+        }
+      }
     }
-    res.json({ success: true, challanId: targetId, outboxId: outboxId || targetId, status: nextStatus });
+    const effectiveError = normalizedStatus === 'synced' ? null : (failureReason || null);
+    if ((!kind || kind === 'challan') && challanId) {
+      if (!agentAuth.isGlobal && agentAuth.tenantId) {
+        db.prepare('UPDATE challans SET status = ?, failureReason = ? WHERE id = ? AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)').run(
+          normalizedStatus,
+          effectiveError,
+          challanId,
+          agentAuth.tenantId
+        );
+      } else {
+        db.prepare('UPDATE challans SET status = ?, failureReason = ? WHERE id = ?').run(
+          normalizedStatus,
+          effectiveError,
+          challanId
+        );
+      }
+    }
+    if (matchOutboxId || matchRefId) {
+      if (!agentAuth.isGlobal && agentAuth.tenantId) {
+        db.prepare('UPDATE outbox_items SET status = ?, lastError = ? WHERE (id = ? OR refId = ?) AND companyId IN (SELECT id FROM companies WHERE tenantId = ?)').run(
+          normalizedStatus,
+          effectiveError,
+          matchOutboxId,
+          matchRefId,
+          agentAuth.tenantId
+        );
+      } else {
+        db.prepare('UPDATE outbox_items SET status = ?, lastError = ? WHERE id = ? OR refId = ?').run(
+          normalizedStatus,
+          effectiveError,
+          matchOutboxId,
+          matchRefId
+        );
+      }
+    }
+    res.json({ success: true, challanId: targetId, outboxId: outboxId || targetId, status: normalizedStatus });
   });
 
   // 16b. Onboarding 1-Click Sample Demo Mode
@@ -7030,28 +7569,35 @@ export function createApp(dbPath?: string): express.Express {
   // 17. Database Backups
   app.get('/api/backup/json', (req, res) => {
     const user = getRequestUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Unauthorized: Valid authentication token required' });
+    }
     const tables = [
       'companies',
       'users',
       'parties',
       'bills',
       'ledger_lines',
+      'tally_vouchers',
+      'tally_groups',
       'godowns',
       'stock_items',
       'stock_balances',
       'challans',
       'outbox_items',
       'tasks',
+      'notifications',
       'notebooks',
       'reminder_rules',
       'reminder_messages',
       'reminder_replies',
+      'sync_batches',
       'activities',
     ];
     const backup: Record<string, any[]> = {};
     for (const table of tables) {
       try {
-        if (!user || user.role === 'dev') {
+        if (user.role === 'dev' && !user.scopedByDevHeader) {
           const rows = db.prepare(`SELECT * FROM ${table}`).all() as any[];
           backup[table] = table === 'users' ? rows.map(({ pin: _p, ...u }) => u) : rows;
         } else {
@@ -7060,7 +7606,21 @@ export function createApp(dbPath?: string): express.Express {
           if (['companies', 'users', 'parties', 'reminder_rules', 'activities'].includes(table)) {
             const rows = db.prepare(`SELECT * FROM ${table} WHERE tenantId = ?`).all(tenantId) as any[];
             backup[table] = table === 'users' ? rows.map(({ pin: _p, ...u }) => u) : rows;
-          } else if (['bills', 'ledger_lines', 'godowns', 'stock_items', 'challans', 'outbox_items', 'tasks', 'notebooks', 'reminder_messages'].includes(table)) {
+          } else if ([
+            'bills',
+            'ledger_lines',
+            'tally_vouchers',
+            'tally_groups',
+            'godowns',
+            'stock_items',
+            'challans',
+            'outbox_items',
+            'tasks',
+            'notifications',
+            'notebooks',
+            'reminder_messages',
+            'sync_batches',
+          ].includes(table)) {
             backup[table] = db.prepare(`SELECT * FROM ${table} WHERE companyId IN (SELECT id FROM companies WHERE tenantId = ?)`).all(tenantId);
           } else if (table === 'stock_balances') {
             backup[table] = db.prepare(`SELECT * FROM stock_balances WHERE itemId IN (SELECT id FROM stock_items WHERE companyId IN (SELECT id FROM companies WHERE tenantId = ?))`).all(tenantId);
@@ -7093,8 +7653,9 @@ export function createApp(dbPath?: string): express.Express {
         return res.download(snapPath, `manohar-database-${dateStr}.sqlite`);
       }
     } catch {}
-    const dbFile = process.env.DB_PATH || 'manohar.sqlite';
-    if (fs.existsSync(dbFile)) {
+    const dbFile = resolvedDbPath;
+    if (dbFile !== ':memory:' && fs.existsSync(dbFile)) {
+      try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch {}
       const dateStr = new Date().toISOString().slice(0, 10);
       res.download(dbFile, `manohar-database-${dateStr}.sqlite`);
     } else {
@@ -7127,6 +7688,7 @@ export function createApp(dbPath?: string): express.Express {
       try {
         db.prepare(`VACUUM INTO ?`).run(targetPath);
       } catch {
+        try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch {}
         if (fs.existsSync(resolvedDbPath)) {
           fs.copyFileSync(resolvedDbPath, targetPath);
         }
@@ -7158,8 +7720,9 @@ export function createApp(dbPath?: string): express.Express {
     };
   }
 
-  // Automatic snapshot on interval (every 24h, non-blocking)
-  if (resolvedDbPath !== ':memory:') {
+  // Automatic snapshot on interval (every 24h, non-blocking, guarded against duplicate timers)
+  if (resolvedDbPath !== ':memory:' && process.env.NODE_ENV !== 'test' && !snapshotSchedulerStarted) {
+    snapshotSchedulerStarted = true;
     try {
       createDatabaseSnapshot();
     } catch (e) {
@@ -7176,10 +7739,10 @@ export function createApp(dbPath?: string): express.Express {
   }
 
   // Short-lived PDF export cache so mobile WebViews (including legacy APKs without saveBase64Pdf)
-  // can download generated PDFs via a standard HTTPS URL instead of failing on blob: URIs.
+  // can download generated PDFs via a signed opaque short-lived URL instead of leaking session JWTs.
   const pdfExportCache = new Map<
     string,
-    { buffer: Buffer; fileName: string; tenantId: string; expiresAt: number }
+    { buffer: Buffer; fileName: string; tenantId: string; downloadToken: string; expiresAt: number }
   >();
   const prunePdfExports = () => {
     const now = Date.now();
@@ -7206,6 +7769,9 @@ export function createApp(dbPath?: string): express.Express {
     if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
       return res.status(400).json({ error: 'Invalid or oversized PDF payload (max 15 MB)' });
     }
+    if (buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      return res.status(400).json({ error: 'Payload is not a valid PDF document' });
+    }
 
     const rawName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'Document.pdf';
     const sanitized = rawName.replace(/[^a-zA-Z0-9._-]/g, '-');
@@ -7213,30 +7779,36 @@ export function createApp(dbPath?: string): express.Express {
 
     prunePdfExports();
     const id = crypto.randomBytes(16).toString('hex');
+    const downloadToken = crypto.randomBytes(24).toString('hex');
     pdfExportCache.set(id, {
       buffer,
       fileName: safeName,
       tenantId: user.tenantId,
+      downloadToken,
       expiresAt: Date.now() + 5 * 60 * 1000,
     });
 
-    const authHeader = req.headers.authorization;
-    const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const downloadUrl = `/api/pdf-export/${id}${bearer ? `?token=${encodeURIComponent(bearer)}` : ''}`;
+    const downloadUrl = `/api/pdf-export/${id}?dl=${downloadToken}`;
     res.json({ id, fileName: safeName, downloadUrl });
   });
 
   app.get('/api/pdf-export/:id', (req, res) => {
-    const user = getRequestUser(req);
-    if (!user) return res.status(401).json({ error: 'Unauthorized' });
-
     prunePdfExports();
     const entry = pdfExportCache.get(req.params.id);
-    if (!entry) {
+    const dlParam = typeof req.query.dl === 'string' ? req.query.dl : '';
+    const hasValidOpaqueToken = Boolean(entry && dlParam && timingSafeEqualStr(dlParam, entry.downloadToken));
+
+    if (!hasValidOpaqueToken) {
+      const user = getRequestUser(req);
+      if (!user) return res.status(401).json({ error: 'Unauthorized' });
+      if (!entry) {
+        return res.status(404).json({ error: 'PDF link expired or not found' });
+      }
+      if (user.role !== 'dev' && entry.tenantId !== user.tenantId) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+    } else if (!entry) {
       return res.status(404).json({ error: 'PDF link expired or not found' });
-    }
-    if (user.role !== 'dev' && entry.tenantId !== user.tenantId) {
-      return res.status(403).json({ error: 'Forbidden' });
     }
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -7255,7 +7827,8 @@ export function createApp(dbPath?: string): express.Express {
       const snap = createDatabaseSnapshot();
       res.json({ success: true, ...snap });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to create database snapshot' });
+      console.error('[Backup] Snapshot creation failed:', err);
+      res.status(500).json({ error: 'Failed to create database snapshot' });
     }
   });
 
@@ -7279,7 +7852,8 @@ export function createApp(dbPath?: string): express.Express {
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       res.json(files);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to list snapshots' });
+      console.error('[Backup] Snapshot listing failed:', err);
+      res.status(500).json({ error: 'Failed to list snapshots' });
     }
   });
 
@@ -7289,6 +7863,9 @@ export function createApp(dbPath?: string): express.Express {
       return res.status(403).json({ error: 'Forbidden: Only Dev super admin can download raw multi-tenant snapshot files' });
     }
     const safeFilename = path.basename(req.params.filename);
+    if (!/^manohar-snapshot-[a-zA-Z0-9_-]+\.sqlite$/.test(safeFilename)) {
+      return res.status(400).json({ error: 'Invalid snapshot filename' });
+    }
     const filePath = path.join(backupDir, safeFilename);
     if (fs.existsSync(filePath)) {
       res.download(filePath, safeFilename);
@@ -7321,6 +7898,19 @@ export function createApp(dbPath?: string): express.Express {
       res.sendFile(path.join(webDistPath, 'index.html'));
     });
   }
+
+  // Global Express Error Handler (never leak stack traces or internal details to clients)
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as any).status === 400)) {
+      return res.status(400).json({ error: 'Invalid JSON request payload' });
+    }
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({ error: 'Request payload too large' });
+    }
+    console.error('[Manohar Server] Unhandled error:', err);
+    return res.status(err?.statusCode || err?.status || 500).json({ error: 'Internal server error' });
+  });
 
   return app;
 }
