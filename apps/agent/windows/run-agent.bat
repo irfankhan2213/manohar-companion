@@ -33,10 +33,24 @@ exit /b 1
 if not "%~1"=="" (
     if /i "%~1"=="start" goto START_CLI
     if /i "%~1"=="sync" goto SYNC_CLI
+    if /i "%~1"=="status" goto STATUS_CLI
     "%NODE_BIN%" tally-agent.mjs %*
     exit /b !errorlevel!
 )
 goto MENU
+
+:STATUS_CLI
+:STATUS_CLI_LOOP
+"%NODE_BIN%" tally-agent.mjs %*
+if !errorlevel! equ 42 (
+    echo.
+    echo =====================================================================
+    echo  [OTA UPDATE] Agent bundle was updated! Checking status with new version...
+    echo =====================================================================
+    timeout /t 2 /nobreak >nul 2>&1
+    goto STATUS_CLI_LOOP
+)
+exit /b !errorlevel!
 
 :START_CLI
 :DAEMON_CLI_LOOP
@@ -79,6 +93,7 @@ echo   [6] Reset Sync Counter (Re-sync all data from scratch)
 echo   [7] Exit
 echo.
 echo =====================================================================
+set "choice="
 set /p choice="Select an option (1-7): "
 
 if "%choice%"=="1" goto STATUS
@@ -94,7 +109,16 @@ goto MENU
 cls
 echo Checking system status...
 echo.
+:STATUS_LOOP
 "%NODE_BIN%" tally-agent.mjs status
+if !errorlevel! equ 42 (
+    echo.
+    echo =====================================================================
+    echo  [OTA UPDATE] Agent bundle was updated! Checking status with new version...
+    echo =====================================================================
+    timeout /t 2 /nobreak >nul 2>&1
+    goto STATUS_LOOP
+)
 echo.
 pause
 goto MENU
@@ -142,6 +166,8 @@ echo =====================================================================
 echo Open your Web App -> Settings -> Desktop Tally Agent.
 echo Click "Generate New" next to Pairing Code.
 echo.
+set "p_code="
+set "p_url="
 set /p p_code="Enter 6-digit Pairing Code: "
 if "%p_code%"=="" (
     echo Pairing code cannot be empty.
@@ -149,9 +175,11 @@ if "%p_code%"=="" (
     goto MENU
 )
 set /p p_url="Enter Cloud URL [or press Enter to keep default/current]: "
-set CMD="%NODE_BIN%" tally-agent.mjs pair %p_code%
-if not "%p_url%"=="" set CMD=!CMD! --cloud=%p_url%
-!CMD!
+if "%p_url%"=="" (
+    "%NODE_BIN%" tally-agent.mjs pair "%p_code%"
+) else (
+    "%NODE_BIN%" tally-agent.mjs pair "%p_code%" "--cloud=%p_url%"
+)
 echo.
 pause
 goto MENU
@@ -164,22 +192,22 @@ echo =====================================================================
 echo Default Cloud: https://manohar.evolveexpert.com
 echo Default Tally: http://127.0.0.1:25853
 echo.
-set /p c_url="Enter Cloud URL [or press Enter to keep default]: "
-set /p c_comp="Enter Company ID: "
-set /p c_key="Enter Agent Secret Key [or press Enter for default]: "
-set /p c_tally="Enter Tally XML URL [or press Enter for http://127.0.0.1:25853]: "
+set "c_url="
+set "c_comp="
+set "c_key="
+set "c_tally="
+set /p c_url="Enter Cloud URL [or press Enter to keep current]: "
+set /p c_comp="Enter Company ID [or press Enter to keep current]: "
+set /p c_key="Enter Agent Secret Key [or press Enter to keep current]: "
+set /p c_tally="Enter Tally XML URL [or press Enter to keep current]: "
 
-set CMD="%NODE_BIN%" tally-agent.mjs config
-if not "%c_url%"=="" set CMD=!CMD! --cloud=%c_url%
-if not "%c_comp%"=="" set CMD=!CMD! --company=%c_comp%
-if not "%c_key%"=="" set CMD=!CMD! --key=%c_key%
-if not "%c_tally%"=="" (
-    set CMD=!CMD! --tally=%c_tally%
-) else (
-    set CMD=!CMD! --tally=http://127.0.0.1:25853
-)
+set "CFG_ARGS="
+if not "%c_url%"=="" set "CFG_ARGS=!CFG_ARGS! "--cloud=%c_url%""
+if not "%c_comp%"=="" set "CFG_ARGS=!CFG_ARGS! "--company=%c_comp%""
+if not "%c_key%"=="" set "CFG_ARGS=!CFG_ARGS! "--key=%c_key%""
+if not "%c_tally%"=="" set "CFG_ARGS=!CFG_ARGS! "--tally=%c_tally%""
 
-!CMD!
+"%NODE_BIN%" tally-agent.mjs config !CFG_ARGS!
 echo.
 pause
 goto MENU
@@ -189,6 +217,7 @@ cls
 echo WARNING: This will reset the AlterID counter to 0.
 echo The next sync will re-read all ledgers, bills, and stock from Tally.
 echo.
+set "confirm="
 set /p confirm="Are you sure? (Y/N): "
 if /i "%confirm%"=="Y" (
     "%NODE_BIN%" tally-agent.mjs reset

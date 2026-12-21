@@ -42,9 +42,10 @@ if %errorlevel% equ 0 (
 echo [2/3] Adding shortcut to Windows Startup folder...
 set "STARTUP_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
 set "SHORTCUT_PATH=%STARTUP_DIR%\ManoharTallySync.lnk"
+set "AGENT_DIR=%~dp0"
 if exist "%STARTUP_DIR%" (
     if exist "%STARTUP_DIR%\ManoharTallySync.vbs" del /f /q "%STARTUP_DIR%\ManoharTallySync.vbs" >nul 2>&1
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%SHORTCUT_PATH%'); $s.TargetPath = '%VBS_PATH%'; $s.WorkingDirectory = '%~dp0'; $s.Save()" >nul 2>&1
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:SHORTCUT_PATH); $s.TargetPath = $env:VBS_PATH; $s.WorkingDirectory = $env:AGENT_DIR; $s.Save()" >nul 2>&1
     if exist "%SHORTCUT_PATH%" (
         echo [OK] Startup shortcut created in Windows Startup folder!
     ) else (
@@ -52,8 +53,9 @@ if exist "%STARTUP_DIR%" (
     )
 )
 
-:: 4. Immediately launch background watchdog
+:: 4. Stop any previous agent/watchdog instance and launch fresh background watchdog
 echo [3/3] Starting background sync agent right now...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*watchdog.bat*' -or $_.CommandLine -like '*run-silent.vbs*' -or $_.CommandLine -like '*tally-agent.mjs*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 wscript.exe "%VBS_PATH%"
 
 echo.

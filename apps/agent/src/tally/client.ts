@@ -67,23 +67,80 @@ interface TallyHttpError extends Error {
   code?: string;
 }
 
+export function decodeChunkedBody(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  const out: Buffer[] = [];
+  let offset = 0;
+  let decodedAny = false;
+  while (offset < buf.length) {
+    let lineEnd = buf.indexOf('\r\n', offset);
+    let lineSepLen = 2;
+    const lfEnd = buf.indexOf('\n', offset);
+    if (lineEnd === -1 || (lfEnd !== -1 && lfEnd < lineEnd)) {
+      lineEnd = lfEnd;
+      lineSepLen = 1;
+    }
+    if (lineEnd === -1) {
+      return decodedAny ? Buffer.concat(out) : buf;
+    }
+    const sizeLine = buf.subarray(offset, lineEnd).toString('latin1').trim();
+    const hexPart = sizeLine.split(';')[0]?.trim() || '';
+    if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
+      return decodedAny ? Buffer.concat(out) : buf;
+    }
+    const chunkSize = parseInt(hexPart, 16);
+    offset = lineEnd + lineSepLen;
+    if (chunkSize === 0) {
+      decodedAny = true;
+      break;
+    }
+    const available = buf.length - offset;
+    if (available <= 0) break;
+    const take = Math.min(chunkSize, available);
+    out.push(buf.subarray(offset, offset + take));
+    decodedAny = true;
+    offset += take;
+    if (offset + 1 < buf.length && buf[offset] === 0x0d && buf[offset + 1] === 0x0a) {
+      offset += 2;
+    } else if (offset < buf.length && buf[offset] === 0x0a) {
+      offset += 1;
+    }
+  }
+  return decodedAny ? Buffer.concat(out) : buf;
+}
+
 export function decodeTallyXmlBuffer(buf: Buffer): string {
   if (buf.length === 0) return '';
   let text: string;
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    text = buf.subarray(2).toString('utf16le');
+    const evenLen = (buf.length - 2) & ~1;
+    text = buf.subarray(2, 2 + evenLen).toString('utf16le');
   } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.from(buf.subarray(2));
+    const evenLen = (buf.length - 2) & ~1;
+    const swapped = Buffer.from(buf.subarray(2, 2 + evenLen));
     swapped.swap16();
     text = swapped.toString('utf16le');
   } else if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
     text = buf.subarray(3).toString('utf8');
-  } else if (buf.length >= 2 && buf[0] === 0x3c && buf[1] === 0x00) {
-    text = buf.toString('utf16le');
+  } else if (
+    buf.length >= 2 &&
+    buf[1] === 0x00 &&
+    (buf[0] === 0x3c ||
+      (buf.length >= 4 &&
+        buf[3] === 0x00 &&
+        (buf[0] === 0x0d || buf[0] === 0x0a || buf[0] === 0x20 || buf[0] === 0x09)))
+  ) {
+    const evenLen = buf.length & ~1;
+    text = buf.subarray(0, evenLen).toString('utf16le');
+  } else if (buf.length >= 2 && buf[0] === 0x00 && buf[1] === 0x3c) {
+    const evenLen = buf.length & ~1;
+    const swapped = Buffer.from(buf.subarray(0, evenLen));
+    swapped.swap16();
+    text = swapped.toString('utf16le');
   } else {
     text = buf.toString('utf8');
   }
-  return text.replace(/\0+$/g, '');
+  return text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '');
 }
 
 export function extractCompleteEnvelope(text: string): string | null {
@@ -134,15 +191,32 @@ export async function postXmlNativeHttp(
     let timedOut = false;
     const chunks: Buffer[] = [];
 
-    const finishResolve = (value: string) => {
+    let overallTimer: ReturnType<typeof setTimeout> | null = null;
+    let reqRef: http.ClientRequest | null = null;
+
+    const cleanup = (destroyReq: boolean = false) => {
+      if (overallTimer) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
+      if (destroyReq && reqRef && !reqRef.destroyed) {
+        try {
+          reqRef.destroy();
+        } catch {}
+      }
+    };
+
+    const finishResolve = (value: string, prematureRecovery: boolean = false) => {
       if (settled) return;
       settled = true;
+      cleanup(prematureRecovery);
       resolve(value);
     };
 
     const finishReject = (err: TallyHttpError) => {
       if (settled) return;
       settled = true;
+      cleanup(true);
       reject(err);
     };
 
@@ -156,12 +230,14 @@ export async function postXmlNativeHttp(
           console.warn(
             `[TallyClient] Recovered complete XML envelope after premature socket close (${totalBuf.length} bytes)`
           );
-          finishResolve(recovered);
+          finishResolve(recovered, true);
           return;
         }
       }
-      const lowerMsg = baseMsg.toLowerCase();
-      const lowerCode = String(code || '').toLowerCase();
+      const effectiveMsg = timedOut ? `Request timed out after ${timeoutMs}ms` : baseMsg;
+      const effectiveCode = timedOut ? 'ETIMEDOUT' : code;
+      const lowerMsg = effectiveMsg.toLowerCase();
+      const lowerCode = String(effectiveCode || '').toLowerCase();
       const isFramingOrStreamError =
         !timedOut &&
         (headersReceived ||
@@ -175,14 +251,14 @@ export async function postXmlNativeHttp(
           lowerMsg.includes('parse error') ||
           lowerMsg.includes('hpe_'));
       finishReject(
-        makeTallyHttpError(baseMsg, {
+        makeTallyHttpError(effectiveMsg, {
           connectedAndResponded: headersReceived || totalBuf.length > 0,
           isFramingOrStreamError,
           isTimeout: timedOut,
           statusCode,
           bytesReceived: totalBuf.length,
           contentLength,
-          code,
+          code: effectiveCode,
         })
       );
     };
@@ -246,11 +322,17 @@ export async function postXmlNativeHttp(
         });
       }
     );
+    reqRef = req;
 
-    req.on('timeout', () => {
+    const triggerTimeout = () => {
+      if (settled || timedOut) return;
       timedOut = true;
       req.destroy(Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { name: 'AbortError', code: 'ETIMEDOUT' }));
-    });
+    };
+
+    // Wall-clock deadline guards against trickle/stalled responses where socket idle timeout resets
+    overallTimer = setTimeout(triggerTimeout, Math.max(timeoutMs + 2000, Math.round(timeoutMs * 1.5)));
+    req.on('timeout', triggerTimeout);
 
     req.on('error', (err: any) => {
       if (err?.name === 'AbortError') {
@@ -304,19 +386,26 @@ export async function postXmlRawTcp(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (!socket.destroyed) {
+        try {
+          socket.destroy();
+        } catch {}
+      }
 
       const rawBuf = Buffer.concat(chunks);
       if (rawBuf.length === 0) {
-        const msg = socketErr?.message
-          ? `raw TCP failed: ${socketErr.message}`
-          : `raw TCP received 0 bytes`;
+        const msg = timedOut
+          ? `Request timed out after ${timeoutMs}ms`
+          : socketErr?.message
+            ? `raw TCP failed: ${socketErr.message}`
+            : `raw TCP received 0 bytes`;
         reject(
           makeTallyHttpError(msg, {
             connectedAndResponded: false,
             isFramingOrStreamError: !timedOut,
             isTimeout: timedOut,
             bytesReceived: 0,
-            code: socketErr?.code,
+            code: timedOut ? 'ETIMEDOUT' : socketErr?.code,
           })
         );
         return;
@@ -330,13 +419,15 @@ export async function postXmlRawTcp(
       }
 
       let statusCode: number | undefined;
-      let bodyBufOut = rawBuf;
+      let isChunked = false;
+      let bodyBufOut: Buffer = rawBuf;
       if (sepIdx !== -1) {
         const headerText = rawBuf.subarray(0, sepIdx).toString('latin1');
         const firstLine = headerText.split(/\r?\n/)[0] || '';
         const statusMatch = firstLine.match(/^HTTP\/\d+\.\d+\s+(\d{3})/i);
         if (statusMatch && statusMatch[1]) {
           statusCode = parseInt(statusMatch[1], 10);
+          isChunked = /^transfer-encoding\s*:\s*[^\r\n]*chunked/im.test(headerText);
           bodyBufOut = rawBuf.subarray(sepIdx + sepLen);
         }
       }
@@ -351,6 +442,10 @@ export async function postXmlRawTcp(
           })
         );
         return;
+      }
+
+      if (isChunked) {
+        bodyBufOut = decodeChunkedBody(bodyBufOut);
       }
 
       const decoded = decodeTallyXmlBuffer(bodyBufOut);
@@ -516,9 +611,16 @@ export function matchFuzzyCompanyName(requestedName: string | undefined, activeC
     }
   }
   for (const cand of activeCompanies) {
-    const candNorm = normalizeTallyCompanyName(cand);
-    if (candNorm === reqNorm || candNorm.includes(reqNorm) || reqNorm.includes(candNorm)) {
+    if (normalizeTallyCompanyName(cand) === reqNorm) {
       return cand;
+    }
+  }
+  if (reqNorm.length >= 3) {
+    for (const cand of activeCompanies) {
+      const candNorm = normalizeTallyCompanyName(cand);
+      if (candNorm.length >= 3 && (candNorm.includes(reqNorm) || reqNorm.includes(candNorm))) {
+        return cand;
+      }
     }
   }
   return requestedName;
@@ -592,9 +694,18 @@ export class TallyClient {
       addPort(p);
     }
 
+    let baseProtocol = 'http:';
+    let baseHost = '127.0.0.1';
+    try {
+      const parsedUrl = new URL(this.url);
+      baseProtocol = parsedUrl.protocol || 'http:';
+      const h = parsedUrl.hostname;
+      baseHost = !h || h === 'localhost' ? '127.0.0.1' : h;
+    } catch {}
+
     const probeXml = buildOpenCompaniesQuery();
     const probe = async (port: number): Promise<string | null> => {
-      const candidateUrl = `http://127.0.0.1:${port}`;
+      const candidateUrl = `${baseProtocol}//${baseHost}:${port}`;
       if (globalThis.fetch !== NATIVE_FETCH) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 800);
@@ -825,7 +936,12 @@ export class TallyClient {
       if (openList.length > 0) {
         return openList;
       }
-    } catch {}
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('Cannot reach Tally')) {
+        return [];
+      }
+    }
     try {
       const xml = await this.postXml(buildCompanyInfoQuery(), false);
       const active = parseCompanyInfoResponse(xml);
@@ -921,7 +1037,8 @@ export class TallyClient {
     const fetchWindowWithBisect = async (
       vType: string,
       fromDate?: string,
-      toDate?: string
+      toDate?: string,
+      zeroByteDepth: number = 0
     ): Promise<void> => {
       try {
         const res = await this.getAllVouchers(minAlterId, companyName, fromDate, toDate, vType);
@@ -935,23 +1052,37 @@ export class TallyClient {
         }
       } catch (error: any) {
         const errMsg = String(error?.message || error || '');
+        const lowerErr = errMsg.toLowerCase();
+        const isHardNonBisectable =
+          lowerErr.includes('econnrefused') ||
+          lowerErr.includes('enotfound') ||
+          lowerErr.includes('svcurrentcompany') ||
+          lowerErr.includes('lineerror') ||
+          /status\s*=\s*[45]\d\d/.test(lowerErr) ||
+          /responded with status\s+[45]\d\d/.test(lowerErr);
+        const isZeroByte = errMsg.includes('bytes=0') || errMsg.includes('0 bytes');
+        const isTimeout = lowerErr.includes('timed out') || lowerErr.includes('etimedout');
+        const isInterrupted = errMsg.includes('Tally HTTP response interrupted');
         const shouldBisect =
           !this.mock &&
           globalThis.fetch === NATIVE_FETCH &&
-          errMsg.includes('Tally HTTP response interrupted') &&
-          !errMsg.includes('bytes=0') &&
-          !errMsg.includes('0 bytes');
+          !isHardNonBisectable &&
+          ((isInterrupted && (!isZeroByte || zeroByteDepth < 2)) || (isTimeout && zeroByteDepth < 2));
         const halves = shouldBisect && fromDate && toDate ? splitDateRange(fromDate, toDate) : null;
         if (halves) {
           console.warn(
             `[TallyClient] Bisecting ${vType} window ${fromDate}-${toDate} after error: ${errMsg}`
           );
           await new Promise((r) => setTimeout(r, 250));
-          await fetchWindowWithBisect(vType, halves[0].fromDate, halves[0].toDate);
-          await fetchWindowWithBisect(vType, halves[1].fromDate, halves[1].toDate);
+          const nextZeroDepth = isZeroByte || isTimeout ? zeroByteDepth + 1 : 0;
+          await fetchWindowWithBisect(vType, halves[0].fromDate, halves[0].toDate, nextZeroDepth);
+          await fetchWindowWithBisect(vType, halves[1].fromDate, halves[1].toDate, nextZeroDepth);
           return;
         }
-        throw new Error(`Voucher export failed for ${vType} (${fromDate ?? 'start'}–${toDate ?? 'end'})`, { cause: error });
+        throw new Error(
+          `Voucher export failed for ${vType} (${fromDate ?? 'start'}–${toDate ?? 'end'}): ${errMsg}`,
+          { cause: error }
+        );
       }
     };
 
