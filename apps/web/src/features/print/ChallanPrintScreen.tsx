@@ -13,6 +13,7 @@ import {
   shareElementAsPdf,
   isLegacyAndroidCompanionApp,
 } from '../../utils/printUtils.js';
+import { formatSafeFileName } from '../../utils/syncStatus.js';
 
 export const ChallanPrintScreen: React.FC = () => {
   const { id = '' } = useParams<{ id: string }>();
@@ -21,7 +22,7 @@ export const ChallanPrintScreen: React.FC = () => {
   const { showToast } = useToast();
   const [isGeneratingPdf, setIsGeneratingPdf] = React.useState(false);
 
-  const { data: challan, isLoading } = useQuery({
+  const { data: challan, isLoading, isError, refetch } = useQuery({
     queryKey: ['challan', id],
     queryFn: () => api.challans.get(id),
   });
@@ -45,7 +46,7 @@ export const ChallanPrintScreen: React.FC = () => {
   });
   const stockMap = new Map(stockItems.map((s) => [s.id, s]));
 
-  if (isLoading || !challan) {
+  if (isLoading) {
     return (
       <div className="p-10 text-center text-label-2 text-subhead">
         Loading printable challan...
@@ -53,7 +54,26 @@ export const ChallanPrintScreen: React.FC = () => {
     );
   }
 
-  const getLineHsn = (line: typeof challan.lines[0]) =>
+  if (isError || !challan) {
+    return (
+      <div className="p-10 text-center flex flex-col items-center gap-3 text-label-2 text-subhead">
+        <span>{isError ? 'Could not load printable challan.' : 'Challan not found.'}</span>
+        <div className="flex items-center gap-2">
+          {isError && (
+            <Button variant="tinted" size="small" onClick={() => refetch()}>
+              Retry
+            </Button>
+          )}
+          <Button variant="tinted" size="small" onClick={() => navigate('/challans')}>
+            Back to Challans
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const lines = Array.isArray(challan.lines) ? challan.lines : [];
+  const getLineHsn = (line: typeof lines[0]) =>
     line.hsnCode || stockMap.get(line.itemId)?.hsnCode || '—';
   const { subtotal: subtotalPaise, gst: totalGstPaise, roundOff: roundOffPaise, total: grandTotalPaise } = getChallanTotals(challan);
 
@@ -64,7 +84,7 @@ export const ChallanPrintScreen: React.FC = () => {
       ? 'PURCHASE VOUCHER'
       : 'DELIVERY CHALLAN';
 
-  const safeFileName = `${challan.number.replace(/[^a-zA-Z0-9-_]/g, '-')}-${challan.date}`;
+  const safeFileName = formatSafeFileName(`${challan.number}-${challan.date}`, 'Challan');
 
   // Print via Android Native PrintManager or browser window.print()
   const handlePrint = () => {
@@ -108,7 +128,7 @@ export const ChallanPrintScreen: React.FC = () => {
         printRef.current,
         safeFileName,
         `Delivery Challan - ${challan.number}`,
-        `Delivery Challan ${challan.number} from Manohar Traders`
+        `Delivery Challan ${challan.number} from ${company?.name || 'Manohar Traders'}`
       );
     } catch (err: any) {
       console.error('PDF share failed:', err);
@@ -286,7 +306,7 @@ export const ChallanPrintScreen: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-300">
-              {challan.lines.map((line, idx) => {
+              {lines.map((line, idx) => {
                 const lineAmt = getChallanLineAmount(challan, line);
                 return (
                   <tr key={idx} className="text-xs">
@@ -312,13 +332,13 @@ export const ChallanPrintScreen: React.FC = () => {
                       {lineAmt === undefined ? '—' : formatRate(line.rate, { symbol: false })}
                     </td>
                     <td className="py-2.5 px-3 text-right font-semibold font-mono">
-                      {lineAmt === undefined ? '—' : formatINR(lineAmt, { symbol: false })}
+                      {lineAmt === undefined ? '—' : formatINR(lineAmt, { symbol: false, showDecimals: 'auto' })}
                     </td>
                   </tr>
                 );
               })}
               {/* Fill remaining empty rows to keep uniform height */}
-              {Array.from({ length: Math.max(0, 4 - challan.lines.length) }).map((_, i) => (
+              {Array.from({ length: Math.max(0, 4 - lines.length) }).map((_, i) => (
                 <tr key={`empty-${i}`} className="text-xs h-8">
                   <td className="border-r border-black"></td>
                   <td className="border-r border-black"></td>
@@ -356,14 +376,14 @@ export const ChallanPrintScreen: React.FC = () => {
               <div className="flex justify-between py-1">
                 <span className="text-gray-600">Subtotal:</span>
                 <span className="font-mono font-semibold">
-                  {subtotalPaise === undefined ? 'Unavailable' : formatINR(subtotalPaise)}
+                  {subtotalPaise === undefined ? 'Unavailable' : formatINR(subtotalPaise, { showDecimals: 'auto' })}
                 </span>
               </div>
               {totalGstPaise > 0 && (
                 <div className="flex justify-between py-1">
                   <span className="text-gray-600">GST:</span>
                   <span className="font-mono font-semibold">
-                    {formatINR(totalGstPaise)}
+                    {formatINR(totalGstPaise, { showDecimals: 'auto' })}
                   </span>
                 </div>
               )}
@@ -372,14 +392,14 @@ export const ChallanPrintScreen: React.FC = () => {
                   <span className="text-gray-600">Round Off:</span>
                   <span className="font-mono font-semibold">
                     {roundOffPaise > 0
-                      ? `(+) ${formatINR(roundOffPaise)}`
-                      : `(-) ${formatINR(Math.abs(roundOffPaise))}`}
+                      ? `(+) ${formatINR(roundOffPaise, { showDecimals: true })}`
+                      : `(-) ${formatINR(Math.abs(roundOffPaise), { showDecimals: true })}`}
                   </span>
                 </div>
               )}
               <div className="flex justify-between pt-1.5 font-bold text-sm">
                 <span>Grand Total:</span>
-                <span className="font-mono">{grandTotalPaise === undefined ? 'Unavailable' : formatINR(grandTotalPaise)}</span>
+                <span className="font-mono">{grandTotalPaise === undefined ? 'Unavailable' : formatINR(grandTotalPaise, { showDecimals: 'auto' })}</span>
               </div>
             </div>
           </div>

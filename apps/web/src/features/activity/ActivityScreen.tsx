@@ -13,13 +13,14 @@ import {
   Monitor,
   Cpu,
 } from 'lucide-react';
-import { ActivityEvent } from '@saas/shared';
+import { ActivityEvent, getTodayIST } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
 import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
 import { SegmentedControl } from '../../components/ui/SegmentedControl.js';
 import { Badge } from '../../components/ui/badge.js';
+import { Button } from '../../components/ui/Button.js';
 
 type ActivityFilter = 'all' | 'sync' | 'challans' | 'reminders' | 'stock' | 'logins';
 type DeviceFilter = 'all' | 'iPhone' | 'Android' | 'Desktop' | 'Agent';
@@ -31,7 +32,7 @@ export const ActivityScreen: React.FC = () => {
   const [activeFilter, setActiveFilter] = useState<ActivityFilter>('all');
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('all');
 
-  const { data: activities = [], isLoading } = useQuery({
+  const { data: activities = [], isLoading, isError, refetch } = useQuery({
     queryKey: ['activity', currentCompanyId],
     queryFn: () => api.activity.list(currentCompanyId),
   });
@@ -63,9 +64,16 @@ export const ActivityScreen: React.FC = () => {
     return true;
   });
 
-  // Group by date (Today vs Earlier — supports both live current date and seeded demo date)
-  const todayIsoPrefix = new Date().toISOString().slice(0, 10);
-  const isTodayEvent = (at: string) => at.startsWith(todayIsoPrefix);
+  // Group by date (Today vs Earlier in IST)
+  const todayIsoPrefix = getTodayIST();
+  const isTodayEvent = (at: string) => {
+    const parsed = new Date(at);
+    if (!Number.isNaN(parsed.getTime())) {
+      const istDate = new Date(parsed.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
+      return istDate === todayIsoPrefix;
+    }
+    return at.startsWith(todayIsoPrefix);
+  };
   const todayActs = filteredActivities.filter((a) => isTodayEvent(a.at));
   const earlierActs = filteredActivities.filter((a) => !isTodayEvent(a.at));
 
@@ -182,6 +190,18 @@ export const ActivityScreen: React.FC = () => {
       {isLoading ? (
         <div className="p-8 text-center text-label-2 text-subhead animate-pulse">
           Loading audit activities...
+        </div>
+      ) : isError ? (
+        <div
+          role="alert"
+          className="bg-surface rounded-ios-card p-8 border border-separator/40 text-center flex flex-col items-center justify-center gap-3"
+        >
+          <p className="text-subhead font-semibold text-danger">
+            Could not load activity log.
+          </p>
+          <Button variant="tinted" size="small" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       ) : filteredActivities.length === 0 ? (
         <div className="bg-surface rounded-ios-card p-10 border border-separator/40 text-center shadow-[0_1px_3px_rgba(0,0,0,0.04)] flex flex-col items-center justify-center gap-2">

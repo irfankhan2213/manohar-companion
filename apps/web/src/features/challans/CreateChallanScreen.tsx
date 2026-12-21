@@ -15,6 +15,7 @@ import {
   ChallanLine,
   formatINR,
   formatRate,
+  getTodayIST,
   paiseToRupees,
   rupeesToPaise,
   calculateRoundOff,
@@ -30,6 +31,10 @@ import { NumericInput } from '../../components/ui/NumericInput.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { StockItemEditorSheet } from '../stock/StockItemEditorSheet.js';
 
+interface EditableChallanLine extends ChallanLine {
+  _key: string;
+}
+
 export const CreateChallanScreen: React.FC = () => {
   const { id: editChallanId } = useParams<{ id?: string }>();
   const isEditMode = Boolean(editChallanId);
@@ -39,6 +44,13 @@ export const CreateChallanScreen: React.FC = () => {
   const { currentCompanyId, currentUser } = useAppStore();
   const { showToast } = useToast();
 
+  const nextLineKeyRef = React.useRef(1);
+  const hydratedIdRef = React.useRef<string | null>(null);
+  const attachLineKey = React.useCallback((line: ChallanLine): EditableChallanLine => ({
+    ...line,
+    _key: `line-${nextLineKeyRef.current++}`,
+  }), []);
+
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Step 1: Details
@@ -46,13 +58,13 @@ export const CreateChallanScreen: React.FC = () => {
     currentCompanyId && currentCompanyId !== 'all' ? currentCompanyId : ''
   );
   const [challanType, setChallanType] = useState<'sales' | 'purchase' | 'delivery'>('delivery');
-  const [date, setDate] = useState<string>(() => new Date().toISOString().split('T')[0] ?? '');
+  const [date, setDate] = useState<string>(() => getTodayIST());
   const [selectedGodownId, setSelectedGodownId] = useState('');
   const [selectedPartyId, setSelectedPartyId] = useState('');
   const [partySearch, setPartySearch] = useState('');
 
   // Step 2: Items & Searchable Typeahead
-  const [lines, setLines] = useState<ChallanLine[]>([]);
+  const [lines, setLines] = useState<EditableChallanLine[]>([]);
   const [itemSearchQuery, setItemSearchQuery] = useState('');
   const [isItemDropdownOpen, setIsItemDropdownOpen] = useState(false);
   const [createItemSheetOpen, setCreateItemSheetOpen] = useState(false);
@@ -128,9 +140,10 @@ export const CreateChallanScreen: React.FC = () => {
     enabled: canQueryCompanyData,
   });
 
-  // Prepopulate form if in edit mode
+  // Prepopulate form once per loaded challan id in edit mode so background refetches never wipe unsaved edits
   React.useEffect(() => {
-    if (existingChallan) {
+    if (existingChallan && hydratedIdRef.current !== existingChallan.id) {
+      hydratedIdRef.current = existingChallan.id;
       if (existingChallan.companyId) {
         setSelectedCompanyId(existingChallan.companyId);
       }
@@ -140,7 +153,7 @@ export const CreateChallanScreen: React.FC = () => {
         setSelectedGodownId(existingChallan.godownId);
       }
       setSelectedPartyId(existingChallan.partyId);
-      setLines(existingChallan.lines || []);
+      setLines((existingChallan.lines || []).map(attachLineKey));
       setVehicleNo(existingChallan.vehicleNo || '');
       setLrNo(existingChallan.lrNo || '');
       setTransporter(existingChallan.transporter || '');
@@ -153,9 +166,12 @@ export const CreateChallanScreen: React.FC = () => {
       if (typeof existingChallan.roundOff === 'number' && existingChallan.roundOff !== 0) {
         setRoundOffMode('manual');
         setManualRoundOffRupees(paiseToRupees(existingChallan.roundOff));
+      } else {
+        setRoundOffMode('auto');
+        setManualRoundOffRupees(0);
       }
     }
-  }, [existingChallan]);
+  }, [existingChallan, attachLineKey]);
 
   React.useEffect(() => {
     if (!selectedGodownId && godowns.length > 0 && godowns[0]) {
@@ -205,7 +221,7 @@ export const CreateChallanScreen: React.FC = () => {
       gstRate: 0,
     };
 
-    setLines((prev) => [...prev, newLine]);
+    setLines((prev) => [...prev, attachLineKey(newLine)]);
     setItemSearchQuery('');
     setIsItemDropdownOpen(false);
     showToast({ message: `Added ${item.name}`, variant: 'success' });
@@ -224,7 +240,7 @@ export const CreateChallanScreen: React.FC = () => {
       hsnCode: '8452',
       gstRate: 0,
     };
-    setLines((prev) => [...prev, newLine]);
+    setLines((prev) => [...prev, attachLineKey(newLine)]);
   };
 
   // Update specific line field
@@ -262,6 +278,8 @@ export const CreateChallanScreen: React.FC = () => {
     mutationFn: async (status: 'draft' | 'queued') => {
       const targetCompanyId = challanCompanyId || selectedParty?.companyId || companies[0]?.id || 'c1';
 
+      const sanitizedLines: ChallanLine[] = lines.map(({ _key, ...rest }) => rest);
+
       const payload = {
         companyId: targetCompanyId,
         type: challanType,
@@ -269,7 +287,7 @@ export const CreateChallanScreen: React.FC = () => {
         date,
         partyId: selectedPartyId,
         godownId: selectedGodownId,
-        lines,
+        lines: sanitizedLines,
         gstAmount: gstPaise,
         roundOff: effectiveRoundOffPaise,
         vehicleNo: vehicleNo.trim() ? vehicleNo.trim().toUpperCase() : undefined,
@@ -277,6 +295,7 @@ export const CreateChallanScreen: React.FC = () => {
         transporter: transporter.trim() ? transporter.trim() : undefined,
         narration: narration.trim() ? narration.trim() : undefined,
         status,
+        ...(isEditMode ? { failureReason: '' } : {}),
         createdBy: currentUser?.id || 'staff',
       };
 
@@ -288,6 +307,7 @@ export const CreateChallanScreen: React.FC = () => {
     },
     onSuccess: (savedChallan) => {
       queryClient.invalidateQueries({ queryKey: ['challans'] });
+      queryClient.invalidateQueries({ queryKey: ['party-challans'] });
       queryClient.invalidateQueries({ queryKey: ['challan', savedChallan.id] });
       queryClient.invalidateQueries({ queryKey: ['outbox'] });
       queryClient.invalidateQueries({ queryKey: ['stock-items'] });
@@ -303,6 +323,12 @@ export const CreateChallanScreen: React.FC = () => {
         showToast({ message: 'Challan saved as draft', variant: 'neutral' });
         navigate('/challans');
       }
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not save challan. Please try again.',
+        variant: 'danger',
+      });
     },
   });
 
@@ -525,7 +551,13 @@ export const CreateChallanScreen: React.FC = () => {
           <Button
             fullWidth
             disabled={!selectedPartyId}
-            onClick={() => setStep(2)}
+            onClick={() => {
+              if (!date) {
+                showToast({ message: 'Please select a challan date', variant: 'danger' });
+                return;
+              }
+              setStep(2);
+            }}
             className="h-12 mt-2"
           >
             Continue to Items
@@ -719,7 +751,7 @@ export const CreateChallanScreen: React.FC = () => {
             ) : (
               lines.map((line, idx) => (
                 <div
-                  key={idx}
+                  key={line._key}
                   className="p-3.5 border-b last:border-b-0 border-separator/30 flex flex-col gap-2.5"
                 >
                   <div className="flex items-center justify-between">
@@ -834,6 +866,13 @@ export const CreateChallanScreen: React.FC = () => {
             <Button
               disabled={lines.length === 0}
               onClick={() => {
+                if (lines.some((l) => !l.description.trim())) {
+                  showToast({
+                    message: 'Each item line must have a description',
+                    variant: 'danger',
+                  });
+                  return;
+                }
                 setLines((prev) =>
                   prev.map((l) => (l.qty > 0 ? l : { ...l, qty: 1, amount: l.rate }))
                 );
@@ -946,8 +985,8 @@ export const CreateChallanScreen: React.FC = () => {
 
             {/* Round-Off Adjustment Controls */}
             <div className="p-3.5 border-b border-separator/30 flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <div className="flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-col min-w-0">
                   <span className="text-subhead font-semibold text-label">Round-Off Adjustment</span>
                   <span className="text-caption text-label-2">
                     {roundOffMode === 'auto'
@@ -956,6 +995,7 @@ export const CreateChallanScreen: React.FC = () => {
                   </span>
                 </div>
                 <SegmentedControl
+                  className="!w-auto shrink-0 min-w-[144px]"
                   options={[
                     { value: 'auto', label: 'Auto' },
                     { value: 'manual', label: 'Manual' },
@@ -1011,15 +1051,18 @@ export const CreateChallanScreen: React.FC = () => {
             >
               <Truck className="w-5 h-5 stroke-[2.2]" />
               <span>
-                {isEditMode
-                  ? 'Update & Queue for Tally Sync'
-                  : 'Send to Tally (Queue Sync)'}
+                {saveMutation.isPending
+                  ? 'Saving...'
+                  : isEditMode
+                    ? 'Update & Queue for Tally Sync'
+                    : 'Send to Tally (Queue Sync)'}
               </span>
             </Button>
 
             <div className="flex gap-3">
               <Button
                 variant="tinted"
+                disabled={saveMutation.isPending}
                 onClick={() => setStep(2)}
                 className="flex-1 h-11"
               >

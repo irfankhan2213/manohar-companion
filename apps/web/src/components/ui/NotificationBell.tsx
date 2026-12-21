@@ -23,16 +23,20 @@ export const NotificationBell: React.FC = () => {
     initialLoadRef.current = true;
   }, [currentUser?.id]);
 
-  // Request browser notification permission if running as Web PWA
+  // Close photo lightbox on Escape key
   React.useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {});
-    }
-  }, []);
+    if (!previewPhoto) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewPhoto(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [previewPhoto]);
 
   const { data: rawNotifications = [] } = useQuery({
     queryKey: ['notifications', currentCompanyId, currentUser?.id],
     queryFn: () => api.notifications.list(currentUser?.id, currentCompanyId),
+    enabled: Boolean(currentUser?.id),
     refetchInterval: 5000,
   });
 
@@ -196,7 +200,15 @@ export const NotificationBell: React.FC = () => {
               {notifications.map((n) => (
                 <div
                   key={n.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => handleOpenNotification(n)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleOpenNotification(n);
+                    }
+                  }}
                   className={`p-3.5 rounded-xl border text-left cursor-pointer active:scale-[0.99] transition-[transform,background-color,border-color,box-shadow] duration-150 ease-out motion-reduce:transition-none motion-reduce:transform-none flex flex-col gap-2 ${
                     n.read
                       ? 'bg-surface border-separator/50 text-label-2'
@@ -226,7 +238,9 @@ export const NotificationBell: React.FC = () => {
 
                   {/* Attached Photo Preview Thumbnail */}
                   {n.photoUrl && (
-                    <div
+                    <button
+                      type="button"
+                      aria-label="View attached task photo"
                       className="relative rounded-lg overflow-hidden border border-separator/60 w-fit max-w-[200px] h-24 bg-fill/40 group mt-1"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -241,7 +255,7 @@ export const NotificationBell: React.FC = () => {
                       <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 ease-out flex items-center justify-center text-white motion-reduce:transition-none">
                         <ImageIcon className="w-4 h-4" />
                       </div>
-                    </div>
+                    </button>
                   )}
 
                   {n.challanId && (
@@ -260,6 +274,9 @@ export const NotificationBell: React.FC = () => {
       {/* Enlarged Photo Lightbox Modal */}
       {previewPhoto && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Attached Task Photo"
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
           onClick={() => setPreviewPhoto(null)}
         >

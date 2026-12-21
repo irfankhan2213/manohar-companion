@@ -39,7 +39,7 @@ export const StockDetailScreen: React.FC = () => {
   const [note, setNote] = useState<string>('');
 
   // Fetch stock item and balances
-  const { data: stockData, isLoading } = useQuery({
+  const { data: stockData, isLoading, isError, refetch } = useQuery({
     queryKey: ['stock-item', itemId],
     queryFn: () => api.stock.items.get(itemId),
   });
@@ -59,8 +59,8 @@ export const StockDetailScreen: React.FC = () => {
 
   // Fetch outbox updates (only poll while an item for this stock is actively queued)
   const { data: outboxItems = [] } = useQuery({
-    queryKey: ['outbox', currentCompanyId],
-    queryFn: () => api.outbox.list(currentCompanyId),
+    queryKey: ['outbox', targetCompanyId],
+    queryFn: () => api.outbox.list(targetCompanyId),
     refetchInterval: (query) => {
       const items = (query.state.data as any[]) || [];
       const hasQueued = items.some(
@@ -100,13 +100,41 @@ export const StockDetailScreen: React.FC = () => {
         variant: 'success',
       });
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not queue stock adjustment',
+        variant: 'danger',
+      });
+    },
   });
 
-  if (isLoading || !stockData) {
+  if (isLoading) {
     return (
       <LargeTitleScreen title="Stock Item" showBack>
         <div className="p-8 text-center text-label-2 animate-pulse">
           Loading stock details...
+        </div>
+      </LargeTitleScreen>
+    );
+  }
+
+  if (isError || !stockData) {
+    return (
+      <LargeTitleScreen title="Stock Item" showBack>
+        <div className="p-8 text-center flex flex-col items-center gap-3">
+          <span className="text-subhead font-semibold text-label">
+            {isError ? 'Could not load stock details' : 'Stock item not found'}
+          </span>
+          <div className="flex items-center gap-2">
+            {isError && (
+              <Button variant="tinted" size="small" onClick={() => refetch()}>
+                Retry
+              </Button>
+            )}
+            <Button variant="plain" size="small" onClick={() => navigate('/stock')}>
+              Back to Stock
+            </Button>
+          </div>
         </div>
       </LargeTitleScreen>
     );
@@ -372,8 +400,16 @@ export const StockDetailScreen: React.FC = () => {
               Select Godown
             </label>
             <select
+              aria-label="Select Godown"
               value={selectedGodownId}
-              onChange={(e) => setSelectedGodownId(e.target.value)}
+              onChange={(e) => {
+                const nextGodownId = e.target.value;
+                setSelectedGodownId(nextGodownId);
+                if (adjustMode === 'exact') {
+                  const nextQty = balances.find((b) => b.godownId === nextGodownId)?.qty ?? 0;
+                  setExactQty(nextQty);
+                }
+              }}
               className="w-full h-12 px-3.5 bg-surface border border-separator/60 rounded-xl text-headline text-label font-medium outline-none focus:border-accent"
             >
               {godowns.map((g) => (

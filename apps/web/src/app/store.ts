@@ -98,6 +98,15 @@ export const useAppStore = create<AppSessionState>()(
               currentUser: null,
               currentTenant: null,
             },
+      onRehydrateStorage: () => (state) => {
+        if (!state) return;
+        if (state.language && i18n.language !== state.language) {
+          void i18n.changeLanguage(state.language);
+        }
+        if (typeof document !== 'undefined' && state.language) {
+          document.documentElement.lang = state.language;
+        }
+      },
     }
   )
 );

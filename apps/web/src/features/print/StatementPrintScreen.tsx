@@ -11,6 +11,7 @@ import {
   downloadElementAsPdf,
   isLegacyAndroidCompanionApp,
 } from '../../utils/printUtils.js';
+import { formatSafeFileName } from '../../utils/syncStatus.js';
 
 export const StatementPrintScreen: React.FC = () => {
   const { partyId = '' } = useParams<{ partyId: string }>();
@@ -22,17 +23,32 @@ export const StatementPrintScreen: React.FC = () => {
   const printRef = React.useRef<HTMLDivElement>(null);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
-  const { data: party, isLoading: partyLoading } = useQuery({
+  const {
+    data: party,
+    isLoading: partyLoading,
+    isError: partyError,
+    refetch: refetchParty,
+  } = useQuery({
     queryKey: ['party', partyId],
     queryFn: () => api.parties.get(partyId),
   });
 
-  const { data: ledger = [], isLoading: ledgerLoading } = useQuery({
+  const {
+    data: ledger = [],
+    isLoading: ledgerLoading,
+    isError: ledgerError,
+    refetch: refetchLedger,
+  } = useQuery({
     queryKey: ['ledger', partyId],
     queryFn: () => api.ledger.get(partyId),
   });
 
-  const { data: allBills = [], isLoading: billsLoading } = useQuery({
+  const {
+    data: allBills = [],
+    isLoading: billsLoading,
+    isError: billsError,
+    refetch: refetchBills,
+  } = useQuery({
     queryKey: ['party-bills', party?.companyId, partyId],
     queryFn: () => api.bills.list(party?.companyId || 'all', partyId),
     enabled: !!party,
@@ -54,34 +70,64 @@ export const StatementPrintScreen: React.FC = () => {
   }, [rawBillsParam]);
 
   const toggleBillSelection = (billNo: string) => {
-    let next: string[];
-    if (selectedBillNos.includes(billNo)) {
-      next = selectedBillNos.filter((b) => b !== billNo);
-    } else {
-      next = [...selectedBillNos, billNo];
-    }
+    const next = selectedBillNos.includes(billNo)
+      ? selectedBillNos.filter((b) => b !== billNo)
+      : [...selectedBillNos, billNo];
+    const nextParams = new URLSearchParams(searchParams);
     if (next.length === 0) {
-      searchParams.delete('bills');
+      nextParams.delete('bills');
     } else {
-      searchParams.set('bills', next.join(','));
+      nextParams.set('bills', next.join(','));
     }
-    setSearchParams(searchParams);
+    setSearchParams(nextParams);
   };
 
   const selectAllBills = () => {
-    searchParams.set('bills', bills.map((b) => b.billNo).join(','));
-    setSearchParams(searchParams);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('bills', bills.map((b) => b.billNo).join(','));
+    setSearchParams(nextParams);
   };
 
   const clearBillSelection = () => {
-    searchParams.delete('bills');
-    setSearchParams(searchParams);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('bills');
+    setSearchParams(nextParams);
   };
 
-  if (partyLoading || ledgerLoading || billsLoading || !party) {
+  if (partyLoading || ledgerLoading || billsLoading) {
     return (
       <div className="p-10 text-center text-label-2 text-subhead">
         Loading customer statement & bill details...
+      </div>
+    );
+  }
+
+  if (partyError || ledgerError || billsError || !party) {
+    return (
+      <div className="p-10 text-center flex flex-col items-center gap-3 text-label-2 text-subhead">
+        <span>
+          {partyError || ledgerError || billsError
+            ? 'Could not load customer statement.'
+            : 'Customer record not found.'}
+        </span>
+        <div className="flex items-center gap-2">
+          {(partyError || ledgerError || billsError) && (
+            <Button
+              variant="tinted"
+              size="small"
+              onClick={() => {
+                refetchParty();
+                refetchLedger();
+                refetchBills();
+              }}
+            >
+              Retry
+            </Button>
+          )}
+          <Button variant="tinted" size="small" onClick={() => navigate('/collections')}>
+            Back to Collections
+          </Button>
+        </div>
       </div>
     );
   }
@@ -112,9 +158,11 @@ export const StatementPrintScreen: React.FC = () => {
 
   const isSpecificBillsMode = selectedBillNos.length > 0;
 
+  const safeFileName = formatSafeFileName(`Statement-${party.name}-${todayStr}`, 'Statement');
+
   const handlePrint = () => {
     try {
-      triggerNativePrint(`Statement-${party?.name || 'Party'}`);
+      triggerNativePrint(safeFileName);
     } catch (err: any) {
       showToast({
         message: err?.message || 'Unable to start printer. Try Save PDF instead.',
@@ -127,7 +175,7 @@ export const StatementPrintScreen: React.FC = () => {
     if (!printRef.current || isGeneratingPdf) return;
     setIsGeneratingPdf(true);
     try {
-      await downloadElementAsPdf(printRef.current, `Statement-${party?.name || 'Party'}`);
+      await downloadElementAsPdf(printRef.current, safeFileName);
       showToast({
         message: isLegacyAndroidCompanionApp()
           ? 'Downloading PDF... (Update Android App in More for one-tap offline save)'
@@ -592,7 +640,9 @@ export const StatementPrintScreen: React.FC = () => {
                   {isSpecificBillsMode ? 'Net Selected Invoices Amount in Words:' : 'Closing Balance in Words:'}
                 </span>
                 <span className="font-semibold text-xs italic">
-                  {hasUnknownBalance ? 'Unavailable' : `${numberToIndianWords(closingBalance)} (${closingBalance >= 0 ? 'Debit' : 'Credit'})`}
+                  {hasUnknownBalance
+                    ? 'Unavailable'
+                    : `${numberToIndianWords(closingBalance)}${closingBalance === 0 ? '' : closingBalance > 0 ? ' (Debit)' : ' (Credit)'}`}
                 </span>
               </div>
               <div className="mt-3 text-[11px] text-gray-600">

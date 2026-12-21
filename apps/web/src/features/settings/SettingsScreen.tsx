@@ -38,6 +38,7 @@ import { Button } from '../../components/ui/Button.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { Badge } from '../../components/ui/badge.js';
+import { formatSafeFileName, resolveSyncStatus } from '../../utils/syncStatus.js';
 
 export const SettingsScreen: React.FC = () => {
   const { t } = useTranslation();
@@ -96,6 +97,12 @@ export const SettingsScreen: React.FC = () => {
       agentStatus: 'offline',
     } as any);
 
+  const syncInfo = resolveSyncStatus(
+    agent,
+    companies,
+    currentCompanyId === 'all' ? (activeCompany?.id || 'all') : currentCompanyId
+  );
+
   // Company management state
   const [editCompanyOpen, setEditCompanyOpen] = useState(false);
   const [addCompanyOpen, setAddCompanyOpen] = useState(false);
@@ -119,6 +126,32 @@ export const SettingsScreen: React.FC = () => {
     return ROLE_PERMISSIONS;
   });
 
+  // Sync rolePermissions from server / tenant storage on tenant switch
+  React.useEffect(() => {
+    let cancelled = false;
+    const stored = localStorage.getItem(permStorageKey) || localStorage.getItem('manohar_custom_permissions');
+    if (stored) {
+      try {
+        setRolePermissions(JSON.parse(stored));
+      } catch {
+        setRolePermissions(ROLE_PERMISSIONS);
+      }
+    } else {
+      setRolePermissions(ROLE_PERMISSIONS);
+    }
+    api.permissions
+      ?.get()
+      .then((perms) => {
+        if (!cancelled && perms) {
+          setRolePermissions(perms);
+          setCustomPermissions(perms as any);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [permStorageKey]);
   // PWA install state
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [isStandalone, setIsStandalone] = useState(false);
@@ -205,7 +238,8 @@ export const SettingsScreen: React.FC = () => {
     }
   };
 
-  const handleTogglePermission = (role: Role, perm: PermissionKey) => {
+  const handleTogglePermission = async (role: Role, perm: PermissionKey) => {
+    const previous = rolePermissions;
     const currentVal = rolePermissions[role]?.[perm] ?? false;
     const updated = {
       ...rolePermissions,
@@ -216,16 +250,38 @@ export const SettingsScreen: React.FC = () => {
     };
     setRolePermissions(updated);
     setCustomPermissions(updated as any);
-    localStorage.setItem(permStorageKey, JSON.stringify(updated));
-    if (api.permissions?.update) {
-      api.permissions.update(updated as any);
+    try {
+      localStorage.setItem(permStorageKey, JSON.stringify(updated));
+    } catch {}
+    try {
+      if (api.permissions?.update) {
+        await api.permissions.update(updated as any);
+      }
+      showToast({ message: `Updated permission for ${role}` });
+    } catch (err: any) {
+      setRolePermissions(previous);
+      setCustomPermissions(previous as any);
+      showToast({ message: err?.message || `Failed to update permission for ${role}`, variant: 'danger' });
     }
-    showToast({ message: `Updated permission for ${role}` });
   };
 
-  // Pairing code state
+  // Pairing code state (hydrates from live agent status when available)
   const [pairingCode, setPairingCode] = useState<string>('839201');
   const [copiedCode, setCopiedCode] = useState(false);
+  const copyTimersRef = React.useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  React.useEffect(() => {
+    if (agent?.pairingCode) {
+      setPairingCode(agent.pairingCode);
+    }
+  }, [agent?.pairingCode]);
+
+  React.useEffect(() => {
+    const timers = copyTimersRef.current;
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, []);
 
   // Inspector & Edit staff sheet state
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
@@ -255,9 +311,17 @@ export const SettingsScreen: React.FC = () => {
   const [serverStatus, setServerStatus] = useState<'checking' | 'online' | 'offline'>('checking');
 
   React.useEffect(() => {
+    let cancelled = false;
     fetch('/api/health')
-      .then((r) => (r.ok ? setServerStatus('online') : setServerStatus('offline')))
-      .catch(() => setServerStatus('offline'));
+      .then((r) => {
+        if (!cancelled) setServerStatus(r.ok ? 'online' : 'offline');
+      })
+      .catch(() => {
+        if (!cancelled) setServerStatus('offline');
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Trigger sync mutation
@@ -273,8 +337,8 @@ export const SettingsScreen: React.FC = () => {
             }),
       });
     },
-    onError: () => {
-      showToast({ message: 'Failed to sync with Tally' });
+    onError: (err: any) => {
+      showToast({ message: err?.message || 'Failed to sync with Tally', variant: 'danger' });
     },
   });
 
@@ -285,6 +349,9 @@ export const SettingsScreen: React.FC = () => {
       setPairingCode(data.code);
       showToast({ message: `New pairing code generated for ${activeCompany?.name || 'organization'}` });
     },
+    onError: (err: any) => {
+      showToast({ message: err?.message || 'Failed to generate pairing code', variant: 'danger' });
+    },
   });
 
   const handleCopyCode = async () => {
@@ -292,7 +359,7 @@ export const SettingsScreen: React.FC = () => {
       await navigator.clipboard.writeText(pairingCode);
       setCopiedCode(true);
       showToast({ message: t('settings.codeCopied', 'Pairing code copied to clipboard') });
-      setTimeout(() => setCopiedCode(false), 2000);
+      copyTimersRef.current.push(setTimeout(() => setCopiedCode(false), 2000));
     } catch {
       showToast({ message: 'Code copied: ' + pairingCode });
     }
@@ -312,8 +379,8 @@ export const SettingsScreen: React.FC = () => {
         variant: 'success',
       });
     },
-    onError: () => {
-      showToast({ message: 'Failed to queue remote AlterID reset' });
+    onError: (err: any) => {
+      showToast({ message: err?.message || 'Failed to queue remote AlterID reset', variant: 'danger' });
     },
   });
 
@@ -322,62 +389,76 @@ export const SettingsScreen: React.FC = () => {
       await navigator.clipboard.writeText(`run-agent.bat pair ${pairingCode}`);
       setCopiedPairCmd(true);
       showToast({ message: 'Pairing command copied! Run it on the Tally PC.' });
-      setTimeout(() => setCopiedPairCmd(false), 2000);
+      copyTimersRef.current.push(setTimeout(() => setCopiedPairCmd(false), 2000));
     } catch {
       showToast({ message: `Cmd: run-agent.bat pair ${pairingCode}` });
     }
   };
 
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const buildAuthHeaders = (): Record<string, string> => {
+    const { authToken: token, currentTenant: tenant } = useAppStore.getState();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (tenant?.id && tenant.id !== 'platform') {
+      headers['X-Tenant-Id'] = tenant.id;
+    }
+    return headers;
+  };
+
   const handleDownloadPrePairedZip = async () => {
     try {
-      const token = useAppStore.getState().authToken;
       const res = await fetch(`/api/agent/download-zip?companyId=${encodeURIComponent(orgCompanyId)}&includeNode=1`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: buildAuthHeaders(),
       });
       if (!res.ok) throw new Error('Failed to generate pre-paired agent zip');
       const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      const safeSlug = (activeCompany?.name || 'manohar').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      a.download = `tally-agent-${safeSlug}.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const safeSlug = formatSafeFileName(activeCompany?.name || 'manohar', 'manohar').toLowerCase();
+      triggerBlobDownload(blob, `tally-agent-${safeSlug}.zip`);
       showToast({
         message: `Downloaded pre-paired Windows Agent (.ZIP) for ${activeCompany?.name || 'organization'}!`,
         variant: 'success',
       });
     } catch {
-      window.open('/tally-agent-windows.zip', '_blank');
+      window.open('/tally-agent-windows.zip', '_blank', 'noopener,noreferrer');
     }
   };
 
   const handleDownloadAgentConfig = async () => {
     try {
-      const token = useAppStore.getState().authToken;
       const res = await fetch(`/api/agent/config-file?companyId=${encodeURIComponent(orgCompanyId)}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: buildAuthHeaders(),
       });
       if (!res.ok) throw new Error('Failed to generate agent config');
       const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'agent-state.json';
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'agent-state.json');
       showToast({ message: `Downloaded agent-state.json for ${activeCompany?.name || 'organization'}`, variant: 'success' });
     } catch (err: any) {
       showToast({ message: err.message || 'Error downloading agent config', variant: 'danger' });
     }
   };
 
-  const handleCopyAgentCmd = () => {
+  const handleCopyAgentCmd = async () => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://manohar.evolveexpert.com';
-    navigator.clipboard.writeText(`run-agent.bat config --company=${orgCompanyId} --cloud=${origin}`);
-    setCopiedAgentCmd(true);
-    setTimeout(() => setCopiedAgentCmd(false), 2000);
-    showToast({ message: 'Agent configuration command copied!', variant: 'success' });
+    const cmd = `run-agent.bat config --company=${orgCompanyId} --cloud=${origin}`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedAgentCmd(true);
+      copyTimersRef.current.push(setTimeout(() => setCopiedAgentCmd(false), 2000));
+      showToast({ message: 'Agent configuration command copied!', variant: 'success' });
+    } catch {
+      showToast({ message: `Cmd: ${cmd}` });
+    }
   };
 
   const handleClearCache = async () => {
@@ -407,11 +488,28 @@ export const SettingsScreen: React.FC = () => {
     }, 400);
   };
 
-  const handleDownloadBackup = (format: 'sqlite' | 'json') => {
-    const token = useAppStore.getState().authToken;
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    window.open(`/api/backup/${format}${qs}`, '_blank');
-    showToast({ message: `Downloading ${format.toUpperCase()} database backup...` });
+  const handleDownloadBackup = async (format: 'sqlite' | 'json') => {
+    try {
+      showToast({ message: `Preparing ${format.toUpperCase()} database backup...` });
+      const res = await fetch(`/api/backup/${format}`, {
+        headers: buildAuthHeaders(),
+      });
+      if (!res.ok) {
+        let msg = `Backup download failed (${res.status})`;
+        try {
+          const body = await res.json();
+          if (body?.error) msg = body.error;
+        } catch {}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const ext = format === 'sqlite' ? 'sqlite' : 'json';
+      triggerBlobDownload(blob, `manohar-backup-${dateStr}.${ext}`);
+      showToast({ message: `Downloaded ${format.toUpperCase()} backup`, variant: 'success' });
+    } catch (err: any) {
+      showToast({ message: err?.message || `Failed to download ${format.toUpperCase()} backup`, variant: 'danger' });
+    }
   };
 
   const handleOpenAddStaff = () => {
@@ -656,26 +754,36 @@ export const SettingsScreen: React.FC = () => {
                 <Monitor className="w-5 h-5 stroke-[2.2]" />
               </div>
               <div className="flex flex-col">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-headline font-bold text-label">
                     Office PC (Windows Agent)
                   </span>
                   <Badge
-                    variant={agent?.status === 'online' || activeCompany?.agentStatus === 'online' ? 'success' : 'muted'}
+                    variant={syncInfo.pcAgentOnline ? 'success' : 'muted'}
                     size="sm"
                     className="gap-1 font-bold"
                   >
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
-                        agent?.status === 'online' || activeCompany?.agentStatus === 'online' ? 'bg-ok animate-pulse' : 'bg-label-3'
+                        syncInfo.pcAgentOnline ? 'bg-ok animate-pulse' : 'bg-label-3'
                       }`}
                     />
                     <span>
-                      {agent?.status === 'online' || activeCompany?.agentStatus === 'online'
+                      {syncInfo.pcAgentOnline
                         ? t('settings.online', 'Online')
                         : t('settings.offline', 'Offline')}
                     </span>
                   </Badge>
+                  {syncInfo.pcAgentOnline && (
+                    <Badge
+                      variant={syncInfo.state === 'online' ? 'success' : 'warning'}
+                      size="sm"
+                      className="gap-1 font-bold"
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${syncInfo.dotClass}`} />
+                      <span>{syncInfo.label}</span>
+                    </Badge>
+                  )}
                 </div>
               </div>
             </div>
@@ -743,9 +851,16 @@ export const SettingsScreen: React.FC = () => {
             </div>
           </div>
 
-          {agent?.tallyStatus === 'offline' && agent?.tallyError && (
-            <div className="p-3 rounded-xl bg-warn/10 border border-warn/20 text-caption text-warn font-medium">
-              <strong>Tally Diagnostic:</strong> {agent.tallyError}
+          {syncInfo.state !== 'online' && syncInfo.detail && (
+            <div
+              role="status"
+              className={`p-3 rounded-xl border text-caption font-medium ${
+                syncInfo.tone === 'warn'
+                  ? 'bg-warn/10 border-warn/20 text-warn'
+                  : 'bg-fill/50 border-separator/40 text-label-2'
+              }`}
+            >
+              <strong>Tally Diagnostic:</strong> {syncInfo.detail}
             </div>
           )}
 
@@ -899,7 +1014,13 @@ export const SettingsScreen: React.FC = () => {
                     Live SQLite API Server
                   </span>
                   <Badge
-                    variant={serverStatus === 'online' ? 'success' : 'destructive'}
+                    variant={
+                      serverStatus === 'online'
+                        ? 'success'
+                        : serverStatus === 'checking'
+                        ? 'muted'
+                        : 'destructive'
+                    }
                     size="sm"
                     className="gap-1 font-bold"
                   >
@@ -907,10 +1028,18 @@ export const SettingsScreen: React.FC = () => {
                       className={`w-1.5 h-1.5 rounded-full ${
                         serverStatus === 'online'
                           ? 'bg-ok animate-pulse'
+                          : serverStatus === 'checking'
+                          ? 'bg-label-3 animate-pulse'
                           : 'bg-danger'
                       }`}
                     />
-                    <span>{serverStatus === 'online' ? 'Active (:3001)' : 'Offline'}</span>
+                    <span>
+                      {serverStatus === 'online'
+                        ? 'Connected'
+                        : serverStatus === 'checking'
+                        ? 'Checking...'
+                        : 'Offline'}
+                    </span>
                   </Badge>
                 </div>
               </div>
@@ -1136,19 +1265,23 @@ export const SettingsScreen: React.FC = () => {
         />
 
         {/* Database Backup Downloads */}
-        <Row
-          leading={<Download className="w-5 h-5 text-accent" />}
-          title="Download Database Backup (SQLite)"
-          onClick={() => handleDownloadBackup('sqlite')}
-          chevron
-        />
+        {isDevUser && (
+          <Row
+            leading={<Download className="w-5 h-5 text-accent" />}
+            title="Download Database Backup (SQLite)"
+            onClick={() => void handleDownloadBackup('sqlite')}
+            chevron
+          />
+        )}
 
-        <Row
-          leading={<Download className="w-5 h-5 text-accent" />}
-          title="Download Data Export (JSON)"
-          onClick={() => handleDownloadBackup('json')}
-          chevron
-        />
+        {isAdminOrOwner && (
+          <Row
+            leading={<Download className="w-5 h-5 text-accent" />}
+            title="Download Data Export (JSON)"
+            onClick={() => void handleDownloadBackup('json')}
+            chevron
+          />
+        )}
 
         {/* Clear Local Cache */}
         <Row
@@ -1194,7 +1327,7 @@ export const SettingsScreen: React.FC = () => {
           title={t('settings.version', 'Version')}
           trailing={
             <span className="font-mono text-label-2">
-              v1.4.2 (Build 2026.10)
+              v{agent?.version || '1.5.0'}
             </span>
           }
         />
@@ -1979,8 +2112,11 @@ export const SettingsScreen: React.FC = () => {
 
                   <button
                     type="button"
+                    role="switch"
+                    aria-checked={isAllowed}
+                    aria-label={formatPermissionLabel(perm)}
                     disabled={isLocked || !isOwnerUser}
-                    onClick={() => handleTogglePermission(selectedRoleForPerms, perm)}
+                    onClick={() => void handleTogglePermission(selectedRoleForPerms, perm)}
                     className={`w-11 h-6 rounded-full transition-colors relative focus:outline-none disabled:opacity-50 ${
                       isAllowed ? 'bg-accent' : 'bg-fill'
                     }`}

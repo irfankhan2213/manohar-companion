@@ -25,6 +25,7 @@ import { Button } from '../../components/ui/Button.js';
 import { Sheet } from '../../components/ui/Sheet.js';
 import { Badge } from '../../components/ui/badge.js';
 import { getChallanTotals } from './pricing.js';
+import { getISTDateRangePreset } from '../../utils/syncStatus.js';
 
 type ChallanFilter = 'all' | 'sales' | 'purchase' | 'delivery';
 
@@ -51,7 +52,7 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
     queryFn: () => api.stock.items.list(currentCompanyId),
   });
 
-  const { data: fetchedChallans = [], isLoading, isError } = useQuery({
+  const { data: fetchedChallans = [], isLoading, isError, refetch } = useQuery({
     queryKey: [
       'challans',
       currentCompanyId,
@@ -134,7 +135,7 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
 
   const hasHistoryFilters = Boolean(selectedPartyId) || Boolean(startDate) || Boolean(endDate);
 
-  const getTypeIcon = (type: 'sales' | 'purchase' | 'delivery') => {
+  const getTypeIcon = (type: 'sales' | 'purchase' | 'delivery' | string) => {
     switch (type) {
       case 'sales':
         return <ShoppingBag className="w-5 h-5 text-accent" />;
@@ -142,12 +143,15 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
         return <ArrowDownLeft className="w-5 h-5 text-label-2" />;
       case 'delivery':
         return <Truck className="w-5 h-5 text-accent" />;
+      default:
+        return <FileSpreadsheet className="w-5 h-5 text-label-2" />;
     }
   };
 
-  const getStatusBadge = (status: ChallanStatus) => {
+  const getStatusBadge = (status: ChallanStatus | string) => {
     switch (status) {
       case 'synced':
+      case 'delivered':
         return <StatusText text="Synced" variant="ok" />;
       case 'queued':
         return <StatusText text="Queued" variant="warn" />;
@@ -157,6 +161,8 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
         return <StatusText text="Draft" variant="neutral" />;
       case 'cancelled':
         return <StatusText text="Cancelled" variant="neutral" />;
+      default:
+        return <StatusText text={String(status || 'Unknown')} variant="neutral" />;
     }
   };
 
@@ -311,7 +317,12 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
             Loading challans...
           </div>
         ) : isError ? (
-          <div className="p-8 text-center text-danger text-subhead">Could not load challans. Try again.</div>
+          <div className="p-8 text-center flex flex-col items-center gap-3">
+            <span className="text-danger text-subhead">Could not load challans. Try again.</span>
+            <Button variant="tinted" size="small" onClick={() => refetch()}>
+              Retry
+            </Button>
+          </div>
         ) : challans.length === 0 ? (
           <div className="p-10 text-center flex flex-col items-center justify-center gap-2.5">
             <FileSpreadsheet className="w-8 h-8 text-label-3 opacity-50" />
@@ -378,6 +389,16 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
                     <span className="truncate" title={challan.lines.map(line => line.description).join(', ')}>
                       {primaryDesc}{extraCount > 0 ? ` +${extraCount} more` : ''}
                     </span>
+                    {challan.failureReason && (challan.status === 'failed' || challan.status === 'queued') && (
+                      <span
+                        className={`truncate text-caption font-medium ${
+                          challan.status === 'failed' ? 'text-danger' : 'text-warn'
+                        }`}
+                        title={challan.failureReason}
+                      >
+                        {challan.failureReason}
+                      </span>
+                    )}
                   </div>
                 }
                 trailing={
@@ -480,9 +501,9 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
               <button
                 type="button"
                 onClick={() => {
-                  const today = new Date().toISOString().split('T')[0] ?? '';
-                  setStartDate(today);
-                  setEndDate(today);
+                  const range = getISTDateRangePreset('today');
+                  setStartDate(range.startDate);
+                  setEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >
@@ -491,11 +512,9 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
               <button
                 type="button"
                 onClick={() => {
-                  const now = new Date();
-                  const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0] ?? '';
-                  const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0] ?? '';
-                  setStartDate(firstDay);
-                  setEndDate(lastDay);
+                  const range = getISTDateRangePreset('this_month');
+                  setStartDate(range.startDate);
+                  setEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >
@@ -504,11 +523,9 @@ const CompanyChallans: React.FC<{ companyId: string }> = ({ companyId: currentCo
               <button
                 type="button"
                 onClick={() => {
-                  const now = new Date();
-                  const past30 = new Date(now.getTime() - 30 * 86400000).toISOString().split('T')[0] ?? '';
-                  const today = now.toISOString().split('T')[0] ?? '';
-                  setStartDate(past30);
-                  setEndDate(today);
+                  const range = getISTDateRangePreset('last_30_days');
+                  setStartDate(range.startDate);
+                  setEndDate(range.endDate);
                 }}
                 className="px-2.5 py-1 rounded-lg text-caption font-semibold bg-fill/50 hover:bg-fill text-label border border-separator/40"
               >

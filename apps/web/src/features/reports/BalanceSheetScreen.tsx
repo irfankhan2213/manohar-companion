@@ -1,18 +1,18 @@
 import React from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, Printer, RefreshCw } from 'lucide-react';
-import { formatINR } from '@saas/shared';
+import { Printer, RefreshCw } from 'lucide-react';
+import { formatINR, getTodayIST } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
+import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
 import { InsetGroup, Row } from '../../components/ui/InsetGroup.js';
+import { Button } from '../../components/ui/Button.js';
 import { triggerNativePrint } from '../../utils/printUtils.js';
 
 export const BalanceSheetScreen: React.FC = () => {
-  const navigate = useNavigate();
   const { currentCompanyId } = useAppStore();
 
-  const { data: sheet, isLoading, refetch, isRefetching } = useQuery({
+  const { data: sheet, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ['balance-sheet', currentCompanyId],
     queryFn: () => (api.reports?.balanceSheet ? api.reports.balanceSheet(currentCompanyId) : null),
   });
@@ -22,27 +22,30 @@ export const BalanceSheetScreen: React.FC = () => {
     queryFn: () => api.companies.list(),
   });
   const currentCompany = companies.find((c) => c.id === currentCompanyId);
+  const companyLabel =
+    currentCompanyId === 'all'
+      ? 'All companies'
+      : currentCompany?.name || sheet?.companyName || 'Company';
 
   const handlePrint = () => {
-    triggerNativePrint(`Balance Sheet - ${currentCompany?.name || 'Company'}`);
+    triggerNativePrint(`Balance Sheet - ${companyLabel}`);
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6">
-      {/* Top Navigation */}
-      <div className="flex items-center justify-between mb-6 no-print print:hidden">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-label-2 hover:text-label font-medium text-subhead transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Back</span>
-        </button>
-
-        <div className="flex items-center gap-2">
+    <LargeTitleScreen
+      title="Balance Sheet"
+      subtitle={
+        <div className="text-footnote text-label-3">
+          {companyLabel} · As at {sheet?.asOfDate || getTodayIST()}
+        </div>
+      }
+      showBack
+      contentClassName="min-w-0 max-w-4xl"
+      headerAction={
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
+            aria-label="Refresh Balance Sheet"
             onClick={() => refetch()}
             disabled={isRefetching}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
@@ -52,6 +55,7 @@ export const BalanceSheetScreen: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-label="Print Balance Sheet"
             onClick={handlePrint}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
             title="Print Balance Sheet"
@@ -59,24 +63,23 @@ export const BalanceSheetScreen: React.FC = () => {
             <Printer className="w-4 h-4" />
           </button>
         </div>
-      </div>
-
-      {/* Screen Header */}
-      <div className="mb-6">
-        <div className="text-caption font-semibold uppercase tracking-wider text-accent">
-          Financial Statement
-        </div>
-        <h1 className="text-title-1 font-bold text-label tracking-tight">
-          Balance Sheet
-        </h1>
-        <div className="text-footnote text-label-3 mt-1">
-          {currentCompany?.name || sheet?.companyName || 'Company'} · As at {sheet?.asOfDate || new Date().toISOString().slice(0, 10)}
-        </div>
-      </div>
-
-      {isLoading || !sheet ? (
+      }
+    >
+      {isLoading ? (
         <div className="p-12 text-center text-label-2 text-subhead animate-pulse">
           Loading Balance Sheet...
+        </div>
+      ) : isError || !sheet ? (
+        <div
+          role="alert"
+          className="p-8 text-center bg-surface rounded-ios-card border border-separator/40 flex flex-col items-center gap-3"
+        >
+          <span className="text-subhead font-semibold text-danger">
+            Could not load Balance Sheet.
+          </span>
+          <Button variant="tinted" size="small" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -211,6 +214,6 @@ export const BalanceSheetScreen: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+    </LargeTitleScreen>
   );
 };

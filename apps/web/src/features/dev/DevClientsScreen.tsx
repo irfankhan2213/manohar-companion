@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -38,9 +38,18 @@ export const DevClientsScreen: React.FC = () => {
     pin: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Fetch all clients
-  const { data: clients = [], isLoading } = useQuery({
+  const { data: clients = [], isLoading, isError, refetch } = useQuery({
     queryKey: ['dev-clients'],
     queryFn: () => api.dev.clients.list(),
   });
@@ -90,13 +99,20 @@ export const DevClientsScreen: React.FC = () => {
     );
   };
 
-  const handleCopyCredentials = () => {
+  const handleCopyCredentials = async () => {
     if (!createdCredentials) return;
     const text = buildWelcomeMessage(createdCredentials);
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    showToast({ message: 'Client Welcome Kit copied to clipboard' });
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      showToast({ message: 'Client Welcome Kit copied to clipboard' });
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      showToast({ message: 'Clipboard unavailable on this device', variant: 'danger' });
+    }
   };
 
   const handleSendWhatsAppWelcome = (info: { orgName: string; ownerName: string; phone: string; pin: string }) => {
@@ -119,7 +135,7 @@ export const DevClientsScreen: React.FC = () => {
         },
         client.companies[0].id
       );
-      queryClient.invalidateQueries();
+      queryClient.clear();
       showToast({
         message: `Switched view to ${client.name}`,
         variant: 'success',
@@ -208,6 +224,15 @@ export const DevClientsScreen: React.FC = () => {
           <div className="p-8 text-center text-label-2 animate-pulse">
             Loading client organizations...
           </div>
+        ) : isError ? (
+          <div role="alert" className="p-8 text-center flex flex-col items-center gap-3">
+            <span className="text-subhead font-semibold text-danger">
+              Could not load client organizations.
+            </span>
+            <Button variant="tinted" size="small" onClick={() => refetch()}>
+              Retry
+            </Button>
+          </div>
         ) : clients.length === 0 ? (
           <div className="p-8 text-center text-label-2">
             No client organizations onboarded yet. Tap "+ Onboard Client" to add one.
@@ -247,7 +272,7 @@ export const DevClientsScreen: React.FC = () => {
                         orgName: client.name,
                         ownerName: client.owner?.name || client.ownerName || 'Owner',
                         phone: client.owner?.phone || client.ownerPhone || '',
-                        pin: '1234',
+                        pin: '(your existing PIN)',
                       })
                     }
                     className="flex items-center gap-1"

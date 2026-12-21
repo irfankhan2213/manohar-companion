@@ -29,13 +29,14 @@ import { StatusText } from '../../components/ui/StatusText.js';
 import { useToast } from '../../components/ui/Toast.js';
 import { SAMPLE_TASK_PHOTO_1, SAMPLE_TASK_PHOTO_2 } from '../../mock/seed.js';
 import { compressImageFile } from '../../utils/image.js';
+import { resolveSyncStatus } from '../../utils/syncStatus.js';
 import { getChallanLineAmount, getChallanTotals, isImportedChallan } from './pricing.js';
 
 export const ChallanDetailScreen: React.FC = () => {
   const { id = '' } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { currentCompanyId, currentUser, currentRole } = useAppStore();
+  const { currentCompanyId, currentTenant, currentUser, currentRole } = useAppStore();
   const { showToast } = useToast();
 
   const [taskSheetOpen, setTaskSheetOpen] = useState(false);
@@ -52,7 +53,7 @@ export const ChallanDetailScreen: React.FC = () => {
   const [completionPhotoUrl, setCompletionPhotoUrl] = useState('');
   const [completionNote, setCompletionNote] = useState('');
 
-  const { data: challan, isLoading } = useQuery({
+  const { data: challan, isLoading, isError, refetch } = useQuery({
     queryKey: ['challan', id],
     queryFn: () => api.challans.get(id),
     refetchInterval: (query) => {
@@ -60,6 +61,29 @@ export const ChallanDetailScreen: React.FC = () => {
       return query.state.data?.status === 'queued' ? 1500 : false;
     },
   });
+
+  const { data: companies = [] } = useQuery({
+    queryKey: ['companies'],
+    queryFn: () => api.companies.list(),
+  });
+
+  const { data: agentStatus } = useQuery({
+    queryKey: ['agentStatus', currentTenant?.id || 'default'],
+    queryFn: () => (api.agent?.status ? api.agent.status() : Promise.resolve(null)),
+    enabled: Boolean(challan && (challan.status === 'queued' || challan.status === 'failed')),
+    refetchInterval: 10000,
+  });
+
+  React.useEffect(() => {
+    if (!lightboxPhoto) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxPhoto(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lightboxPhoto]);
 
   const { data: party } = useQuery({
     queryKey: ['party', challan?.partyId],
@@ -139,6 +163,12 @@ export const ChallanDetailScreen: React.FC = () => {
         variant: 'success',
       });
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not queue challan for Tally sync',
+        variant: 'danger',
+      });
+    },
   });
 
   const createTaskMutation = useMutation({
@@ -154,6 +184,12 @@ export const ChallanDetailScreen: React.FC = () => {
       setTaskTitle('');
       setTaskNotes('');
       setTaskPhotoUrl('');
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not assign task',
+        variant: 'danger',
+      });
     },
   });
 
@@ -183,6 +219,12 @@ export const ChallanDetailScreen: React.FC = () => {
         variant: 'success',
       });
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not update task status',
+        variant: 'danger',
+      });
+    },
   });
 
   const cancelChallanMutation = useMutation({
@@ -198,6 +240,12 @@ export const ChallanDetailScreen: React.FC = () => {
             ? 'Challan cancelled and sales stock restored to godown'
             : 'Challan marked as cancelled',
         variant: 'neutral',
+      });
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not cancel challan',
+        variant: 'danger',
       });
     },
   });
@@ -283,15 +331,22 @@ export const ChallanDetailScreen: React.FC = () => {
     );
   }
 
-  if (!challan) {
+  if (isError || !challan) {
     return (
       <LargeTitleScreen title="Challan Details">
         <div className="p-8 text-center text-label-2 text-subhead flex flex-col items-center gap-3">
           <AlertCircle className="w-8 h-8 text-danger" />
-          <span>Challan not found</span>
-          <Button variant="tinted" size="small" onClick={() => navigate('/challans')}>
-            Back to Challans
-          </Button>
+          <span>{isError ? 'Could not load challan details' : 'Challan not found'}</span>
+          <div className="flex items-center gap-2">
+            {isError && (
+              <Button variant="tinted" size="small" onClick={() => refetch()}>
+                Retry
+              </Button>
+            )}
+            <Button variant="tinted" size="small" onClick={() => navigate('/challans')}>
+              Back to Challans
+            </Button>
+          </div>
         </div>
       </LargeTitleScreen>
     );
@@ -299,6 +354,12 @@ export const ChallanDetailScreen: React.FC = () => {
 
   const lines = Array.isArray(challan.lines) ? challan.lines : [];
   const imported = isImportedChallan(challan);
+  const challanStatus = challan.status as string;
+  const isSyncedLike = challanStatus === 'synced' || challanStatus === 'delivered';
+  const challanCompany = companies.find((c) => c.id === challan.companyId);
+  const syncInfo = agentStatus
+    ? resolveSyncStatus(agentStatus, companies, challan.companyId)
+    : null;
 
   const getLineHsn = (line: (typeof lines)[0]) =>
     line.hsnCode || stockMap.get(line.itemId)?.hsnCode;
@@ -306,7 +367,7 @@ export const ChallanDetailScreen: React.FC = () => {
   const godownName = godowns.find((g) => g.id === challan.godownId)?.name ?? 'Unavailable';
 
   const handleShareWhatsApp = () => {
-    const rawPhone = party?.phones?.[0]?.replace(/\D/g, '') || '';
+    const rawPhone = (party?.phones?.[0] || party?.customPhones?.[0] || '').replace(/\D/g, '');
     const phone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
     const itemSummary = lines.map((l) => `${l.qty}x ${l.description}`).join(', ');
     const text = encodeURIComponent(
@@ -314,9 +375,9 @@ export const ChallanDetailScreen: React.FC = () => {
       (grandTotalPaise === undefined ? '' : ` Total: ${formatINR(grandTotalPaise)}.`) +
       ` Items: ${itemSummary}.` +
       (challan.vehicleNo ? ` Vehicle: ${challan.vehicleNo}.` : '') +
-      ` Dispatched from Manohar Traders.`
+      ` Dispatched from ${challanCompany?.name || 'Manohar Traders'}.`
     );
-    window.open(`https://wa.me/${phone}?text=${text}`, '_blank');
+    window.open(`https://wa.me/${phone}?text=${text}`, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -336,46 +397,60 @@ export const ChallanDetailScreen: React.FC = () => {
       <div className="bg-surface rounded-ios-card p-4 border border-separator/50 flex flex-col gap-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            {challan.status === 'synced' && (
+            {isSyncedLike && (
               <CheckCircle2 className="w-5 h-5 text-ok" />
             )}
-            {challan.status === 'queued' && (
+            {challanStatus === 'queued' && (
               <Clock className="w-5 h-5 text-warn animate-spin" />
             )}
-            {challan.status === 'failed' && (
+            {challanStatus === 'failed' && (
               <AlertCircle className="w-5 h-5 text-danger" />
             )}
-            {challan.status === 'draft' && (
+            {challanStatus === 'draft' && (
               <FileText className="w-5 h-5 text-label-2" />
             )}
-            {challan.status === 'cancelled' && (
+            {challanStatus === 'cancelled' && (
               <XCircle className="w-5 h-5 text-label-2" />
             )}
+            {!isSyncedLike &&
+              challanStatus !== 'queued' &&
+              challanStatus !== 'failed' &&
+              challanStatus !== 'draft' &&
+              challanStatus !== 'cancelled' && (
+                <FileText className="w-5 h-5 text-label-2" />
+              )}
             <span className="text-headline font-bold text-label capitalize">
               {challan.type} Challan
             </span>
           </div>
 
           <div>
-            {challan.status === 'synced' && (
+            {isSyncedLike && (
               <StatusText text="Updated in Tally" variant="ok" />
             )}
-            {challan.status === 'queued' && (
+            {challanStatus === 'queued' && (
               <StatusText text="Waiting for Tally" variant="warn" />
             )}
-            {challan.status === 'failed' && (
+            {challanStatus === 'failed' && (
               <StatusText text="Couldn't update" variant="danger" />
             )}
-            {challan.status === 'draft' && (
+            {challanStatus === 'draft' && (
               <StatusText text="Draft" variant="neutral" />
             )}
-            {challan.status === 'cancelled' && (
+            {challanStatus === 'cancelled' && (
               <StatusText text="Cancelled" variant="neutral" />
             )}
+            {!isSyncedLike &&
+              challanStatus !== 'queued' &&
+              challanStatus !== 'failed' &&
+              challanStatus !== 'draft' &&
+              challanStatus !== 'cancelled' && (
+                <StatusText text={challanStatus || 'Unknown'} variant="neutral" />
+              )}
           </div>
         </div>
 
-        {challan.status === 'draft' && (
+        {challanStatus === 'draft' && (
           <div className="flex flex-col gap-2.5 bg-fill/40 p-3 rounded-xl border border-separator/40">
             <span className="text-footnote text-label-2">
               This challan is saved as a local draft and has not been sent to TallyPrime yet.
@@ -392,11 +467,13 @@ export const ChallanDetailScreen: React.FC = () => {
           </div>
         )}
 
-        {challan.status === 'queued' && (
+        {challanStatus === 'queued' && (
           <div className="flex flex-col gap-2.5 bg-fill/40 p-3 rounded-xl border border-separator/40">
             <div className="flex items-center justify-between gap-2">
               <span className="text-footnote text-label-2">
-                In offline sync queue. It will automatically import once the matching company is open in TallyPrime.
+                {syncInfo && syncInfo.state !== 'online'
+                  ? `${syncInfo.label}: ${syncInfo.detail}`
+                  : 'In offline sync queue. It will automatically import once the matching company is open in TallyPrime.'}
               </span>
               <Button
                 variant="tinted"
@@ -417,25 +494,43 @@ export const ChallanDetailScreen: React.FC = () => {
           </div>
         )}
 
-        {challan.status === 'failed' && (
+        {challanStatus === 'failed' && (
           <div className="flex flex-col gap-2 bg-danger/10 p-3 rounded-xl">
             <span className="text-footnote font-medium text-danger">
               Sync Error: {challan.failureReason ?? 'Tally connection timeout.'}
             </span>
-            <Button
-              variant="tinted"
-              size="small"
-              disabled={retryMutation.isPending}
-              onClick={() => retryMutation.mutate()}
-              className="self-start"
-            >
-              <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
-              <span>Retry Sync</span>
-            </Button>
+            {syncInfo && syncInfo.state !== 'online' && (
+              <span className="text-caption text-label-2">
+                {syncInfo.label}: {syncInfo.detail}
+              </span>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="tinted"
+                size="small"
+                disabled={retryMutation.isPending}
+                onClick={() => retryMutation.mutate()}
+                className="self-start"
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                <span>Retry Sync</span>
+              </Button>
+              {!imported && can(currentUser || currentRole, 'challan.create') && (
+                <Button
+                  variant="plain"
+                  size="small"
+                  onClick={() => navigate(`/challans/${challan.id}/edit`)}
+                  className="self-start"
+                >
+                  <Edit className="w-3.5 h-3.5 mr-1.5" />
+                  <span>Edit &amp; Fix</span>
+                </Button>
+              )}
+            </div>
           </div>
         )}
 
-        {challan.status === 'synced' && (
+        {isSyncedLike && (
           <span className="text-caption text-label-2">
             Verified in TallyPrime · {challan.type === 'sales' ? 'Godown stock deducted' : 'No godown stock deduction (non-sales challan)'}
           </span>
@@ -755,9 +850,11 @@ export const ChallanDetailScreen: React.FC = () => {
                   {/* Attached Photo */}
                   {task.photoUrl && (
                     <div className="pt-1">
-                      <div
+                      <button
+                        type="button"
+                        aria-label="View task attachment photo"
                         onClick={() => setLightboxPhoto(task.photoUrl!)}
-                        className="relative rounded-xl overflow-hidden border border-separator/60 w-fit max-w-[200px] h-28 bg-fill/40 group cursor-pointer shadow-sm"
+                        className="relative block rounded-xl overflow-hidden border border-separator/60 w-fit max-w-[200px] h-28 bg-fill/40 group cursor-pointer shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                       >
                         <img
                           src={task.photoUrl}
@@ -768,7 +865,7 @@ export const ChallanDetailScreen: React.FC = () => {
                           <ImageIcon className="w-3.5 h-3.5" />
                           <span>View Photo</span>
                         </div>
-                      </div>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -961,6 +1058,7 @@ export const ChallanDetailScreen: React.FC = () => {
                 />
                 <button
                   type="button"
+                  aria-label="Remove attached photo"
                   onClick={() => setTaskPhotoUrl('')}
                   className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-black"
                 >
@@ -1018,6 +1116,9 @@ export const ChallanDetailScreen: React.FC = () => {
       {/* Lightbox Modal */}
       {lightboxPhoto && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Attached challan task photo"
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
           onClick={() => setLightboxPhoto(null)}
         >

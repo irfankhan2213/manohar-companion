@@ -571,6 +571,7 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
               {isCustomUnit && (
                 <input
                   type="text"
+                  aria-label="Custom unit name"
                   value={customUnit}
                   onChange={(e) => setCustomUnit(e.target.value)}
                   placeholder="e.g. pairs, bundle"
@@ -663,6 +664,7 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
         <div className="pt-2 border-t border-separator/50">
           <button
             type="button"
+            aria-expanded={showAdvanced}
             onClick={() => setShowAdvanced((v) => !v)}
             className="w-full flex items-center justify-between py-2 text-footnote font-semibold text-label-2 hover:text-label transition-colors"
           >
@@ -678,10 +680,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
             <div className="flex flex-col gap-4 pt-3">
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-caption font-semibold text-label-2">
+                  <label htmlFor="stock-part-no" className="text-caption font-semibold text-label-2">
                     Part No / Code
                   </label>
                   <input
+                    id="stock-part-no"
                     type="text"
                     value={partNo}
                     onChange={(e) => setPartNo(e.target.value)}
@@ -691,10 +694,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-caption font-semibold text-label-2">
+                  <label htmlFor="stock-alias" className="text-caption font-semibold text-label-2">
                     Alias / Barcode
                   </label>
                   <input
+                    id="stock-alias"
                     type="text"
                     value={alias}
                     onChange={(e) => setAlias(e.target.value)}
@@ -706,10 +710,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
 
               <div className="grid grid-cols-3 gap-3">
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-caption font-semibold text-label-2">
+                  <label htmlFor="stock-purchase-rate" className="text-caption font-semibold text-label-2">
                     Purchase Rate (₹)
                   </label>
                   <input
+                    id="stock-purchase-rate"
                     type="number"
                     step="0.01"
                     min="0"
@@ -721,10 +726,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-caption font-semibold text-label-2">
+                  <label htmlFor="stock-reorder-level" className="text-caption font-semibold text-label-2">
                     Reorder Level
                   </label>
                   <input
+                    id="stock-reorder-level"
                     type="number"
                     min="0"
                     value={reorderLevel}
@@ -735,10 +741,11 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-caption font-semibold text-label-2">
+                  <label htmlFor="stock-hsn-code" className="text-caption font-semibold text-label-2">
                     HSN / SAC
                   </label>
                   <input
+                    id="stock-hsn-code"
                     type="text"
                     value={hsnCode}
                     onChange={(e) => setHsnCode(e.target.value)}
@@ -802,6 +809,7 @@ export const StockItemEditorSheet: React.FC<StockItemEditorSheetProps> = ({
                         />
                         <button
                           type="button"
+                          aria-label="Remove field"
                           onClick={() => handleRemoveCustomField(field.id)}
                           className="w-8 h-8 rounded-lg text-danger hover:bg-danger/10 flex items-center justify-center shrink-0 transition-colors"
                           title="Remove field"

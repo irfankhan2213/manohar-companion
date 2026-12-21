@@ -1,18 +1,22 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, Printer, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
-import { formatINR } from '@saas/shared';
+import { Printer, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
+import { formatINR, getTodayIST } from '@saas/shared';
 import { api } from '../../api/index.js';
 import { useAppStore } from '../../app/store.js';
+import { LargeTitleScreen } from '../../components/ui/LargeTitleScreen.js';
+import { Button } from '../../components/ui/Button.js';
 import { triggerNativePrint } from '../../utils/printUtils.js';
 
 export const TrialBalanceScreen: React.FC = () => {
-  const navigate = useNavigate();
   const { currentCompanyId } = useAppStore();
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
-  const { data: tb, isLoading, refetch, isRefetching } = useQuery({
+  useEffect(() => {
+    setExpandedGroups({});
+  }, [currentCompanyId]);
+
+  const { data: tb, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ['trial-balance', currentCompanyId],
     queryFn: () => (api.reports?.trialBalance ? api.reports.trialBalance(currentCompanyId) : null),
   });
@@ -22,6 +26,10 @@ export const TrialBalanceScreen: React.FC = () => {
     queryFn: () => api.companies.list(),
   });
   const currentCompany = companies.find((c) => c.id === currentCompanyId);
+  const companyLabel =
+    currentCompanyId === 'all'
+      ? 'All companies'
+      : currentCompany?.name || tb?.companyName || 'Company';
 
   const toggleGroup = (groupName: string) => {
     setExpandedGroups((prev) => ({
@@ -31,25 +39,24 @@ export const TrialBalanceScreen: React.FC = () => {
   };
 
   const handlePrint = () => {
-    triggerNativePrint(`Trial Balance - ${currentCompany?.name || 'Company'}`);
+    triggerNativePrint(`Trial Balance - ${companyLabel}`);
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6">
-      {/* Top Navigation */}
-      <div className="flex items-center justify-between mb-6 no-print print:hidden">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-label-2 hover:text-label font-medium text-subhead transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Back</span>
-        </button>
-
-        <div className="flex items-center gap-2">
+    <LargeTitleScreen
+      title="Trial Balance"
+      subtitle={
+        <div className="text-footnote text-label-3">
+          {companyLabel} · As at {tb?.asOfDate || getTodayIST()}
+        </div>
+      }
+      showBack
+      contentClassName="min-w-0 max-w-4xl"
+      headerAction={
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
+            aria-label="Refresh Trial Balance"
             onClick={() => refetch()}
             disabled={isRefetching}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
@@ -59,6 +66,7 @@ export const TrialBalanceScreen: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-label="Print Trial Balance"
             onClick={handlePrint}
             className="w-9 h-9 rounded-full bg-surface border border-separator/40 flex items-center justify-center text-label-2 hover:text-label transition-all"
             title="Print Trial Balance"
@@ -66,24 +74,23 @@ export const TrialBalanceScreen: React.FC = () => {
             <Printer className="w-4 h-4" />
           </button>
         </div>
-      </div>
-
-      {/* Screen Header */}
-      <div className="mb-6">
-        <div className="text-caption font-semibold uppercase tracking-wider text-accent">
-          Accounting Statement
-        </div>
-        <h1 className="text-title-1 font-bold text-label tracking-tight">
-          Trial Balance
-        </h1>
-        <div className="text-footnote text-label-3 mt-1">
-          {currentCompany?.name || tb?.companyName || 'Company'} · As at {tb?.asOfDate || new Date().toISOString().slice(0, 10)}
-        </div>
-      </div>
-
-      {isLoading || !tb ? (
+      }
+    >
+      {isLoading ? (
         <div className="p-12 text-center text-label-2 text-subhead animate-pulse">
           Loading Trial Balance...
+        </div>
+      ) : isError || !tb ? (
+        <div
+          role="alert"
+          className="p-8 text-center bg-surface rounded-ios-card border border-separator/40 flex flex-col items-center gap-3"
+        >
+          <span className="text-subhead font-semibold text-danger">
+            Could not load Trial Balance.
+          </span>
+          <Button variant="tinted" size="small" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       ) : (
         <div className="flex flex-col gap-6">
@@ -121,6 +128,7 @@ export const TrialBalanceScreen: React.FC = () => {
                     {/* Group Header Row */}
                     <button
                       type="button"
+                      aria-expanded={isExpanded}
                       onClick={() => toggleGroup(grp.groupName)}
                       className="w-full flex items-center justify-between p-3.5 hover:bg-fill/40 transition-colors text-left"
                     >
@@ -168,6 +176,6 @@ export const TrialBalanceScreen: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+    </LargeTitleScreen>
   );
 };

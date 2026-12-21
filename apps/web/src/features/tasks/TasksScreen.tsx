@@ -49,7 +49,12 @@ export const TasksScreen: React.FC = () => {
   const [completionNote, setCompletionNote] = useState<string>('');
 
   // Fetch tasks assigned to the logged-in user
-  const { data: rawAssignedToMe = [], isLoading: loadingToMe } = useQuery({
+  const {
+    data: rawAssignedToMe = [],
+    isLoading: loadingToMe,
+    isError: errorToMe,
+    refetch: refetchToMe,
+  } = useQuery({
     queryKey: ['tasks', currentCompanyId, 'to', currentUser?.id],
     queryFn: () =>
       api.tasks.list(
@@ -59,7 +64,12 @@ export const TasksScreen: React.FC = () => {
   });
 
   // Fetch tasks created/assigned by the logged-in user
-  const { data: rawAssignedByMe = [], isLoading: loadingByMe } = useQuery({
+  const {
+    data: rawAssignedByMe = [],
+    isLoading: loadingByMe,
+    isError: errorByMe,
+    refetch: refetchByMe,
+  } = useQuery({
     queryKey: ['tasks', currentCompanyId, 'by', currentUser?.id],
     queryFn: () =>
       currentUser?.id
@@ -86,13 +96,40 @@ export const TasksScreen: React.FC = () => {
 
   const tasks = viewScope === 'assigned_by_me' ? assignedByMeTasks : assignedToMeTasks;
   const isLoading = viewScope === 'assigned_by_me' ? loadingByMe : loadingToMe;
+  const isError = viewScope === 'assigned_by_me' ? errorByMe : errorToMe;
 
-  // Auto-switch to delegated tasks if user has no tasks assigned to them but has delegated tasks
+  // Auto-switch once on initial load if user has no tasks assigned to them but has delegated tasks,
+  // without trapping the user if they later click "Assigned to Me (0)" manually.
+  const didAutoSwitchRef = React.useRef(false);
   React.useEffect(() => {
-    if (viewScope === 'assigned_to_me' && !loadingToMe && assignedToMeTasks.length === 0 && assignedByMeTasks.length > 0) {
+    didAutoSwitchRef.current = false;
+    setSelectedChallanId('');
+  }, [currentCompanyId, currentUser?.id]);
+
+  React.useEffect(() => {
+    if (
+      !didAutoSwitchRef.current &&
+      viewScope === 'assigned_to_me' &&
+      !loadingToMe &&
+      !loadingByMe &&
+      assignedToMeTasks.length === 0 &&
+      assignedByMeTasks.length > 0
+    ) {
+      didAutoSwitchRef.current = true;
       setViewScope('assigned_by_me');
     }
-  }, [assignedToMeTasks.length, assignedByMeTasks.length, loadingToMe, viewScope]);
+  }, [assignedToMeTasks.length, assignedByMeTasks.length, loadingToMe, loadingByMe, viewScope]);
+
+  React.useEffect(() => {
+    if (!lightboxPhoto) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxPhoto(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [lightboxPhoto]);
 
   const { data: users = [] } = useQuery({
     queryKey: ['users'],
@@ -133,6 +170,12 @@ export const TasksScreen: React.FC = () => {
       setSelectedChallanId('');
       setPhotoDataUrl('');
     },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not assign task',
+        variant: 'danger',
+      });
+    },
   });
 
   // Task status & completion proof update mutation
@@ -160,6 +203,12 @@ export const TasksScreen: React.FC = () => {
             ? 'Task marked completed and assigner notified'
             : 'Task reopened as pending',
         variant: 'success',
+      });
+    },
+    onError: (err: Error) => {
+      showToast({
+        message: err.message || 'Could not update task status',
+        variant: 'danger',
       });
     },
   });
@@ -252,7 +301,10 @@ export const TasksScreen: React.FC = () => {
         <div className="grid grid-cols-2 gap-2 bg-surface p-1 rounded-2xl border border-separator/50 shadow-xs">
           <button
             type="button"
-            onClick={() => setViewScope('assigned_to_me')}
+            onClick={() => {
+              didAutoSwitchRef.current = true;
+              setViewScope('assigned_to_me');
+            }}
             className={`py-2 px-3 rounded-xl text-footnote font-semibold flex items-center justify-center gap-1.5 transition-all ${
               viewScope === 'assigned_to_me'
                 ? 'bg-accent text-white shadow-sm'
@@ -264,7 +316,10 @@ export const TasksScreen: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setViewScope('assigned_by_me')}
+            onClick={() => {
+              didAutoSwitchRef.current = true;
+              setViewScope('assigned_by_me');
+            }}
             className={`py-2 px-3 rounded-xl text-footnote font-semibold flex items-center justify-center gap-1.5 transition-all ${
               viewScope === 'assigned_by_me'
                 ? 'bg-accent text-white shadow-sm'
@@ -299,6 +354,25 @@ export const TasksScreen: React.FC = () => {
         {isLoading ? (
           <div className="p-8 text-center text-label-2 text-subhead">
             Loading company tasks...
+          </div>
+        ) : isError ? (
+          <div
+            role="alert"
+            className="bg-surface rounded-ios-card p-8 border border-separator/50 flex flex-col items-center justify-center gap-3 text-center"
+          >
+            <span className="text-subhead font-semibold text-danger">
+              Could not load tasks
+            </span>
+            <Button
+              variant="tinted"
+              size="small"
+              onClick={() => {
+                refetchToMe();
+                refetchByMe();
+              }}
+            >
+              Retry
+            </Button>
           </div>
         ) : filteredTasks.length === 0 ? (
           <div className="bg-surface rounded-ios-card p-10 border border-separator/50 flex flex-col items-center justify-center gap-2 text-center">
@@ -440,9 +514,11 @@ export const TasksScreen: React.FC = () => {
                       <Camera className="w-3 h-3 text-accent" />
                       <span>Attached Photo Proof:</span>
                     </span>
-                    <div
+                    <button
+                      type="button"
+                      aria-label="Enlarge attached task photo"
                       onClick={() => setLightboxPhoto(task.photoUrl!)}
-                      className="relative rounded-xl overflow-hidden border border-separator/60 w-fit max-w-[240px] h-32 bg-fill/40 group cursor-pointer shadow-sm"
+                      className="relative block rounded-xl overflow-hidden border border-separator/60 w-fit max-w-[240px] h-32 bg-fill/40 group cursor-pointer shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       <img
                         src={task.photoUrl}
@@ -453,7 +529,7 @@ export const TasksScreen: React.FC = () => {
                         <ImageIcon className="w-4 h-4" />
                         <span>Enlarge Photo</span>
                       </div>
-                    </div>
+                    </button>
                   </div>
                 )}
               </div>
@@ -731,6 +807,9 @@ export const TasksScreen: React.FC = () => {
       {/* Lightbox Modal */}
       {lightboxPhoto && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Attached task photo"
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
           onClick={() => setLightboxPhoto(null)}
         >
