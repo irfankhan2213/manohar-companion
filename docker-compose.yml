@@ -10,6 +10,17 @@ services:
     environment:
       - PORT=80
       - DB_PATH=/data/manohar.sqlite
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy:
     image: caddy:alpine
@@ -24,6 +35,11 @@ services:
       - caddy_config:/config
     depends_on:
       - manohar-companion
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   manohar-data:

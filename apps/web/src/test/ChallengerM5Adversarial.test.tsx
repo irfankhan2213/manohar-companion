@@ -7,7 +7,7 @@ import { ChallansScreen } from '../features/challans/ChallansScreen.js';
 import { CollectionsScreen } from '../features/collections/CollectionsScreen.js';
 import { ToastProvider } from '../components/ui/Toast.js';
 import { mockApiClient, resetMockDB } from '../mock/db.js';
-import { rupeesToPaise } from '@saas/shared';
+import { rupeesToPaise, getTodayIST } from '@saas/shared';
 import '../i18n/index.js';
 
 describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
@@ -321,7 +321,7 @@ describe('Milestone 5 Web UI Adversarial Stress Suite', () => {
       // Click "Today"
       fireEvent.click(screen.getByText('Today'));
 
-      const today = new Date().toISOString().split('T')[0] ?? '';
+      const today = getTodayIST();
       expect(screen.getByLabelText('From Date')).toHaveValue(today);
       expect(screen.getByLabelText('To Date')).toHaveValue(today);
 

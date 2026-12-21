@@ -6,10 +6,15 @@ WORKDIR /app
 RUN npm install -g pnpm@10.25.0
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY packages/ packages/
-COPY apps/ apps/
+COPY packages/shared/package.json packages/shared/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY apps/agent/package.json apps/agent/package.json
 
 RUN pnpm install --frozen-lockfile
+
+COPY packages/ packages/
+COPY apps/ apps/
 
 # Reuse the portable runtime from the checked-in Windows installer.
 # The build then packages the same bundle that the OTA endpoint serves.
@@ -19,7 +24,8 @@ RUN apk add --no-cache zip \
     && test -s apps/web/public/tally-agent-windows/node.exe
 
 RUN pnpm build \
-    && unzip -p apps/web/public/tally-agent-windows.zip tally-agent-windows/tally-agent.mjs | cmp - apps/agent/dist/tally-agent.mjs
+    && unzip -p apps/web/public/tally-agent-windows.zip tally-agent-windows/tally-agent.mjs | cmp - apps/agent/dist/tally-agent.mjs \
+    && rm -rf apps/web/dist/tally-agent-windows
 
 FROM node:22-alpine AS runner
 
@@ -30,11 +36,11 @@ ENV DB_PATH=/data/manohar.sqlite
 
 RUN npm install -g pnpm@10.25.0
 
-# Copy workspace configs
+# Copy workspace manifests only so runner stays lean and caches prod installs
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY packages/shared packages/shared
-COPY apps/server apps/server
-COPY apps/web apps/web
+COPY packages/shared/package.json packages/shared/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/web/package.json apps/web/package.json
 
 # Install production dependencies only
 RUN pnpm install --prod --frozen-lockfile

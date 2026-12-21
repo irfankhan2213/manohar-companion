@@ -281,7 +281,10 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
   const db = new DatabaseSync(dbPath);
   dbInstance = db;
 
-  // SQLite Performance & Concurrency Optimization Pragmas (WAL + Normal sync + 5s busy_timeout + 16MB cache + bounded 32MB mmap)
+  // SQLite Performance & Concurrency Optimization Pragmas (set busy_timeout first so concurrent startups never fail with SQLITE_BUSY)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+  } catch {}
   if (dbPath !== ':memory:') {
     try {
       db.exec('PRAGMA journal_mode = WAL;');
@@ -289,9 +292,8 @@ export function initDatabase(dbPath: string = 'manohar.sqlite'): any {
       db.exec('PRAGMA mmap_size = 33554432;');
     } catch {}
   }
-  db.exec('PRAGMA synchronous = NORMAL;');
   try {
-    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA synchronous = NORMAL;');
     db.exec('PRAGMA cache_size = -16000;');
     db.exec('PRAGMA temp_store = MEMORY;');
   } catch {}

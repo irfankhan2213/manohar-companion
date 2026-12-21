@@ -1,0 +1,16 @@
+.git
+.gitignore
+.DS_Store
+AGENTS.md
+**/node_modules
+**/dist
+apps/android
+apps/web/public/tally-agent-windows
+artifacts
+backups
+scratch
+manohar-traders.apk
+manohar.sqlite
+manohar.sqlite-shm
+manohar.sqlite-wal
+*.log
